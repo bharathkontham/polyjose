@@ -1,5 +1,7 @@
 package dev.polyjose
 
+import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -214,6 +216,31 @@ class AndroidKeystoreKey private constructor(
 
     companion object {
         private const val KEYSTORE = "AndroidKeyStore"
+
+        /**
+         * Checks the algorithm, key size and API level as [generate] would, without touching the
+         * Keystore. [StrongBox.Required] also checks that the device advertises StrongBox.
+         * [StrongBox.Preferred] allows the same fallback as [generate].
+         *
+         * A device can still refuse to generate the key, for example if StrongBox is busy.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun supports(
+            context: Context,
+            algorithm: String,
+            strongBox: StrongBox = StrongBox.Off,
+            keySize: Int? = null,
+        ): Boolean {
+            val p = try {
+                KeyParameters.of(algorithm, keySize)
+            } catch (_: PolyjoseException.UnsupportedAlgorithm) {
+                return false
+            }
+            val required = strongBox == StrongBox.Required
+            if (!isSupported(p, Build.VERSION.SDK_INT, required)) return false
+            return !required || context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+        }
 
         /**
          * Creates a key under [alias] in the Android Keystore for [algorithm] (ADR 0072 §2).

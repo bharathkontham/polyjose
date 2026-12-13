@@ -1,8 +1,10 @@
 package dev.polyjose
 
+import android.os.Build
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.StrongBoxUnavailableException
 import android.security.keystore.UserNotAuthenticatedException
+import androidx.test.platform.app.InstrumentationRegistry
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.KeyStoreException
@@ -17,10 +19,33 @@ import org.junit.Test
 /**
  * The pure parts of [AndroidKeystoreKey] on the device (feature 0025 T04): the ADR 0072 §2
  * capability table for every (algorithm, API level 23–36, StrongBox on or off), the user
- * authentication limits of ADR 0072 §4, and the error mapping of ADR 0072 §2. None of these
- * depends on the device's own API level.
+ * authentication limits of ADR 0072 §4, and the error mapping of ADR 0072 §2.
  */
 class AndroidKeystoreKeyTableTest {
+    @Test
+    fun supportsRejectsUnknownAlgorithmsAndInvalidSizes() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assertTrue(AndroidKeystoreKey.supports(context, "ES256"))
+        assertFalse(AndroidKeystoreKey.supports(context, "EdDSA"))
+        assertFalse(AndroidKeystoreKey.supports(context, "ES256", keySize = 384))
+        assertFalse(AndroidKeystoreKey.supports(context, "RS256", keySize = 1024))
+    }
+
+    @Test
+    fun supportsMatchesTheTableOnThisDevice() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val hasStrongBox = context.packageManager.hasSystemFeature("android.hardware.strongbox_keystore")
+        for ((alg, size, tee, strongBox) in table) {
+            val api = Build.VERSION.SDK_INT
+            val fallback = tee != null && api >= tee
+            val required = hasStrongBox && strongBox != null && api >= strongBox
+            val row = "$alg/$size"
+            assertEquals(row, fallback, AndroidKeystoreKey.supports(context, alg, keySize = size))
+            assertEquals(row, fallback, AndroidKeystoreKey.supports(context, alg, AndroidKeystoreKey.StrongBox.Preferred, size))
+            assertEquals(row, required, AndroidKeystoreKey.supports(context, alg, AndroidKeystoreKey.StrongBox.Required, size))
+        }
+    }
+
     /** One row of the ADR 0072 §2 table, written out here independently of the code. */
     private data class Row(val alg: String, val size: Int, val tee: Int?, val strongBox: Int?)
 

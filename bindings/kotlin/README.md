@@ -156,6 +156,12 @@ without user authentication is checked before `generate` returns (polyjose encry
 result is `UnsupportedAlgorithm`). A key with user authentication can't be checked that way, so
 try an unauthenticated key on a device first.
 
+To decide which options to show before creating a key, call
+`AndroidKeystoreKey.supports(context, "RS256", keySize = 3072)`. It checks the table above
+without opening or generating a key. Use `AndroidKeystoreKey.StrongBox.Required` to check
+that the device also advertises StrongBox. With `Preferred`, the TEE fallback counts.
+A `true` result doesn't guarantee that the device will accept the key or its authentication settings.
+
 **StrongBox** (`strongBox`), never a silent downgrade:
 - `Off` (the default): the TEE; StrongBox is never asked for.
 - `Preferred`: StrongBox when the device has it and it can serve the algorithm, else the TEE;
