@@ -11,6 +11,7 @@
 # PlatformKey methods, toString, and the nested option and level types (their own members are
 # not listed).
 type AndroidKeystoreKey
+  member supports
   member generate
   member open
   member delete
