@@ -4,7 +4,9 @@ All notable changes to polyjose are documented in this file. The format is based
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and polyjose follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.1] - 2026-12-16
+
+A new Rust project can install polyjose again. RustCrypto yanked `p521` 0.14.0, which polyjose 0.5.0 and earlier pin exactly, so `cargo add polyjose` failed to resolve in a project without a lockfile; 0.5.1 pins `p521` 0.14.1. This release also updates dependencies for five advisories, none of which affects polyjose's prebuilt binaries, and adds `AndroidKeystoreKey.supports` on Android. No existing function, type or signature changed on any platform, and signing, verification, encryption and decryption return the same results as in 0.5.0.
 
 ### Added
 
@@ -20,6 +22,15 @@ All notable changes to polyjose are documented in this file. The format is based
   - [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662) (`p521`/`ecdsa`): a P-521 key can leak when a prehash of 66 bytes or more is signed deterministically. polyjose never signs a caller-supplied prehash: ES512 hashes the signing input with SHA-512 (64 bytes) and hedges the RFC 6979 nonce with OS randomness. P-521 keys used only through polyjose don't need rotating for this advisory. If your own code, including a custom `PlatformKey`, signed with the same key, check the advisory.
   - [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) (`curve25519-dalek` 5.0.0): its AVX-512 backend can give wrong results for attacker-chosen points. That backend is compiled in when the build enables AVX-512 IFMA (for example `-C target-cpu=native` on a CPU that has it) or selects it with a `--cfg`, and runs only on such a CPU; polyjose's prebuilt binaries enable neither. In an affected build, a valid Ed25519 signature could be rejected for a crafted public key, and such a key could be refused at JWK import; X25519 key agreement is unaffected. Fix: `cargo update -p curve25519-dalek`, which also works with polyjose 0.5.0.
   - [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659) (`serde_json`): used only by polyjose's tests and build tools, never in a published library or package.
+
+### API by platform
+
+No existing function, type or signature changed on any platform (`bindings/api-inventory.txt` is unchanged).
+
+- **Rust (`polyjose`):** unchanged. The `p521` requirement is now `=0.14.1` (see Fixed).
+- **Node.js (`@polyjose/node`) and Web (`@polyjose/wasm`):** unchanged.
+- **Android and the JVM (`dev.polyjose:polyjose`, `polyjose-jvm`):** the Android AAR adds `AndroidKeystoreKey.supports(context, algorithm, strongBox, keySize)`, which returns `Boolean`; `strongBox` defaults to `StrongBox.Off` and `keySize` to `null`. `polyjose-jvm` is unchanged.
+- **Swift (`Polyjose`):** unchanged. `Package.swift` points at the 0.5.1 XCFramework.
 
 ## [0.5.0] - 2026-11-21
 
