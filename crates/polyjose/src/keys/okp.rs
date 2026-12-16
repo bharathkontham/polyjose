@@ -115,7 +115,7 @@ fn ed25519_public(d: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
 /// - the by-value argument of `StaticSecret::from`, if the compiler
 ///   materializes one for the call;
 /// - inside `impl From<&StaticSecret> for PublicKey`, the bytes passed by
-///   value to curve25519-dalek 5.0.0's `EdwardsPoint::mul_base_clamped`,
+///   value to curve25519-dalek 5.1.0's `EdwardsPoint::mul_base_clamped`,
 ///   and the clamped `Scalar` it builds with `clamp_integer`. `Scalar` has
 ///   no `Drop`, so neither is wiped.
 pub(super) fn x25519_public(d: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {

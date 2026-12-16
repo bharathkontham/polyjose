@@ -92,7 +92,7 @@ hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 # Diffie-Hellman of JWE ECDH-ES (RFC 7518 §4.6) on the same arithmetic.
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
-p521 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "ecdh"] }
+p521 = { version = "=0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
 k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 # EdDSA over Ed25519 (RFC 8037 §3.1). `zeroize` wipes the signing key on drop; `fast` (precomputed
 # tables) stays off. Its curve25519-dalek brings the guarded build-time groups of ADR 0025/0042.

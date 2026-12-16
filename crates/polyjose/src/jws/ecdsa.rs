@@ -216,8 +216,9 @@ macro_rules! curve_ops {
             /// [`Error::InvalidKey`] from [`signing_key`];
             /// [`Error::RandomnessUnavailable`] if `rng` fails. With a valid
             /// key that is the only way `try_sign_with_rng` can fail in
-            /// `ecdsa` 0.17.0 (pinned through the curve crate): it draws one
-            /// field element of entropy and then signs infallibly.
+            /// `ecdsa` 0.17.1 (resolved through the curve crates; p521
+            /// 0.14.1 requires at least 0.17.1): it draws one field element
+            /// of entropy and then signs infallibly.
             pub(crate) fn sign(
                 d: &[u8],
                 signing_input: &[u8],
