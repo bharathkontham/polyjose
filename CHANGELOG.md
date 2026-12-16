@@ -10,6 +10,17 @@ All notable changes to polyjose are documented in this file. The format is based
 
 - **Android: `AndroidKeystoreKey.supports(context, algorithm, strongBox, keySize)`** ([#38](https://github.com/bharathkontham/polyjose/issues/38), [#45](https://github.com/bharathkontham/polyjose/pull/45)). It answers whether `generate` would accept the algorithm, key size and StrongBox choice on this device's API level, without any Keystore operation. With `StrongBox.Required` it also checks that the device advertises StrongBox; with `StrongBox.Preferred` it allows the same fallback to the TEE as `generate`. `true` is no guarantee: the device can still refuse to generate the key, for example when StrongBox is busy. User authentication isn't checked, so `generate` can still refuse a `UserAuthentication` that the key kind or API level can't serve.
 
+### Fixed
+
+- **A project without a lockfile can resolve `polyjose` again** ([#47](https://github.com/bharathkontham/polyjose/issues/47)). RustCrypto yanked `p521` 0.14.0, which polyjose 0.5.0 and earlier pin exactly, so a fresh `cargo add polyjose` failed to resolve. polyjose now pins `p521` 0.14.1, which requires `ecdsa` 0.17.1. No API change, and ES256, ES384, ES512 and ES256K signing and verification behave as before.
+
+### Security
+
+- **Dependency advisories; polyjose is not affected by any of them.** The lockfile now resolves `p521` 0.14.1, `ecdsa` 0.17.1, `curve25519-dalek` 5.1.0, `serde` 1.0.230 and `pin-project-lite` 0.2.19 (the earlier versions were yanked), and `serde_json` 1.0.157.
+  - [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662) (`p521`/`ecdsa`): a P-521 key can leak when a prehash of 66 bytes or more is signed deterministically. polyjose never signs a caller-supplied prehash: ES512 hashes the signing input with SHA-512 (64 bytes) and hedges the RFC 6979 nonce with OS randomness. P-521 keys used only through polyjose don't need rotating for this advisory.
+  - [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) (`curve25519-dalek`): wrong results in the AVX-512 backend only, which is compiled in only when the build enables AVX-512 IFMA (for example `-C target-cpu=native` on such a CPU) or selects it with a `--cfg`. polyjose's published binaries enable neither. If you build polyjose from source with AVX-512 IFMA enabled, update your lockfile: per the advisory, Ed25519 verification could then reject a valid signature; X25519 is unaffected.
+  - [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659) (`serde_json`): used only by polyjose's tests and build tools, never in a published library or package.
+
 ## [0.5.0] - 2026-11-21
 
 A new repository layout: every binding now lives under `bindings/` (ADR 0074). Nothing in the public API or in behaviour changed, and verification and decryption return the same results as in 0.4.0. This is a minor release because the layout of a source checkout changed, which is what SPM consumers and build-from-source scripts see; on 0.x, Cargo and npm treat a minor bump as the compatibility boundary, so a `^0.4.0` requirement stays on 0.4.0 until you change it.

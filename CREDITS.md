@@ -309,7 +309,7 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
   [RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves)
   ([crates.io](https://crates.io/crates/p521))
 - **License:** Apache-2.0 OR MIT
-- **Version:** 0.14.0
+- **Version:** 0.14.1
 - **Used for:** the P-521 curve: ES512 (RFC 7518 §3.4), the Diffie-Hellman of JWE ECDH-ES
   (RFC 7518 §4.6) and the on-curve and scalar-range checks of `crv` `P-521` JWKs.
 - **Audit status:** no public independent audit found.
@@ -331,7 +331,7 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
 - **Upstream:** RustCrypto, [RustCrypto/signatures](https://github.com/RustCrypto/signatures)
   ([crates.io](https://crates.io/crates/ecdsa))
 - **License:** Apache-2.0 OR MIT
-- **Version:** 0.17.0
+- **Version:** 0.17.1
 - **Used for:** not used directly. The ECDSA algorithm (FIPS 186-5) behind the `SigningKey`,
   `VerifyingKey` and `Signature` types the four curve crates re-export.
 - **Audit status:** not in the ADR 0019 register; a dependency of `p256`, `p384`, `p521` and `k256`.
@@ -579,12 +579,12 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
   [dalek-cryptography/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek)
   ([crates.io](https://crates.io/crates/curve25519-dalek))
 - **License:** BSD-3-Clause
-- **Version:** 5.0.0
+- **Version:** 5.1.0
 - **Used for:** not used directly. The Curve25519 group and field arithmetic under `ed25519-dalek`
   and `x25519-dalek`. Its build script picks the arithmetic backend from the target and the compiler
   version, and on x86_64 it generates its SIMD backends with `curve25519-dalek-derive`.
-- **Audit status:** audited by Quarkslab in 2019 (for Tari): minor issues only. polyjose pins 5.0.0,
-  which postdates the audit.
+- **Audit status:** audited by Quarkslab in 2019 (for Tari): minor issues only. polyjose resolves
+  5.1.0, which postdates the audit.
 
 ### `fiat-crypto`
 

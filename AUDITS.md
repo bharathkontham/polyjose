@@ -28,14 +28,14 @@ notes say where that applies. Every other crate in the tree is listed in [CREDIT
 | `aes-kw` | 0.3.1 | None known | |
 | `cbc` | 0.2.1 | None known | |
 | `crypto-bigint` | 0.7.11 | [NCC Group, 2023](https://www.nccgroup.com/media/bq2gfxb3/_ncc_group_entropycryptography_e008526_report_2023-08-25_v10.pdf) (for Entropy) | Reviewed with `k256`. The review covered the 0.5 line (commits fde0661 and ad08a7e); polyjose uses a later line, which has diverged significantly since. |
-| `curve25519-dalek` | 5.0.0 | [Quarkslab, 2019](https://blog.quarkslab.com/security-audit-of-dalek-libraries.html) (for Tari) | Minor issues only. A Scalar timing fix ([RUSTSEC-2024-0344](https://rustsec.org/advisories/RUSTSEC-2024-0344.html)) came later; polyjose uses a later line. |
+| `curve25519-dalek` | 5.1.0 | [Quarkslab, 2019](https://blog.quarkslab.com/security-audit-of-dalek-libraries.html) (for Tari) | Minor issues only. A Scalar timing fix ([RUSTSEC-2024-0344](https://rustsec.org/advisories/RUSTSEC-2024-0344.html)) came later; polyjose uses a later line. |
 | `ed25519-dalek` | 3.0.0 | None known | Quarkslab's 2019 dalek review covered this crate only marginally. [RUSTSEC-2022-0093](https://rustsec.org/advisories/RUSTSEC-2022-0093.html) (1.x line) was fixed after it. |
 | `getrandom` | 0.4.3 | None known | |
 | `hmac` | 0.13.0 | None known | |
 | `k256` | 0.14.0 | [NCC Group, 2023](https://www.nccgroup.com/media/bq2gfxb3/_ncc_group_entropycryptography_e008526_report_2023-08-25_v10.pdf) (for Entropy) | Two high-severity findings, both fixed. The review covered the 0.13 line (commits 0f27814 and 5c829a4); polyjose uses a later line. |
 | `p256` | 0.14.0 | None known | |
 | `p384` | 0.14.0 | None known | |
-| `p521` | 0.14.0 | None known | |
+| `p521` | 0.14.1 | None known | |
 | `pbkdf2` | 0.13.0 | None known | |
 | `rsa` | 0.10.0 | [Include Security, 2019](https://public.opentech.fund/documents/1907_OTF_DeltaChat_RPGP_RustRSA_GB_Report_v1.pdf) | One minor finding. The review predates [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) (the Marvin timing attack on private-key operations), which 0.10.0 is the first release to patch; the 0.10 rewrite has no published audit. Upstream checks its constant-time code with BINSEC; polyjose adds a dudect-style timing test of its RSA signing and RSA-OAEP-256 decryption. No Marvin-toolkit run. |
 | `sha2` | 0.11.1 | None known | |
