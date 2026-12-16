@@ -30,7 +30,7 @@ let ffiTarget: Target =
     : .binaryTarget(
         name: "PolyjoseFFI",
         // Set by each release PR (see the header).
-        url: "https://github.com/bharathkontham/polyjose/releases/download/v0.5.0/PolyjoseFFI.xcframework.zip",
+        url: "https://github.com/bharathkontham/polyjose/releases/download/v0.5.1/PolyjoseFFI.xcframework.zip",
         checksum: "3ad9927cd42743a3ccef57f80e823ba1dff5decd8d132817b10cd5b77d17a7dd"
     )
 
