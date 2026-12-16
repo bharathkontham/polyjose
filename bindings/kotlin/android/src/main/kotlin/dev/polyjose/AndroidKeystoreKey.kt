@@ -1,5 +1,6 @@
 package dev.polyjose
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricPrompt
@@ -223,7 +224,12 @@ class AndroidKeystoreKey private constructor(
          * [StrongBox.Preferred] allows the same fallback as [generate].
          *
          * A device can still refuse to generate the key, for example if StrongBox is busy.
+         * User authentication isn't checked: [generate] can still throw `UnsupportedAlgorithm` for
+         * a [UserAuthentication] that the key kind or API level can't serve. For example, an
+         * `ECDH-ES` key with per-use authentication (`validitySeconds = 0`) is always refused,
+         * though `supports` may return true for `ECDH-ES`.
          */
+        @SuppressLint("InlinedApi")
         @JvmStatic
         @JvmOverloads
         fun supports(
@@ -239,6 +245,8 @@ class AndroidKeystoreKey private constructor(
             }
             val required = strongBox == StrongBox.Required
             if (!isSupported(p, Build.VERSION.SDK_INT, required)) return false
+            // InlinedApi: FEATURE_STRONGBOX_KEYSTORE is API 28, but it is only read for Required,
+            // and isSupported is false for Required below STRONGBOX_MIN_API (28).
             return !required || context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
         }
 

@@ -4,6 +4,12 @@ All notable changes to polyjose are documented in this file. The format is based
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and polyjose follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Android: `AndroidKeystoreKey.supports(context, algorithm, strongBox, keySize)`** ([#38](https://github.com/bharathkontham/polyjose/issues/38), [#45](https://github.com/bharathkontham/polyjose/pull/45)). It answers whether `generate` would accept the algorithm, key size and StrongBox choice on this device's API level, without any Keystore operation. With `StrongBox.Required` it also checks that the device advertises StrongBox; with `StrongBox.Preferred` it allows the same fallback to the TEE as `generate`. `true` is no guarantee: the device can still refuse to generate the key, for example when StrongBox is busy. User authentication isn't checked, so `generate` can still refuse a `UserAuthentication` that the key kind or API level can't serve.
+
 ## [0.5.0] - 2026-11-21
 
 A new repository layout: every binding now lives under `bindings/` (ADR 0074). Nothing in the public API or in behaviour changed, and verification and decryption return the same results as in 0.4.0. This is a minor release because the layout of a source checkout changed, which is what SPM consumers and build-from-source scripts see; on 0.x, Cargo and npm treat a minor bump as the compatibility boundary, so a `^0.4.0` requirement stays on 0.4.0 until you change it.
