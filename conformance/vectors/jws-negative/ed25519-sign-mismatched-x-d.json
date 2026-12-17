@@ -1,0 +1,25 @@
+{
+  "source": "RFC 8037 §2; ADR 0043 §3",
+  "description": "Compact EdDSA signing with an Ed25519 private JWK whose x is the RFC 8037 A.1 public key and whose d is the RFC 8032 §7.1 TEST 2 secret key 4ccd089b…a6fb, whose public key (printed in RFC 8032 §7.1 TEST 2, and re-derived independently of polyjose with the RFC 8032 §5.1.5 derivation in pure Python) is 3d4017c3…660c, not this x, fails with InvalidKey: d must be the private key of x (RFC 8037 §2; RFC 8032 §5.1.5), and a signature is never computed with a public key other than the one derived from the seed (RFC 8032 §5.1.6 step 4 hashes it into the challenge; RUSTSEC-2022-0093). The pair is refused when the key is read, before any signing (ADR 0043 §3); the A.1 pair signs (jws-rfc8037/a4-eddsa-ed25519-compact-sign.json)",
+  "operation": "jws.sign",
+  "input": {
+    "serialization": "compact",
+    "payload_b64u": "RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc",
+    "detached": false,
+    "signers": [
+      {
+        "protected_b64u": "eyJhbGciOiJFZERTQSJ9",
+        "key": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "d": "TM0Imyj_ltqdtsNG7BFOD1uKMZ81q6Yk2oz27U-4pvs",
+          "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "ok": false,
+    "error": "InvalidKey"
+  }
+}

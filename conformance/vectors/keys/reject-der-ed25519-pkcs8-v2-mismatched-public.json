@@ -1,0 +1,13 @@
+{
+  "source": "polyjose",
+  "description": "DER import rejects the RFC 8410 §10.3 Ed25519 PKCS#8 v2 key with the RFC 8037 A.2 public key, a valid key of another seed, in place of its own publicKey: the publicKey must be the public key of d (RFC 5958 §2, RFC 8410 §7; RFC 8037 §2, RFC 8032 §5.1.5), and a mismatched pair is the class behind RUSTSEC-2022-0093 (ADR 0043 §3).",
+  "operation": "keys.import_der",
+  "input": {
+    "der_b64u": "MHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp-K06_nwoy_HU--CXqI9EdVhCoB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+    "format": "pkcs8"
+  },
+  "expect": {
+    "ok": false,
+    "error": "InvalidKey"
+  }
+}

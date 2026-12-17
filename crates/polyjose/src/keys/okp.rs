@@ -632,7 +632,7 @@ mod tests {
 
     /// ADR 0043 §3, ADR 0018 §3: the RFC 8410 §10.3 v2 key with the valid
     /// RFC 8037 A.1 public key in place of its own is rejected by
-    /// `Jwk::from_object` (in constant time, `ed25519_private_matches`).
+    /// `Jwk::from_object` (in constant time, `ed25519_signing_key`).
     #[test]
     fn ed25519_v2_public_key_of_another_key_is_rejected() {
         let v2 = fixtures::load("rfc", "rfc8410-10.3-ed25519-pkcs8-v2-attr-pub.pem");

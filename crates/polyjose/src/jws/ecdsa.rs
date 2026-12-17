@@ -23,18 +23,21 @@
 //!   derived from the key, the message hash and fresh OS randomness
 //!   (`ecdsa`'s `try_sign_with_rng`, RFC 6979 §3.6), so neither a weak RNG
 //!   nor a repeated message can leak the key.
-//! - **Keys.** The public point is rebuilt from the JWK `x`/`y` and checked
-//!   on the curve; the private `d` must be exactly the field size and in
-//!   [1, n − 1]. Import already checks both (ADR 0041 §4); the family
-//!   checks again where it builds the key (ADR 0007). `d` is only borrowed
-//!   from its wiped-on-drop buffer, and the curve crate's `SigningKey`
-//!   wipes its scalar on drop.
+//! - **Keys.** For verification the public point is rebuilt from the JWK
+//!   `x`/`y` and checked on the curve; import already checks it
+//!   (ADR 0041 §4), and the family checks again where it builds the key
+//!   (ADR 0007). For signing, JWK import built the curve crate's
+//!   `SigningKey` once: it checked that `d` is exactly the field size and
+//!   in [1, n − 1] (SEC 1 v2 §3.2.1), derived d·G and compared it with
+//!   (`x`, `y`) (ADR 0043 §3), and kept the key in the [`EcKey`]. Signing
+//!   uses that key, so no signature derives d·G again. It wipes its scalar
+//!   on drop.
 //! - **Platform keys (ADR 0071 §3).** A platform key returns an ASN.1 DER
 //!   `Ecdsa-Sig-Value`; [`der_to_fixed`] turns it into the JWS form.
 
 use crate::error::{Error, Result};
 use crate::jwa::SigningAlg;
-use crate::jwk::{EcCurve, EcKey, Jwk, KeyMaterial};
+use crate::jwk::{EcCurve, EcKey, EcSigningKey, Jwk, KeyMaterial};
 use crate::rng::CryptoRngAdapter;
 
 /// Signs `signing_input` with hedged RFC 6979 ECDSA (ADR 0005), returning
@@ -44,11 +47,17 @@ use crate::rng::CryptoRngAdapter;
 /// Key binding has checked that `key` is an `EC` private key on the
 /// curve `alg` requires (RFC 7518 §3.4, RFC 8812 §3.3).
 ///
+/// The key is derived once, at import: JWK import built the curve crate's
+/// `SigningKey` from `d` (SEC 1 v2 §3.2.1), checked that its public point
+/// d·G is (`x`, `y`) (ADR 0043 §3) and kept it in the [`EcKey`]. This
+/// signs with that key and never builds one from `d` again.
+///
 /// # Errors
 ///
-/// - [`Error::InvalidKey`] if the private scalar is not exactly the field
-///   size or not a valid scalar.
 /// - [`Error::RandomnessUnavailable`] if the OS CSPRNG fails (ADR 0005).
+/// - [`Error::KeyAlgorithmMismatch`] only if key binding was bypassed:
+///   `alg` or `key` is not this family's, `key` is on another curve, or it
+///   is not a private key (`alg.rs` contract).
 pub(crate) fn sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<Vec<u8>> {
     sign_with_rng(alg, key, signing_input, &mut CryptoRngAdapter::os())
 }
@@ -64,12 +73,17 @@ fn sign_with_rng(
 ) -> Result<Vec<u8>> {
     let ec = bound_ec_key(alg, key)?;
     // Key binding refuses a public key for signing; this is the guard.
-    let d = ec.d().ok_or(Error::KeyAlgorithmMismatch)?;
-    match ec.crv() {
-        EcCurve::P256 => p256_ops::sign(d, signing_input, rng),
-        EcCurve::P384 => p384_ops::sign(d, signing_input, rng),
-        EcCurve::P521 => p521_ops::sign(d, signing_input, rng),
-        EcCurve::Secp256k1 => k256_ops::sign(d, signing_input, rng),
+    let signing_key = ec.signing_key().ok_or(Error::KeyAlgorithmMismatch)?;
+    // Import builds the signing key on the key's own curve; matching both
+    // keeps a signature on the curve `alg` names in any case.
+    match (ec.crv(), signing_key) {
+        (EcCurve::P256, EcSigningKey::P256(key)) => p256_ops::sign(key, signing_input, rng),
+        (EcCurve::P384, EcSigningKey::P384(key)) => p384_ops::sign(key, signing_input, rng),
+        (EcCurve::P521, EcSigningKey::P521(key)) => p521_ops::sign(key, signing_input, rng),
+        (EcCurve::Secp256k1, EcSigningKey::Secp256k1(key)) => {
+            k256_ops::sign(key, signing_input, rng)
+        }
+        _ => Err(Error::KeyAlgorithmMismatch),
     }
 }
 
@@ -166,10 +180,6 @@ fn bound_ec_key<'k>(alg: &SigningAlg, key: &'k Jwk) -> Result<&'k EcKey> {
 const COORDINATE_LENGTH: &str = "EC coordinate has the wrong length for crv";
 /// Detail for a public point that is off the curve (SEC 1 v2 §3.2.2.1).
 const POINT_INVALID: &str = "EC point is not on the curve";
-/// Detail for a `d` that is not exactly the field size (RFC 7518 §6.2.2.1).
-const SCALAR_LENGTH: &str = "EC private key d has the wrong length for crv";
-/// Detail for a `d` outside [1, n − 1] (SEC 1 v2 §3.2.1).
-const SCALAR_INVALID: &str = "EC private key d is out of range";
 
 /// The per-curve primitives. Each curve crate exposes its ECDSA types only
 /// as concrete aliases (`pXXX::ecdsa::{Signature, SigningKey,
@@ -183,48 +193,30 @@ macro_rules! curve_ops {
             use $krate::ecdsa::{Signature, SigningKey, VerifyingKey};
             use $krate::{FieldBytes, Sec1Point};
 
-            use super::{COORDINATE_LENGTH, POINT_INVALID, SCALAR_INVALID, SCALAR_LENGTH};
+            use super::{COORDINATE_LENGTH, POINT_INVALID};
             use crate::error::{Error, Result};
             use crate::rng::CryptoRngAdapter;
 
-            /// The signing key for the private scalar `d`
-            /// (RFC 7518 §6.2.2.1).
-            ///
-            /// `d` must be exactly the field size: it is borrowed as
-            /// `FieldBytes` (no copy, no zero-padding of a short value into
-            /// another key, as `from_slice` would), and must be in
-            /// [1, n − 1] (SEC 1 v2 §3.2.1). The `SigningKey` wipes its
-            /// scalar on drop.
-            ///
-            /// # Errors
-            ///
-            /// [`Error::InvalidKey`] for a wrong length or an out-of-range
-            /// scalar.
-            pub(crate) fn signing_key(d: &[u8]) -> Result<SigningKey> {
-                let d = <&FieldBytes>::try_from(d).map_err(|_| Error::InvalidKey(SCALAR_LENGTH))?;
-                SigningKey::from_bytes(d).map_err(|_| Error::InvalidKey(SCALAR_INVALID))
-            }
-
-            /// RFC 7518 §3.4 signing: ECDSA with the curve's hash and a
-            /// hedged RFC 6979 nonce (`try_sign_with_rng`, never the
-            /// deterministic `Signer::sign`; ADR 0005), S normalized to low
-            /// form (ADR 0026 §5), serialized as R‖S of exactly twice the
-            /// field size.
+            /// RFC 7518 §3.4 signing with `key`, the signing key JWK
+            /// import built once (`jwk::EcSigningKey`, ADR 0043 §3): ECDSA
+            /// with the curve's hash and a hedged RFC 6979 nonce
+            /// (`try_sign_with_rng`, never the deterministic
+            /// `Signer::sign`; ADR 0005), S normalized to low form
+            /// (ADR 0026 §5), serialized as R‖S of exactly twice the field
+            /// size.
             ///
             /// # Errors
             ///
-            /// [`Error::InvalidKey`] from [`signing_key`];
             /// [`Error::RandomnessUnavailable`] if `rng` fails. With a valid
             /// key that is the only way `try_sign_with_rng` can fail in
             /// `ecdsa` 0.17.1 (resolved through the curve crates; p521
             /// 0.14.1 requires at least 0.17.1): it draws one field element
             /// of entropy and then signs infallibly.
             pub(crate) fn sign(
-                d: &[u8],
+                key: &SigningKey,
                 signing_input: &[u8],
                 rng: &mut CryptoRngAdapter<'_>,
             ) -> Result<Vec<u8>> {
-                let key = signing_key(d)?;
                 let signature: Signature = key
                     .try_sign_with_rng(rng, signing_input)
                     .map_err(|_| Error::RandomnessUnavailable)?;
@@ -824,34 +816,96 @@ mod tests {
     }
 
     #[test]
-    fn private_scalar_is_checked_at_use() {
-        // RFC 7518 §6.2.2.1: d is exactly ceil(log2(n)/8) octets. A short
-        // d must not be zero-padded into another key (SecretKey::from_slice
-        // would pad it), so the length is checked first. Import already
-        // rejects these (ADR 0041 §4); the family checks again.
-        let code = |r: Result<()>| r.map_err(|e| e.code());
+    fn private_scalar_is_checked_where_import_builds_the_signing_key() {
+        // RFC 7518 §6.2.2.1: d is exactly ceil(log2(n)/8) octets, and
+        // SEC 1 v2 §3.2.1: d is in [1, n - 1]. JWK import builds the
+        // signing key once and checks both there (a short d is never
+        // zero-padded into another key), so `sign` never sees such a d.
+        let e = crate::util::b64url_encode;
+        let detail = |crv: &str, x: &str, y: &str, d: &[u8]| {
+            let d = e(d);
+            let json = format!(r#"{{"kty":"EC","crv":"{crv}","x":"{x}","y":"{y}","d":"{d}"}}"#);
+            match Jwk::from_json(json.as_bytes()) {
+                Err(Error::InvalidKey(detail)) => detail,
+                other => panic!("{crv} {d}: {other:?}"),
+            }
+        };
+        let n256 = hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
         let d = b64(A3_D);
-        let n = hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
-        assert_eq!(code(p256_ops::signing_key(&d).map(|_| ())), Ok(()));
-        for bad in [
-            d[1..].to_vec(),
-            [vec![0], d.clone()].concat(),
-            vec![0; 32],
-            n,
-        ] {
+        let short = &d[1..];
+        assert_eq!(
+            detail("P-256", A3_X, A3_Y, short),
+            "d has the wrong length for crv"
+        );
+        assert_eq!(
+            detail("P-256", A3_X, A3_Y, &[vec![0], d.clone()].concat()),
+            "d has the wrong length for crv"
+        );
+        for bad in [vec![0; 32], n256] {
             assert_eq!(
-                code(p256_ops::signing_key(&bad).map(|_| ())),
-                Err("InvalidKey"),
-                "{} octets",
-                bad.len()
+                detail("P-256", A3_X, A3_Y, &bad),
+                "EC private key d is out of range"
             );
         }
-        let d = b64(A4_D);
-        assert!(p521_ops::signing_key(&d).is_ok());
-        assert!(p521_ops::signing_key(&d[1..]).is_err());
-        assert!(p384_ops::signing_key(&[0x38; 47]).is_err());
-        assert!(k256_ops::signing_key(&[0x6b; 31]).is_err());
-        assert!(k256_ops::signing_key(&[0; 32]).is_err());
+        // Every curve: 0 and all-ones (at least n) are out of range.
+        for alg in &ALL {
+            let key = private_key(alg);
+            let KeyMaterial::Ec(ec) = key.material() else {
+                panic!("{alg}");
+            };
+            let (crv, x, y) = (ec.crv().as_str(), e(ec.x()), e(ec.y()));
+            let len = ec.crv().coordinate_len();
+            for bad in [vec![0; len], vec![0xff; len]] {
+                assert_eq!(
+                    detail(crv, &x, &y, &bad),
+                    "EC private key d is out of range",
+                    "{alg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signing_uses_the_key_import_built_for_every_curve() {
+        // ADR 0043 §3: import builds the signing key of `d` on the key's own
+        // curve once and keeps it, so its public point d·G is (x, y); `sign`
+        // uses it, and the signature verifies under the public key alone.
+        // The public part drops it with `d`.
+        macro_rules! point {
+            ($key:expr) => {{
+                let point = $key.verifying_key().to_sec1_point(false);
+                (point.x().unwrap().to_vec(), point.y().unwrap().to_vec())
+            }};
+        }
+        for alg in &ALL {
+            let key = private_key(alg);
+            let KeyMaterial::Ec(ec) = key.material() else {
+                panic!("{alg}");
+            };
+            let (x, y) = match (alg, ec.signing_key()) {
+                (A::ES256, Some(EcSigningKey::P256(k))) => point!(k),
+                (A::ES384, Some(EcSigningKey::P384(k))) => point!(k),
+                (A::ES512, Some(EcSigningKey::P521(k))) => point!(k),
+                (A::ES256K, Some(EcSigningKey::Secp256k1(k))) => point!(k),
+                _ => panic!("{alg}: no signing key on its curve"),
+            };
+            assert_eq!((x.as_slice(), y.as_slice()), (ec.x(), ec.y()), "{alg}");
+            let public = key.to_public().unwrap();
+            let sig = sign(alg, &key, b"input").unwrap();
+            assert_eq!(verify(alg, &public, b"input", &sig), Ok(()), "{alg}");
+            let KeyMaterial::Ec(public) = public.material() else {
+                panic!("{alg}");
+            };
+            assert!(
+                public.signing_key().is_none() && public.d().is_none(),
+                "{alg}"
+            );
+            assert_eq!(
+                sign(alg, &key.to_public().unwrap(), b"input"),
+                Err(Error::KeyAlgorithmMismatch),
+                "{alg}"
+            );
+        }
     }
 
     #[test]

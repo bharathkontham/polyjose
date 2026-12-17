@@ -212,7 +212,7 @@ use std::collections::BTreeSet;
 
 use p256::elliptic_curve::sec1::{FromSec1Point, ModulusSize, Sec1Point, ToSec1Point};
 use p256::elliptic_curve::{
-    AffinePoint, Curve, CurveArithmetic, FieldBytes, FieldBytesSize, PublicKey, SecretKey,
+    AffinePoint, CurveArithmetic, FieldBytes, FieldBytesSize, ProjectivePoint, PublicKey,
 };
 use subtle::ConstantTimeEq as _;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -781,14 +781,111 @@ impl ZeroizeOnDrop for RsaKey {}
 /// (ADR 0007, ADR 0041 §4), and `d` is the private key of (`x`, `y`)
 /// (ADR 0043 §3).
 ///
-/// `d` is held in a buffer that is wiped on drop, and `Debug` prints
-/// `"<redacted>"` instead of it.
+/// A private key also holds the curve crate's ECDSA signing key for `d`,
+/// built once at import: building it derives the public point d·G
+/// (SEC 1 v2 §3.2.1), which import compares with (`x`, `y`) (ADR 0043 §3).
+/// ES256, ES384, ES512 and ES256K sign with that key (RFC 7518 §3.4,
+/// RFC 8812 §3.2), so no signature derives d·G again. `d` itself stays for
+/// export and ECDH-ES (RFC 7518 §4.6).
+///
+/// `d` is held in a buffer that is wiped on drop, the signing key wipes its
+/// scalar on drop, and `Debug` prints `"<redacted>"` instead of either.
 #[derive(Clone)]
 pub struct EcKey {
     crv: EcCurve,
     x: Vec<u8>,
     y: Vec<u8>,
-    d: Option<Zeroizing<Vec<u8>>>,
+    private: Option<EcPrivate>,
+}
+
+/// The private part of an [`EcKey`]: `d` and the signing key built from it
+/// at import. Both exist together or not at all, so a private key without
+/// its signing key cannot be represented.
+#[derive(Clone)]
+struct EcPrivate {
+    /// `d`, the private scalar (RFC 7518 §6.2.2.1), for export and
+    /// ECDH-ES.
+    d: Zeroizing<Vec<u8>>,
+    /// The ECDSA signing key of `d` on the key's curve, whose public point
+    /// import checked to be (`x`, `y`). Boxed, so moving the [`Jwk`] never
+    /// copies the scalar.
+    signing_key: Box<EcSigningKey>,
+}
+
+/// The curve crate's ECDSA signing key of a private [`EcKey`]
+/// (RFC 7518 §3.4, RFC 8812 §3.2), one variant per curve, always the
+/// key's own curve (only [`parse_ec`] builds one). Each wipes its scalar on
+/// drop (`ecdsa` 0.17.1 `Drop`) and keeps its public point d·G, computed
+/// once when it was built.
+#[derive(Clone)]
+pub(crate) enum EcSigningKey {
+    /// P-256 (ES256).
+    P256(p256::ecdsa::SigningKey),
+    /// P-384 (ES384).
+    P384(p384::ecdsa::SigningKey),
+    /// P-521 (ES512).
+    P521(p521::ecdsa::SigningKey),
+    /// secp256k1 (ES256K).
+    Secp256k1(k256::ecdsa::SigningKey),
+}
+
+impl EcSigningKey {
+    /// The signing key of the private scalar `d` on `crv`
+    /// (RFC 7518 §6.2.2.1). Building it is the one derivation of d·G.
+    ///
+    /// `d` must be exactly the field size: it is borrowed as the curve's
+    /// `FieldBytes` (no copy, and no zero-padding of a short value into
+    /// another key, as `from_slice` would), and must be in [1, n − 1]
+    /// (SEC 1 v2 §3.2.1), which `SigningKey::from_bytes` checks
+    /// (`SecretKey::from_bytes` rejects 0 and every value ≥ n). The key is
+    /// boxed as soon as it is built, so the [`Jwk`] that keeps it can move
+    /// without copying the scalar.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidKey`]`(EC_SCALAR_INVALID)` if `d` is not in
+    /// [1, n − 1] (the caller has checked its length; a wrong one is
+    /// refused here too).
+    fn new(crv: EcCurve, d: &[u8]) -> Result<Box<EcSigningKey>> {
+        // The curve crates expose their ECDSA types only as concrete aliases
+        // (`pXXX::ecdsa::SigningKey`), so the one constructor is spelled out
+        // per curve.
+        macro_rules! signing_key {
+            ($krate:ident, $variant:ident) => {
+                EcSigningKey::$variant(
+                    <&$krate::FieldBytes>::try_from(d)
+                        .ok()
+                        .and_then(|d| $krate::ecdsa::SigningKey::from_bytes(d).ok())
+                        .ok_or(Error::InvalidKey(EC_SCALAR_INVALID))?,
+                )
+            };
+        }
+        Ok(Box::new(match crv {
+            EcCurve::P256 => signing_key!(p256, P256),
+            EcCurve::P384 => signing_key!(p384, P384),
+            EcCurve::P521 => signing_key!(p521, P521),
+            EcCurve::Secp256k1 => signing_key!(k256, Secp256k1),
+        }))
+    }
+
+    /// Whether the public point this key derived when it was built is
+    /// (`x`, `y`) (ADR 0043 §3; [`point_matches`]).
+    fn is_key_of(&self, x: &[u8], y: &[u8]) -> bool {
+        match self {
+            EcSigningKey::P256(key) => {
+                point_matches::<p256::NistP256>(x, y, key.verifying_key().as_affine())
+            }
+            EcSigningKey::P384(key) => {
+                point_matches::<p384::NistP384>(x, y, key.verifying_key().as_affine())
+            }
+            EcSigningKey::P521(key) => {
+                point_matches::<p521::NistP521>(x, y, key.verifying_key().as_affine())
+            }
+            EcSigningKey::Secp256k1(key) => {
+                point_matches::<k256::Secp256k1>(x, y, key.verifying_key().as_affine())
+            }
+        }
+    }
 }
 
 impl EcKey {
@@ -811,21 +908,28 @@ impl EcKey {
 
     /// Whether the private scalar `d` is present (RFC 7518 §6.2.2).
     pub fn is_private(&self) -> bool {
-        self.d.is_some()
+        self.private.is_some()
     }
 
     /// The private scalar `d`, if present (RFC 7518 §6.2.2.1).
     pub(crate) fn d(&self) -> Option<&[u8]> {
-        self.d.as_deref().map(Vec::as_slice)
+        self.private.as_ref().map(|private| private.d.as_slice())
     }
 
-    /// The public part: the same point without `d`.
+    /// The ECDSA signing key built at import, if this is a private key: the
+    /// key of `d` on [`EcKey::crv`], whose public point is (`x`, `y`)
+    /// (ADR 0043 §3).
+    pub(crate) fn signing_key(&self) -> Option<&EcSigningKey> {
+        self.private.as_ref().map(|private| &*private.signing_key)
+    }
+
+    /// The public part: the same point without `d` and its signing key.
     fn to_public(&self) -> EcKey {
         EcKey {
             crv: self.crv,
             x: self.x.clone(),
             y: self.y.clone(),
-            d: None,
+            private: None,
         }
     }
 }
@@ -836,14 +940,15 @@ impl fmt::Debug for EcKey {
         s.field("crv", &self.crv)
             .field("x", &b64url_encode(&self.x))
             .field("y", &b64url_encode(&self.y));
-        if self.d.is_some() {
+        if self.private.is_some() {
             s.field("d", &REDACTED);
         }
         s.finish()
     }
 }
 
-/// The only secret, `d`, is a [`Zeroizing`] buffer.
+/// The only secrets, `d` and the signing key's scalar, are a [`Zeroizing`]
+/// buffer and a curve crate `SigningKey`, which wipes its scalar on drop.
 impl ZeroizeOnDrop for EcKey {}
 
 /// An octet key pair (`kty` `OKP`, RFC 8037 §2): the public key `x` and,
@@ -856,19 +961,43 @@ impl ZeroizeOnDrop for EcKey {}
 /// `X25519` `x` can be any 32 octets (RFC 7748 §5), and an `X25519` `d`
 /// must derive `x` (RFC 7748 §6.1, ADR 0043 §3).
 ///
-/// `d` is held in a buffer that is wiped on drop, and `Debug` prints
-/// `"<redacted>"` instead of it.
+/// An `Ed25519` private key is held as the ed25519-dalek `SigningKey`
+/// that import built from the seed `d` to derive the public key A
+/// (RFC 8032 §5.1.5) and compare it with `x` (RFC 8037 §2, ADR 0043 §3).
+/// EdDSA signs with that key (RFC 8032 §5.1.6), so no signature derives A
+/// again. The key is the only copy of the seed: `d` and every export read
+/// it from there, so `d` and the signing key cannot diverge. An `X25519`
+/// private key holds `d`.
+///
+/// The seed and `d` are wiped on drop, and `Debug` prints `"<redacted>"`
+/// instead of them.
 #[derive(Clone)]
 pub struct OkpKey {
-    crv: OkpCurve,
     x: Vec<u8>,
-    d: Option<Zeroizing<Vec<u8>>>,
+    secret: OkpSecret,
+}
+
+/// The curve of an [`OkpKey`] and, for a private key, its secret. The
+/// curve and the form of the secret come together, so an `Ed25519` private
+/// key without its signing key cannot be represented.
+#[derive(Clone)]
+enum OkpSecret {
+    /// `Ed25519` (RFC 8037 §2): the signing key built from the seed `d` at
+    /// import (RFC 8032 §5.1.5), whose public key is `x`. Boxed, so moving
+    /// the [`Jwk`] never copies the seed; ed25519-dalek's `zeroize` feature
+    /// wipes it on drop.
+    Ed25519(Option<Box<ed25519_dalek::SigningKey>>),
+    /// `X25519` (RFC 8037 §2, RFC 7748 §6.1): the private key `d`.
+    X25519(Option<Zeroizing<Vec<u8>>>),
 }
 
 impl OkpKey {
     /// `crv`: the subtype of the key (RFC 8037 §2).
     pub fn crv(&self) -> OkpCurve {
-        self.crv
+        match self.secret {
+            OkpSecret::Ed25519(_) => OkpCurve::Ed25519,
+            OkpSecret::X25519(_) => OkpCurve::X25519,
+        }
     }
 
     /// `x`: the public key, [`OkpCurve::key_len`] octets (RFC 8037 §2).
@@ -878,20 +1007,39 @@ impl OkpKey {
 
     /// Whether the private key `d` is present (RFC 8037 §2).
     pub fn is_private(&self) -> bool {
-        self.d.is_some()
+        match &self.secret {
+            OkpSecret::Ed25519(key) => key.is_some(),
+            OkpSecret::X25519(d) => d.is_some(),
+        }
     }
 
-    /// The private key `d`, if present (RFC 8037 §2).
+    /// The private key `d`, if present (RFC 8037 §2). For `Ed25519` it is
+    /// the seed (RFC 8032 §5.1.5) read from the signing key, its only copy.
     pub(crate) fn d(&self) -> Option<&[u8]> {
-        self.d.as_deref().map(Vec::as_slice)
+        match &self.secret {
+            OkpSecret::Ed25519(key) => key.as_deref().map(|key| &key.as_bytes()[..]),
+            OkpSecret::X25519(d) => d.as_deref().map(Vec::as_slice),
+        }
     }
 
-    /// The public part: the same key without `d`.
+    /// The Ed25519 signing key built at import, if this is an `Ed25519`
+    /// private key: the key of the seed `d`, whose public key import
+    /// checked to be `x` (RFC 8037 §2, ADR 0043 §3).
+    pub(crate) fn ed25519_signing_key(&self) -> Option<&ed25519_dalek::SigningKey> {
+        match &self.secret {
+            OkpSecret::Ed25519(key) => key.as_deref(),
+            OkpSecret::X25519(_) => None,
+        }
+    }
+
+    /// The public part: the same key without `d` (or the signing key).
     fn to_public(&self) -> OkpKey {
         OkpKey {
-            crv: self.crv,
             x: self.x.clone(),
-            d: None,
+            secret: match self.secret {
+                OkpSecret::Ed25519(_) => OkpSecret::Ed25519(None),
+                OkpSecret::X25519(_) => OkpSecret::X25519(None),
+            },
         }
     }
 }
@@ -899,16 +1047,18 @@ impl OkpKey {
 impl fmt::Debug for OkpKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("OkpKey");
-        s.field("crv", &self.crv)
+        s.field("crv", &self.crv())
             .field("x", &b64url_encode(&self.x));
-        if self.d.is_some() {
+        if self.is_private() {
             s.field("d", &REDACTED);
         }
         s.finish()
     }
 }
 
-/// The only secret, `d`, is a [`Zeroizing`] buffer.
+/// The only secret, the seed or `d`, is held by an ed25519-dalek
+/// `SigningKey` (wiped on drop by its `zeroize` feature) or a [`Zeroizing`]
+/// buffer.
 impl ZeroizeOnDrop for OkpKey {}
 
 /// The key-type-specific part of a [`Jwk`] (RFC 7518 §6, RFC 8037 §2).
@@ -966,7 +1116,7 @@ impl KeyMaterial {
             (A::ES384, KeyMaterial::Ec(key)) => key.crv == EcCurve::P384,
             (A::ES512, KeyMaterial::Ec(key)) => key.crv == EcCurve::P521,
             (A::ES256K, KeyMaterial::Ec(key)) => key.crv == EcCurve::Secp256k1,
-            (A::EdDSA | A::Ed25519, KeyMaterial::Okp(key)) => key.crv == OkpCurve::Ed25519,
+            (A::EdDSA | A::Ed25519, KeyMaterial::Okp(key)) => key.crv() == OkpCurve::Ed25519,
             // Every variant is listed (no `_` for `alg`), so a new
             // algorithm does not compile until it has a row above.
             (
@@ -1044,7 +1194,7 @@ impl KeyMaterial {
             (
                 A::EcdhEs | A::EcdhEsA128KW | A::EcdhEsA192KW | A::EcdhEsA256KW,
                 KeyMaterial::Okp(key),
-            ) => key.crv == OkpCurve::X25519,
+            ) => key.crv() == OkpCurve::X25519,
             // Every variant is listed (no `_` for `alg`), so a new
             // algorithm does not compile until it has a row above.
             (
@@ -1291,14 +1441,15 @@ impl Jwk {
                 o.push(member("crv", key.crv.as_str()));
                 o.push(member("x", b64url_encode(&key.x)));
                 o.push(member("y", b64url_encode(&key.y)));
-                if let Some(d) = &key.d {
+                if let Some(d) = key.d() {
                     o.push(member("d", b64url_encode(d)));
                 }
             }
             KeyMaterial::Okp(key) => {
-                o.push(member("crv", key.crv.as_str()));
+                o.push(member("crv", key.crv().as_str()));
                 o.push(member("x", b64url_encode(&key.x)));
-                if let Some(d) = &key.d {
+                // An Ed25519 `d` is read from its signing key, its only copy.
+                if let Some(d) = key.d() {
                     o.push(member("d", b64url_encode(d)));
                 }
             }
@@ -1418,7 +1569,7 @@ impl Jwk {
                 o.insert("y", b64url_encode(&key.y));
             }
             KeyMaterial::Okp(key) => {
-                o.insert("crv", key.crv.as_str());
+                o.insert("crv", key.crv().as_str());
                 o.insert("kty", KeyType::Okp.as_str());
                 o.insert("x", b64url_encode(&key.x));
             }
@@ -1558,12 +1709,23 @@ impl Jwk {
     /// Test builds only: an `OKP` key that skips every import check, so a
     /// family can prove its own defence-in-depth checks on a key import
     /// would refuse (ADR 0043 §3: signing keeps its own check).
+    ///
+    /// An `Ed25519` `d` must be a 32-octet seed: like import, this builds
+    /// and stores the key's own `SigningKey` from it (RFC 8032 §5.1.5), but
+    /// never compares its public key with `x`.
     pub(crate) fn okp_unchecked(crv: OkpCurve, x: &[u8], d: Option<&[u8]>) -> Jwk {
+        let secret = match crv {
+            OkpCurve::Ed25519 => OkpSecret::Ed25519(d.map(|d| {
+                let seed = <&ed25519_dalek::SecretKey>::try_from(d)
+                    .expect("okp_unchecked: an Ed25519 d is a 32-octet seed");
+                Box::new(ed25519_dalek::SigningKey::from_bytes(seed))
+            })),
+            OkpCurve::X25519 => OkpSecret::X25519(d.map(|d| Zeroizing::new(d.to_vec()))),
+        };
         Jwk {
             material: KeyMaterial::Okp(OkpKey {
-                crv,
                 x: x.to_vec(),
-                d: d.map(|d| Zeroizing::new(d.to_vec())),
+                secret,
             }),
             key_use: None,
             key_ops: None,
@@ -1861,6 +2023,16 @@ fn parse_rsa_private(object: &Object) -> Result<Option<RsaPrivateParts>> {
 }
 
 /// `kty` `EC` (RFC 7518 §6.2, RFC 8812 §3.1).
+///
+/// The checks run in this order, each with its own [`Error::InvalidKey`]
+/// detail: the lengths of `x`, `y` and `d`, the point (ADR 0041 §4), the
+/// range of `d`, then d·G against (`x`, `y`) (ADR 0043 §3).
+///
+/// **A private key is derived once, here.** The curve crate's ECDSA
+/// `SigningKey` of `d` checks the range of `d` and derives d·G
+/// (SEC 1 v2 §3.2.1); d·G must be (`x`, `y`). That key is kept in the
+/// [`EcKey`], and ES256/384/512/256K sign with it (RFC 7518 §3.4,
+/// RFC 8812 §3.2), so signing never derives d·G again.
 fn parse_ec(object: &Object, crv: EcCurve) -> Result<EcKey> {
     let len = crv.coordinate_len();
     // RFC 7518 §6.2.1.2–§6.2.1.3: `x` and `y` MUST be the full size of a
@@ -1895,16 +2067,22 @@ fn parse_ec(object: &Object, crv: EcCurve) -> Result<EcKey> {
     if !ec_point_is_valid(crv, &x, &y) {
         return Err(Error::InvalidKey(EC_POINT_INVALID));
     }
-    if d.as_ref().is_some_and(|d| !ec_scalar_is_valid(crv, d)) {
-        return Err(Error::InvalidKey(EC_SCALAR_INVALID));
-    }
-    // ADR 0043 §3: last, a private key must be the key of its own point.
-    if d.as_ref()
-        .is_some_and(|d| !ec_private_matches(crv, &x, &y, d))
-    {
-        return Err(Error::InvalidKey(EC_PRIVATE_MISMATCH));
-    }
-    Ok(EcKey { crv, x, y, d })
+    let private = match d {
+        None => None,
+        Some(d) => {
+            // The scalar range (SEC 1 v2 §3.2.1): building the signing key
+            // rejects 0 and every value ≥ n, and derives d·G, once.
+            let signing_key = EcSigningKey::new(crv, &d)?;
+            // ADR 0043 §3: last, a private key must be the key of its own
+            // point. The signing key is kept, so ES256/384/512/256K never
+            // derive d·G again (RFC 7518 §3.4, RFC 8812 §3.2).
+            if !signing_key.is_key_of(&x, &y) {
+                return Err(Error::InvalidKey(EC_PRIVATE_MISMATCH));
+            }
+            Some(EcPrivate { d, signing_key })
+        }
+    };
+    Ok(EcKey { crv, x, y, private })
 }
 
 /// Detail for an `EC` public point that is not on its curve.
@@ -1941,54 +2119,24 @@ fn ec_point_is_valid(crv: EcCurve, x: &[u8], y: &[u8]) -> bool {
     }
 }
 
-/// Whether `d` is a private scalar of `crv` in [1, n − 1] (ADR 0041 §4;
-/// SEC 1 v2 §3.2.1: "an integer d in the interval [1, n − 1]";
-/// RFC 7518 §6.2.2.1). `d` is borrowed from its wiped-on-drop buffer, and
-/// the `SecretKey` the curve crate builds from it is wiped when dropped.
-fn ec_scalar_is_valid(crv: EcCurve, d: &[u8]) -> bool {
-    match crv {
-        EcCurve::P256 => scalar_in_range::<p256::NistP256>(d),
-        EcCurve::P384 => scalar_in_range::<p384::NistP384>(d),
-        EcCurve::P521 => scalar_in_range::<p521::NistP521>(d),
-        EcCurve::Secp256k1 => scalar_in_range::<k256::Secp256k1>(d),
-    }
-}
-
-/// Whether the valid scalar `d` is the private key of the valid point
-/// (`x`, `y`) of `crv`: Q = d·G (SEC 1 v2 §3.2.1; RFC 7518 §6.2.2.1: `d`
-/// is "the Elliptic Curve private key value" of the key's point). A
-/// mismatched pair would sign for a key other than the published one
-/// (ADR 0043 §3, the class behind RUSTSEC-2022-0093). The caller has
-/// checked the point and the range of `d`; anything else is a mismatch.
-fn ec_private_matches(crv: EcCurve, x: &[u8], y: &[u8], d: &[u8]) -> bool {
-    match crv {
-        EcCurve::P256 => private_matches_point::<p256::NistP256>(x, y, d),
-        EcCurve::P384 => private_matches_point::<p384::NistP384>(x, y, d),
-        EcCurve::P521 => private_matches_point::<p521::NistP521>(x, y, d),
-        EcCurve::Secp256k1 => private_matches_point::<k256::Secp256k1>(x, y, d),
-    }
-}
-
-/// See [`ec_private_matches`]: the curve crate derives d·G
-/// (`SecretKey::public_key`, in its constant-time arithmetic) and the two
-/// points are compared with `subtle`'s constant-time equality, since the
-/// derived point is computed from the secret. `d` is borrowed from its
-/// wiped-on-drop buffer, and the `SecretKey` built from it is wiped when
-/// dropped.
-fn private_matches_point<C>(x: &[u8], y: &[u8], d: &[u8]) -> bool
+/// Whether the public point `derived`, which the curve crate computed as
+/// d·G from a valid scalar `d` (SEC 1 v2 §3.2.1, in its constant-time
+/// arithmetic) when it built `d`'s signing key ([`EcSigningKey::new`]), is
+/// the valid point (`x`, `y`) of `C`: `d` is then the private key of
+/// (`x`, `y`) (RFC 7518 §6.2.2.1: `d` is "the Elliptic Curve private key
+/// value" of the key's point). A mismatched pair would sign for a key other
+/// than the published one (ADR 0043 §3, the class behind RUSTSEC-2022-0093).
+///
+/// The points are compared with `subtle`'s constant-time equality, since
+/// `derived` is computed from the secret. The caller has checked the point;
+/// anything else is a mismatch.
+fn point_matches<C>(x: &[u8], y: &[u8], derived: &AffinePoint<C>) -> bool
 where
     C: CurveArithmetic,
     AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
     FieldBytesSize<C>: ModulusSize,
 {
-    let (Ok(x), Ok(y), Ok(d)) = (
-        <&FieldBytes<C>>::try_from(x),
-        <&FieldBytes<C>>::try_from(y),
-        <&FieldBytes<C>>::try_from(d),
-    ) else {
-        return false;
-    };
-    let Ok(secret) = SecretKey::<C>::from_bytes(d) else {
+    let (Ok(x), Ok(y)) = (<&FieldBytes<C>>::try_from(x), <&FieldBytes<C>>::try_from(y)) else {
         return false;
     };
     let point = Sec1Point::<C>::from_affine_coordinates(x, y, false);
@@ -1996,10 +2144,9 @@ where
         return false;
     };
     bool::from(
-        secret
-            .public_key()
+        public
             .to_projective()
-            .ct_eq(&public.to_projective()),
+            .ct_eq(&ProjectivePoint::<C>::from(*derived)),
     )
 }
 
@@ -2018,12 +2165,6 @@ where
     PublicKey::<C>::from_sec1_point(&point)
         .into_option()
         .is_some()
-}
-
-/// See [`ec_scalar_is_valid`]: `SecretKey::from_bytes` rejects 0 and every
-/// value ≥ n.
-fn scalar_in_range<C: Curve>(d: &[u8]) -> bool {
-    <&FieldBytes<C>>::try_from(d).is_ok_and(|d| SecretKey::<C>::from_bytes(d).is_ok())
 }
 
 /// Whether `x` is a usable Ed25519 public key (ADR 0041 §4, ADR 0026 §6):
@@ -2055,24 +2196,41 @@ pub(crate) fn ed25519_public_is_valid(x: &[u8]) -> bool {
     canonical && !key.is_weak() && point.is_torsion_free()
 }
 
-/// Whether the 32-octet seed `d` is the private key of the Ed25519 public
-/// key `x` (RFC 8037 §2: `d` is the private key of `x`; RFC 8032 §5.1.5
-/// derives the public key from the seed). A mismatched pair would sign for
-/// a key other than the published one, the root of RUSTSEC-2022-0093
-/// (ADR 0043 §3). ed25519-dalek derives the key (`SigningKey::from_bytes`,
-/// `SigningKey::verifying_key`); the `SigningKey` is wiped on drop (its
-/// `zeroize` feature), `d` is borrowed from its wiped-on-drop buffer, and
-/// the comparison uses `subtle`'s constant-time equality, since the
-/// derived key is computed from the secret.
-fn ed25519_private_matches(x: &[u8], d: &[u8]) -> bool {
-    let Ok(seed) = <&ed25519_dalek::SecretKey>::try_from(d) else {
-        return false;
-    };
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(seed);
-    bool::from(signing_key.verifying_key().as_bytes()[..].ct_eq(x))
+/// The Ed25519 signing key of the 32-octet seed `d`, if `d` is the private
+/// key of the public key `x` (RFC 8037 §2: `d` is the private key of `x`).
+///
+/// ed25519-dalek's `SigningKey::from_bytes` derives the public key A from
+/// the seed (RFC 8032 §5.1.5: SHA-512, pruning, \[s\]B), and A is compared
+/// with `x` with `subtle`'s constant-time equality, since it is computed
+/// from the secret. A mismatched pair would sign for a key other than the
+/// published one, the root of RUSTSEC-2022-0093 (ADR 0043 §3).
+///
+/// On a match the key is returned, so the caller keeps it and EdDSA signs
+/// with it (RFC 8032 §5.1.6) instead of deriving A a second time. Every safe
+/// `SigningKey` constructor derives A from the seed, so the key's A is
+/// always the one derived from its own seed. It is boxed as soon as it is
+/// built, so the [`Jwk`] that keeps it can move without copying the seed;
+/// its `zeroize` feature wipes it on drop, also when it is refused here.
+/// `d` is borrowed from its wiped-on-drop buffer.
+fn ed25519_signing_key(x: &[u8], d: &[u8]) -> Option<Box<ed25519_dalek::SigningKey>> {
+    let seed = <&ed25519_dalek::SecretKey>::try_from(d).ok()?;
+    let signing_key = Box::new(ed25519_dalek::SigningKey::from_bytes(seed));
+    bool::from(signing_key.verifying_key().as_bytes()[..].ct_eq(x)).then_some(signing_key)
 }
 
 /// `kty` `OKP` (RFC 8037 §2).
+///
+/// The checks run in this order, each with its own [`Error::InvalidKey`]
+/// detail: the length of `x`, the length of `d`, an `Ed25519` `x`
+/// ([`ed25519_public_is_valid`]), then `d` against `x` (ADR 0043 §3).
+///
+/// **An `Ed25519` key is derived once, here.** The seed `d` becomes an
+/// ed25519-dalek `SigningKey`, which derives the public key A
+/// (RFC 8032 §5.1.5); A must be `x` (RFC 8037 §2). That key is kept in
+/// the [`OkpKey`] as the only copy of the seed, and EdDSA signs with it
+/// (RFC 8032 §5.1.6), so signing never derives A again and never signs
+/// with an A that was not derived from the seed (ADR 0043 §3,
+/// RUSTSEC-2022-0093).
 fn parse_okp(object: &Object, crv: OkpCurve) -> Result<OkpKey> {
     let len = crv.key_len();
     // RFC 8037 §2: `x` MUST be present; RFC 8032 §5.1.5 and RFC 7748 §5
@@ -2106,13 +2264,27 @@ fn parse_okp(object: &Object, crv: OkpCurve) -> Result<OkpKey> {
     }
     // ADR 0043 §3: last, a private key must be the key of its own `x`:
     // Ed25519 per RFC 8032 §5.1.5, X25519 per RFC 7748 §6.1 (x = X25519(d, 9)).
-    if crv == OkpCurve::Ed25519 && d.as_ref().is_some_and(|d| !ed25519_private_matches(&x, d)) {
-        return Err(Error::InvalidKey(ED25519_PRIVATE_MISMATCH));
-    }
-    if crv == OkpCurve::X25519 && d.as_ref().is_some_and(|d| !x25519_private_matches(&x, d)) {
-        return Err(Error::InvalidKey(X25519_PRIVATE_MISMATCH));
-    }
-    Ok(OkpKey { crv, x, d })
+    let secret = match crv {
+        // The Ed25519 public key is derived from the seed once, here, and
+        // the signing key that derived it is kept as the only copy of the
+        // seed: EdDSA signs with it (RFC 8032 §5.1.6, RFC 8037 §3.1). The
+        // decoded `d` buffer is wiped when it drops at the end of this
+        // function.
+        OkpCurve::Ed25519 => OkpSecret::Ed25519(
+            d.as_deref()
+                .map(|d| {
+                    ed25519_signing_key(&x, d).ok_or(Error::InvalidKey(ED25519_PRIVATE_MISMATCH))
+                })
+                .transpose()?,
+        ),
+        OkpCurve::X25519 => {
+            if d.as_ref().is_some_and(|d| !x25519_private_matches(&x, d)) {
+                return Err(Error::InvalidKey(X25519_PRIVATE_MISMATCH));
+            }
+            OkpSecret::X25519(d)
+        }
+    };
+    Ok(OkpKey { x, secret })
 }
 
 /// RFC 7517 §4.3: if both `use` and `key_ops` are present, "the
@@ -2366,6 +2538,11 @@ mod tests {
             let material = format!("{:?}", jwk.material());
             assert!(material.contains("\"<redacted>\""), "{material}");
             assert!(!material.contains(secret), "{material}");
+            // The signing key kept at import is never printed.
+            for printed in [&debug, &material] {
+                assert!(!printed.contains("SigningKey"), "{printed}");
+                assert!(!printed.contains("verifying_key"), "{printed}");
+            }
         }
         // Unknown members show their names only.
         let debug = format!("{:?}", parse(&oct_json()));
@@ -2392,6 +2569,13 @@ mod tests {
         assert_zeroize_on_drop::<OkpKey>();
         assert_zeroize_on_drop::<KeyMaterial>();
         assert_zeroize_on_drop::<Jwk>();
+        // The signing keys kept at import wipe their secret on drop:
+        // ed25519-dalek through its `zeroize` feature, `ecdsa` 0.17.1 always.
+        assert_zeroize_on_drop::<ed25519_dalek::SigningKey>();
+        assert_zeroize_on_drop::<p256::ecdsa::SigningKey>();
+        assert_zeroize_on_drop::<p384::ecdsa::SigningKey>();
+        assert_zeroize_on_drop::<p521::ecdsa::SigningKey>();
+        assert_zeroize_on_drop::<k256::ecdsa::SigningKey>();
         // The secret fields are `Zeroizing` buffers (checked by type), and
         // they hold the decoded octets.
         let oct = parse(&oct_json());
@@ -2407,15 +2591,18 @@ mod tests {
         let KeyMaterial::Ec(key) = ec.material() else {
             panic!("not EC");
         };
-        let d: &Option<Zeroizing<Vec<u8>>> = &key.d;
-        assert_eq!(d.as_deref().map(Vec::len), Some(32));
+        let d: Option<&Zeroizing<Vec<u8>>> = key.private.as_ref().map(|private| &private.d);
+        assert_eq!(d.map(|d| d.len()), Some(32));
         assert_eq!(key.d().map(<[u8]>::to_vec), b64url_decode(EC_D).ok());
         let okp = parse(OKP_PRIVATE);
         let KeyMaterial::Okp(key) = okp.material() else {
             panic!("not OKP");
         };
-        let d: &Option<Zeroizing<Vec<u8>>> = &key.d;
-        assert_eq!(d.as_deref().map(Vec::len), Some(32));
+        // An Ed25519 seed lives only in its boxed ed25519-dalek SigningKey.
+        let OkpSecret::Ed25519(Some(signing_key)) = &key.secret else {
+            panic!("not an Ed25519 private key");
+        };
+        let _: &ed25519_dalek::SigningKey = signing_key;
         assert_eq!(key.d().map(<[u8]>::to_vec), b64url_decode(OKP_D).ok());
         // Serialized private keys come back in a wiped-on-drop string.
         let json: Zeroizing<String> = okp.to_json();
@@ -2427,11 +2614,118 @@ mod tests {
         // No spare capacity: a buffer that never grew left no stale copy.
         let ec = parse(EC_PRIVATE);
         if let KeyMaterial::Ec(key) = ec.material() {
-            assert_eq!(key.d.as_ref().map(|d| d.capacity()), Some(32));
+            let d = key.private.as_ref().map(|private| private.d.capacity());
+            assert_eq!(d, Some(32));
         }
         let oct = parse(&oct_json());
         if let KeyMaterial::Oct(key) = oct.material() {
             assert_eq!(key.k.capacity(), 64);
+        }
+    }
+
+    #[test]
+    fn an_ed25519_private_key_keeps_its_signing_key_as_the_only_seed_copy() {
+        // RFC 8032 §5.1.5, RFC 8037 §2, ADR 0043 §3: import keeps the
+        // SigningKey that derived x from the seed, and `d` is read from it,
+        // so the two cannot diverge.
+        let jwk = parse(OKP_PRIVATE);
+        let KeyMaterial::Okp(key) = jwk.material() else {
+            panic!("not OKP");
+        };
+        let signing_key = key.ed25519_signing_key().expect("a private Ed25519 key");
+        assert_eq!(signing_key.verifying_key().as_bytes()[..], *key.x());
+        let d = key.d().expect("a private key");
+        assert!(core::ptr::eq(d.as_ptr(), signing_key.as_bytes().as_ptr()));
+        assert_eq!(b64url_encode(d), OKP_D);
+        // Export reads the same seed.
+        assert!(jwk.to_json().contains(OKP_D));
+        // A clone holds its own signing key, with the same seed.
+        let clone = jwk.clone();
+        let KeyMaterial::Okp(cloned) = clone.material() else {
+            panic!("not OKP");
+        };
+        let cloned_key = cloned.ed25519_signing_key().expect("cloned");
+        assert!(!core::ptr::eq(cloned_key, signing_key));
+        assert_eq!(cloned.d(), key.d());
+        // The public part has neither.
+        let public = jwk.to_public().expect("OKP has a public part");
+        let KeyMaterial::Okp(public) = public.material() else {
+            panic!("not OKP");
+        };
+        assert!(public.ed25519_signing_key().is_none() && public.d().is_none());
+        assert!(!public.is_private() && public.crv() == OkpCurve::Ed25519);
+        // An Ed25519 public key and an X25519 private key have no
+        // Ed25519 signing key; X25519 keeps its `d`.
+        let x25519 = parse(include_str!(
+            "../tests/data/keys/rfc/rfc8037-a6-x25519-pkcs8.jwk.json"
+        ));
+        let KeyMaterial::Okp(x25519) = x25519.material() else {
+            panic!("not OKP");
+        };
+        assert_eq!(x25519.crv(), OkpCurve::X25519);
+        assert!(x25519.ed25519_signing_key().is_none() && x25519.d().is_some());
+    }
+
+    #[test]
+    fn ec_import_checks_keep_their_order_and_errors_on_every_curve() {
+        // ADR 0041 §4, ADR 0043 §3: the point first, then the scalar range
+        // (building the signing key), then d·G = (x, y), each with its own
+        // detail, on every curve. A valid key keeps the signing key of its
+        // own point.
+        let keys = [
+            EC_PRIVATE,
+            include_str!("../tests/data/keys/rfc/rfc9500-testECCP384-sec1.jwk.json"),
+            include_str!("../tests/data/keys/rfc/rfc9500-testECCP521-sec1.jwk.json"),
+            include_str!("../tests/data/keys/rfc/rfc7468-fig12-secp256k1-pkcs8.jwk.json"),
+        ];
+        for json in keys {
+            let jwk = parse(json);
+            let KeyMaterial::Ec(key) = jwk.material() else {
+                panic!("not EC");
+            };
+            let crv = key.crv();
+            let signing_key = key.signing_key().expect("a private EC key");
+            assert!(signing_key.is_key_of(key.x(), key.y()), "{crv:?}");
+            let len = crv.coordinate_len();
+            let mut off_curve = key.y().to_vec();
+            if let Some(last) = off_curve.last_mut() {
+                *last ^= 1;
+            }
+            let mut one = vec![0; len];
+            if let Some(last) = one.last_mut() {
+                *last = 1;
+            }
+            let err = |y: &[u8], d: &[u8]| {
+                let json = format!(
+                    r#"{{"kty":"EC","crv":"{}","x":"{}","y":"{}","d":"{}"}}"#,
+                    crv.as_str(),
+                    b64url_encode(key.x()),
+                    b64url_encode(y),
+                    b64url_encode(d)
+                );
+                Jwk::from_json(json.as_bytes()).err()
+            };
+            let invalid = |detail| Some(Error::InvalidKey(detail));
+            // An off-curve point wins over a bad scalar.
+            assert_eq!(
+                err(&off_curve, &vec![0; len]),
+                invalid(EC_POINT_INVALID),
+                "{crv:?}"
+            );
+            // A bad scalar (0, or all ones, at least n) wins over a mismatch.
+            assert_eq!(
+                err(key.y(), &vec![0; len]),
+                invalid(EC_SCALAR_INVALID),
+                "{crv:?}"
+            );
+            assert_eq!(
+                err(key.y(), &vec![0xff; len]),
+                invalid(EC_SCALAR_INVALID),
+                "{crv:?}"
+            );
+            // d = 1 is a valid scalar whose point, G, is not (x, y).
+            assert_eq!(err(key.y(), &one), invalid(EC_PRIVATE_MISMATCH), "{crv:?}");
+            assert_eq!(err(key.y(), key.d().unwrap_or_default()), None, "{crv:?}");
         }
     }
 
@@ -2876,14 +3170,16 @@ mod tests {
                 crv,
                 x: vec![7; len],
                 y: vec![7; len],
-                d: None,
+                private: None,
             })
         };
         let okp = |crv: OkpCurve| {
             KeyMaterial::Okp(OkpKey {
-                crv,
                 x: vec![7; 32],
-                d: None,
+                secret: match crv {
+                    OkpCurve::Ed25519 => OkpSecret::Ed25519(None),
+                    OkpCurve::X25519 => OkpSecret::X25519(None),
+                },
             })
         };
         vec![
