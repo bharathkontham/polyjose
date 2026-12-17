@@ -43,7 +43,7 @@ Before the tag (items 1–6) and before Gate 3 (items 7–8):
 
 1. [ ] The candidate run (step 2 below) is green, at the release PR head, and less than about 90 days old.
 2. [ ] `scripts/fuzz.sh --seconds 600` reports no crash. `jws` and `jwe` get far fewer execs per second, so also give those two a longer budget, for example `scripts/fuzz.sh --seconds 3600 jws jwe`.
-3. [ ] MSRV: `cargo +1.89.0 check -p polyjose`.
+3. [ ] MSRV and newest compatible versions. MSRV: `cargo +1.89.0 check -p polyjose`. Newest versions: the published crate requires each crypto crate by its tested minimum (`x.y.z`, not `=x.y.z`), so a Rust user can resolve newer versions than `Cargo.lock` holds. In a scratch copy of the release tree, not the checkout (for example `git worktree add --detach <dir>`), run `cargo update`, then `cargo test -p polyjose` and `cargo +1.89.0 check -p polyjose`, and note the crypto versions it resolved. A failure is looked at before the release. The updated lockfile is thrown away: a dependency bump is never part of the current release.
 4. [ ] Advisories: `cargo deny --all-features check advisories` is clean, with no `rsa` ignore in `deny.toml`. Note any `rsa` 0.10.x newer than the locked one for a later update; a dependency bump is never part of the current release.
 5. [ ] An orchestrator short check of `publish.yml` (secrets, pins, gating, inputs, permissions). Needed only when `publish.yml` or `scripts/release/` changed since the last release.
 6. [ ] Version and changelog: `scripts/release/check-version.sh X.Y.Z --notes "$(mktemp)"` passes.
