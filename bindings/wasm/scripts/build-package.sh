@@ -7,7 +7,8 @@
 #   1. guards: no publish command in the package sources, no hand-written JavaScript or
 #      declarations under bindings/wasm (ADR 0047), the exports conditions in ADR 0031 §3 order
 #      without `worker` (ADR 0063);
-#   2. one `wasm-pack build --release --target web --no-pack` (wasm-opt -Oz through
+#   2. a check that the committed Cargo.lock matches the manifests (`cargo metadata --locked`), then
+#      one `wasm-pack build --release --target web --no-pack` (wasm-opt -Oz through
 #      [package.metadata.wasm-pack.profile.release] in bindings/wasm/Cargo.toml), into a staging
 #      directory under the workspace target/; prints the .wasm's raw, gzip -9 and brotli -q 11
 #      sizes. The budget is 1 MiB raw (ADR 0031 §3);
@@ -124,6 +125,14 @@ esac
   || die "package.template.json exports conditions are '$order', expected: types workerd node browser import default (ADR 0031 §3, ADR 0063)"
 
 # --- 2. The wasm build -------------------------------------------------------------------------
+
+echo "==> $me: Cargo.lock matches the manifests"
+# The committed Cargo.lock, unchanged, or nothing is built, as bindings/node/scripts/ci-build.sh
+# does. wasm-pack passes no --locked to cargo, and the crypto crates are required by minimum version
+# (ADR 0079), so a lock file that no longer matches the manifests would otherwise be re-resolved and
+# the package built from untested versions.
+(cd "$repo" && cargo metadata --locked --format-version 1 >/dev/null) \
+  || die "Cargo.lock does not match the manifests; the package is built only from the committed lock file"
 
 echo "==> $me: wasm-pack build --release --target web --no-pack"
 rm -rf "$stage"

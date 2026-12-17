@@ -74,10 +74,10 @@ key lives only from the platform's own answer.
 - `Cargo.lock` fixes the exact version of every crate, so the prebuilt packages contain the
   versions listed above. A change to a crypto crate in the lockfile re-runs the full test suite and
   updates this file.
-- The published crate requires each crypto crate by a tested minimum version (`x.y.z`, not
-  `=x.y.z`), so a Rust project can pick up a later compatible release, such as a security fix or
-  the replacement of a yanked version, without waiting for a polyjose release. Before each
-  release, polyjose also runs its test suite and its minimum Rust version check against the newest
-  compatible versions of that day; a version published upstream after that has not been tested by
-  polyjose. A project that wants exactly the versions listed above locks them in its own
-  `Cargo.lock`.
+- The published crate requires each crypto crate it depends on directly by a tested minimum version
+  (`x.y.z`, not `=x.y.z`), so a Rust project can pick up a later compatible release, such as a
+  security fix or the replacement of a yanked version, without waiting for a polyjose release.
+  Before each release, polyjose also runs its test suite and its minimum Rust version check against
+  the newest compatible versions of that day; a version published upstream after that has not been
+  tested by polyjose. A project that wants exactly the versions listed above locks them in its own
+  `Cargo.lock`, for example with `cargo update -p <crate> --precise <version>`.
