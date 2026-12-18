@@ -17,22 +17,33 @@
 //!   §5.1.7 step 1), and a small-order public key, which this module also
 //!   rejects first with [`Error::InvalidKey`] as defence in depth (JWK
 //!   import already refuses one, ADR 0041 §4).
+//! - **s < L is checked here** (RFC 8032 §5.1.7 step 1), with
+//!   curve25519-dalek's `Scalar::from_canonical_bytes`, before the
+//!   signature reaches ed25519-dalek. ed25519-dalek's own check depends on
+//!   its features: with `legacy_compatibility`, which another crate in an
+//!   application can turn on for polyjose too (Cargo unifies features), it
+//!   accepts s + L, a second encoding of a valid signature.
 //! - **Mixed-order public keys** (a torsion component, but not of small
 //!   order) are [`Error::InvalidKey`] too (ADR 0043 §1), although
 //!   `verify_strict` and RFC 8032 §5.1.7 accept them: implementations
 //!   disagree on such keys. JWK import refuses them first; `verify`
 //!   re-checks.
+//! - **One key derivation (RFC 8032 §5.1.5–§5.1.6, RFC 8037 §2,
+//!   ADR 0043 §3).** JWK import builds the `SigningKey` from the seed `d`,
+//!   which derives the public key A, checks A against `x`, and keeps the
+//!   key as the only copy of the seed. `sign` uses it, with a
+//!   constant-time comparison of its A and `x` as defence in depth, and
+//!   never derives A again. ed25519-dalek's `hazmat` feature, which would
+//!   sign with a caller-supplied public key, stays off.
 //! - **One public-key check.** `verify` runs JWK import's own Ed25519 check
 //!   (`jwk::ed25519_public_is_valid`, ADR 0041 §4): length, decoding, the
 //!   re-encode round trip that refuses a non-canonical y ≥ p (RFC 8032
 //!   §5.1.3 step 1), small order and torsion. The two cannot drift apart,
 //!   and a refused key gets the same [`Error::InvalidKey`] either way.
 
-use ed25519_dalek::{
-    PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, Signature, Signer as _, SigningKey, VerifyingKey,
-};
+use curve25519_dalek::Scalar;
+use ed25519_dalek::{PUBLIC_KEY_LENGTH, Signature, Signer as _, VerifyingKey};
 use subtle::ConstantTimeEq as _;
-use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::jwa::SigningAlg;
@@ -44,32 +55,42 @@ use crate::jwk::{Jwk, KeyMaterial, OkpCurve, OkpKey, ed25519_public_is_valid};
 /// Key binding has checked that `key` is an `OKP` `Ed25519` private key.
 /// Ed25519 is deterministic (RFC 8032 §5.1.6), so this uses no randomness.
 ///
-/// The 32-octet seed `d` is copied only into a [`Zeroizing`] buffer, and
-/// the `SigningKey` built from it is wiped on drop (ed25519-dalek's
-/// `zeroize` feature; ADR 0007). Neither appears in an error.
+/// **The key is derived once, at import.** JWK import built the
+/// ed25519-dalek `SigningKey` from the seed `d`, which derives the public
+/// key A (RFC 8032 §5.1.5), checked that A is `x` (RFC 8037 §2,
+/// ADR 0043 §3), and kept that key in the [`OkpKey`] as the only copy of
+/// the seed. This signs with it, so no signature derives A again. A
+/// signature is therefore never computed with an A other than the one
+/// derived from the seed: RFC 8032 §5.1.6 step 4 hashes A into the
+/// challenge, and two signatures of one message under two values of A
+/// would reveal the secret scalar (RUSTSEC-2022-0093).
+///
+/// **Defence in depth (ADR 0043 §3).** The stored key's public key is
+/// still compared with `x`, a 32-octet comparison with `subtle`'s
+/// constant-time equality, so a pair that somehow bypassed import fails
+/// closed instead of signing for a key other than the published one.
+///
+/// The `SigningKey` is wiped on drop (ed25519-dalek's `zeroize` feature;
+/// ADR 0007) and never appears in an error.
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidKey`] if `d` is not 32 octets (RFC 8037 §2, RFC 8032
-///   §5.1.5), or is not the private key of `x` (RFC 8037 §2: a mismatched
-///   pair would sign for a key other than the published one).
+/// - [`Error::InvalidKey`] if the stored key's public key is not `x`
+///   (RFC 8037 §2: a mismatched pair would sign for a key other than the
+///   published one). Import refuses such a pair first.
 /// - [`Error::KeyAlgorithmMismatch`] only if key binding was bypassed:
-///   `alg` or `key` is not this family's, or `key` has no `d` (`alg.rs`
-///   contract).
+///   `alg` or `key` is not this family's, or `key` is not a private key
+///   (`alg.rs` contract).
 pub(crate) fn sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<Vec<u8>> {
     let okp = ed25519_key(alg, key)?;
-    let d = okp.d().ok_or(Error::KeyAlgorithmMismatch)?;
-    if d.len() != SECRET_KEY_LENGTH {
-        return Err(Error::InvalidKey("Ed25519 d must be 32 octets"));
-    }
-    let mut seed = Zeroizing::new([0u8; SECRET_KEY_LENGTH]);
-    seed.copy_from_slice(d);
-    let signing_key = SigningKey::from_bytes(&seed);
+    let signing_key = okp
+        .ed25519_signing_key()
+        .ok_or(Error::KeyAlgorithmMismatch)?;
     // RFC 8037 §2: `x` is the public key of `d` (RFC 8032 §5.1.5). The
-    // derived key is public, but subtle keeps the comparison free of
-    // data-dependent branches anyway.
-    let derived = signing_key.verifying_key();
-    if !bool::from(derived.as_bytes()[..].ct_eq(okp.x())) {
+    // stored key's public key was derived from its own seed at import; it
+    // is public, but subtle keeps the comparison free of data-dependent
+    // branches anyway.
+    if !bool::from(signing_key.verifying_key().as_bytes()[..].ct_eq(okp.x())) {
         return Err(Error::InvalidKey("Ed25519 d does not match x"));
     }
     let signature = signing_key
@@ -92,9 +113,9 @@ pub(crate) fn sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<
 ///   of small order (ADR 0026 §6), or has a torsion component
 ///   (ADR 0043 §1): JWK import's own check (ADR 0041 §4).
 /// - [`Error::InvalidSignature`] if the signature is not 64 octets
-///   (RFC 8032 §5.1.6 step 6), has a small-order or non-canonical R, or
-///   s ≥ L (RFC 8032 §5.1.7 step 1), or does not validate (RFC 8032 §5.1.7
-///   step 3).
+///   (RFC 8032 §5.1.6 step 6), has s ≥ L (RFC 8032 §5.1.7 step 1, checked
+///   by polyjose itself, see [`verify_ed25519`]), has a small-order or
+///   non-canonical R, or does not validate (RFC 8032 §5.1.7 step 3).
 /// - [`Error::KeyAlgorithmMismatch`] only if key binding was bypassed:
 ///   `alg` or `key` is not this family's (`alg.rs` contract).
 pub(crate) fn verify(
@@ -107,10 +128,28 @@ pub(crate) fn verify(
 }
 
 /// [`verify`] on the raw public key `x`, after the family check.
+///
+/// In order: the key (ADR 0026 §2 step 8), the length of the signature,
+/// then s < L, then `verify_strict` (step 9).
+///
+/// **Who checks s < L, and why here.** RFC 8032 §5.1.7 step 1: "If ...
+/// S ... is not in the range 0 <= s < L, the signature is invalid", so a
+/// valid signature has exactly one encoding. polyjose checks it itself,
+/// with curve25519-dalek's `Scalar::from_canonical_bytes`, which accepts
+/// only a fully reduced scalar in every feature set (no comparison against
+/// L is written here). ed25519-dalek checks it too in a default build, but
+/// with its `legacy_compatibility` feature it only checks the top three
+/// bits and accepts s + L. Cargo turns that feature on for polyjose as soon
+/// as any other crate in the application enables it, so polyjose doesn't
+/// rely on it.
 fn verify_ed25519(x: &[u8], signing_input: &[u8], signature: &[u8]) -> Result<()> {
     let public = verifying_key(x)?;
     // RFC 8032 §5.1.6 step 6: a signature is exactly 64 octets.
     let signature = Signature::from_slice(signature).map_err(|_| Error::InvalidSignature)?;
+    // RFC 8032 §5.1.7 step 1: s < L. The octets of S are public.
+    if bool::from(Scalar::from_canonical_bytes(*signature.s_bytes()).is_none()) {
+        return Err(Error::InvalidSignature);
+    }
     public
         .verify_strict(signing_input, &signature)
         .map_err(|_| Error::InvalidSignature)
@@ -348,7 +387,10 @@ mod tests {
     fn s_at_or_above_the_group_order_is_an_invalid_signature() {
         // RFC 8032 §5.1.7 step 1: "If ... S ... is not in the range 0 <= s < L,
         // the signature is invalid". s + L is the classic malleated twin of
-        // a valid signature.
+        // a valid signature. polyjose checks s < L itself, so this holds in
+        // every ed25519-dalek feature set: also run it with
+        // `cargo test -p polyjose --lib --features ed25519-dalek/legacy_compatibility -- jws::eddsa`,
+        // where ed25519-dalek alone accepts s + L.
         let good = a4_signature();
         let mut malleated = good.clone();
         let mut carry = 0u16;
@@ -362,6 +404,11 @@ mod tests {
         assert_eq!(
             verify_ed25519(&a1_x(), A4_SIGNING_INPUT, &malleated),
             Err(Error::InvalidSignature)
+        );
+        // ADR 0026 §2 steps 8 and 9: a bad key still wins over s ≥ L.
+        assert_eq!(
+            verify_ed25519(&IDENTITY, A4_SIGNING_INPUT, &malleated),
+            Err(Error::InvalidKey(ED25519_PUBLIC_INVALID))
         );
         // s = L exactly.
         let mut s_is_l = good;
@@ -504,8 +551,13 @@ mod tests {
         // mismatched pair would emit signatures that never verify under the
         // published `x`, so signing fails closed instead. JWK import refuses
         // such a pair first (ADR 0043 §3), so the key is built unchecked to
-        // reach the family's own check.
+        // reach the family's own check: the stored SigningKey of seed
+        // [7; 32], with the A.1 `x`.
         let mismatched = Jwk::okp_unchecked(OkpCurve::Ed25519, &a1_x(), Some(&[7u8; 32]));
+        let KeyMaterial::Okp(okp) = mismatched.material() else {
+            panic!("not OKP");
+        };
+        assert!(okp.ed25519_signing_key().is_some());
         let other_d = crate::util::b64url_encode(&[7u8; 32]);
         let json = format!(
             r#"{{"kty":"OKP","crv":"Ed25519","x":"{}","d":"{other_d}"}}"#,

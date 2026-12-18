@@ -199,8 +199,10 @@ where
 ///
 /// EC import ([`derive_public`]) and key generation
 /// (`generate::ec_jwk_from_secret`) both derive Q through it. The JWK
-/// d·G consistency check in `jwk.rs` (ADR 0043 §3) still calls
-/// `SecretKey::public_key` directly, with its unwiped temporary.
+/// d·G consistency check in `jwk.rs` (ADR 0043 §3) does not: it derives
+/// Q once by building the curve crate's ECDSA `SigningKey`, which it keeps
+/// for signing (`EcSigningKey::new`, whose own best-effort note lists the
+/// temporaries it cannot wipe).
 ///
 /// # Secrets (best-effort)
 ///

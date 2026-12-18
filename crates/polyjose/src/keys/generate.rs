@@ -147,9 +147,11 @@ where
     // Best-effort: the RNG writes each candidate into a local `FieldBytes`
     // of the curve crate's `Field::try_random` (p256 0.14.0, k256 0.14.0)
     // or primefield 0.14.0's `MontyFieldElement::try_random` (P-384,
-    // P-521). That buffer is not wiped, so the accepted candidate, the
-    // encoding of d, stays in that stack frame. polyjose cannot reach it.
-    // What it can wipe, it does: the `NonZeroScalar` below.
+    // P-521). That buffer is not wiped by the curve crate, so the accepted
+    // candidate, the encoding of d, stays in that dead stack frame. For
+    // `generate_ec`, `ec_jwk_from_secret` overwrites that dead stack
+    // (`jwk::wipe_dead_stack`); JWE's ephemeral keys don't. What polyjose
+    // can wipe directly, it does: the `NonZeroScalar` below.
     let mut scalar =
         NonZeroScalar::<C>::try_generate_from_rng(rng).map_err(|_| Error::RandomnessUnavailable)?;
     let secret = SecretKey::from(&scalar);
@@ -270,10 +272,19 @@ fn ec_key<R: TryCryptoRng + ?Sized>(crv: EcCurve, alg: Option<&str>, rng: &mut R
 ///
 /// Q comes from `ec::public_key`, which wipes its scalar copy. d is a
 /// local copy (`SecretKey::to_bytes` returns `FieldBytes` by value) that
-/// [`ec_jwk_from_copy`] wipes once the JWK holds it. Best-effort: the
-/// `FieldBytes` that elliptic-curve 0.14.3's `field::uint_to_bytes` builds
-/// inside `to_bytes`, and its by-value return, are upstream copies that
-/// are not wiped.
+/// [`ec_jwk_from_copy`] wipes once the JWK holds it. Best-effort: among
+/// others, the `FieldBytes` that elliptic-curve 0.14.3's
+/// `field::uint_to_bytes` builds inside `to_bytes`, and its by-value
+/// return, are upstream copies the curve crate doesn't wipe. In the WASM
+/// builds measured (the memory test's dev profile and the shipped
+/// opt-level, before wasm-opt), they and the sampling candidates of
+/// [`generate_ec_secret`] lie in dead stack below this frame, which
+/// `jwk::wipe_dead_stack` overwrites before the JWK is built; a fragment in
+/// a live frame above it can remain (the memory test records one for
+/// secp256k1). Native builds are not measured: with LTO the generation
+/// chain can be a single frame, so copies of a fresh `d` can stay in live
+/// stack the wipe doesn't reach. Native generation residue is best-effort
+/// and unchanged from 0.5.1.
 fn ec_jwk_from_secret<C>(crv: EcCurve, secret: &SecretKey<C>, alg: Option<&str>) -> Result<Jwk>
 where
     C: CurveArithmetic,
@@ -287,6 +298,11 @@ where
         return Err(Error::InvalidKey("EC public key is the identity"));
     };
     let mut d = secret.to_bytes();
+    // The by-value `FieldBytes` inside `to_bytes`, and the sampling
+    // candidates of `generate_ec_secret`, lie in dead stack below this
+    // frame: overwrite it before the JWK is built (best-effort, as
+    // `jwk::wipe_dead_stack` documents).
+    crate::jwk::wipe_dead_stack();
     ec_jwk_from_copy(crv, x, y, &mut d, alg)
 }
 

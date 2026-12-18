@@ -121,6 +121,12 @@ rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
 # stays off, as for ed25519-dalek. It reuses ed25519-dalek's curve25519-dalek, so it adds only itself
 # to the tree.
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+# The Ed25519 group arithmetic under ed25519-dalek and x25519-dalek, already in the tree with them.
+# polyjose calls only `Scalar::from_canonical_bytes`, so EdDSA verify checks s < L itself
+# (RFC 8032 §5.1.7 step 1) whatever features another crate enables on ed25519-dalek: its
+# `legacy_compatibility` accepts s + L. Required by the version in Cargo.lock (ADR 0079), with no
+# features: ed25519-dalek and x25519-dalek select the ones they need.
+curve25519-dalek = { version = "5.1.0", default-features = false }
 # JWE primitives (feature 0003, ADR 0002), required by their tested versions (ADR 0079), default
 # features off (ADR 0016 §3).
 # AES (FIPS 197), the block cipher under AES-GCM, AES Key Wrap and AES-CBC. 0.9.4 is the tested

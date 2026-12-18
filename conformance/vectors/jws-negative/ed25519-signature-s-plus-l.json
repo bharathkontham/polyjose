@@ -1,0 +1,20 @@
+{
+  "source": "RFC 8032 §5.1.7; ADR 0026 §6",
+  "description": "The RFC 8037 A.4 JWS with L added to S (S + L, computed here with Python integers, L = 2^252 + 27742317777372353535851937790883648493 from RFC 8032 §5.1) and the RFC 8037 A.2 public key: S is not in the range 0 <= s < L, so the signature is invalid (RFC 8032 §5.1.7 step 1), although [S]B = R + [k]A still holds. S + L is below 2^253, so ed25519-dalek's legacy_compatibility feature would accept it; polyjose checks s < L itself whatever features are enabled. The unaltered A.4 JWS verifies (jws-rfc8037/a5-eddsa-ed25519-compact-verify.json)",
+  "operation": "jws.verify",
+  "input": {
+    "jws": "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6KLa6_pyZkOh9Vg8wkiO1VhVsPt9g7sVvpAr_MuM0KEg",
+    "key": {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    },
+    "allowed_algs": [
+      "EdDSA"
+    ]
+  },
+  "expect": {
+    "ok": false,
+    "error": "InvalidSignature"
+  }
+}

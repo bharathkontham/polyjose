@@ -138,6 +138,8 @@ Expect one of:
 
 RSA signing needs an RSA private JWK with all of `d`, `p`, `q`, `dp`, `dq` and `qi` (RFC 7518 §6.3.2; ADR 0067). An `RS*`/`PS*` header with an RSA public key fails at sign with `KeyAlgorithmMismatch`; a multi-prime key (`oth`) fails at JWK import with `UnsupportedAlgorithm`, and one without its CRT members, or inconsistent, with `InvalidKey`.
 
+An EC or OKP private JWK whose `d` is not the private key of its public part (`x`, or `x` and `y`) fails with `InvalidKey` when the key is read, before any signing (EC: RFC 7518 §6.2.2.1; OKP: RFC 8037 §2; ADR 0043 §3): `jws-negative/ed25519-sign-mismatched-x-d.json`, with RFC 8037 A.1's `x` and another seed's `d`. The library signs with the key it derived and checked at import, never with a public key it did not derive.
+
 ## `jws.verify`
 
 Verifies a JWS with one key and an allow-list (RFC 7515 §5.2, RFC 8725 §3.1), under ADR 0026's processing order.
@@ -178,7 +180,7 @@ Imports one RFC 7468 PEM block with the library's PEM key import (ADR 0018 §3).
 Expect `{ "ok": true, "jwk": <object> }`, compared as a JSON value: member order is ignored (RFC 8259 §4) and every string must match exactly. An imported key never has `kty` `oct` and has no `alg`; a runner fails a vector whose import returns an `oct` key, whatever it expects (RFC 8725 §2.1). Or `{ "ok": false, "error": <code> }`:
 
 - `UnsupportedAlgorithm` for well-formed input polyjose does not support: encrypted keys (`ENCRYPTED PRIVATE KEY`, RFC 5958 §3; legacy `Proc-Type: 4,ENCRYPTED`), multi-prime RSA keys (ADR 0067 §3), Ed448/X448, non-JOSE curves, specifiedCurve, and labels such as `CERTIFICATE`;
-- `InvalidKey` for anything malformed (BER, trailing data, explanatory text around the block, a label around the wrong structure, such as a PKCS#1 RSAPrivateKey under `PRIVATE KEY`) or invalid (an off-curve point, RSA under 2048 bits, public or private).
+- `InvalidKey` for anything malformed (BER, trailing data, explanatory text around the block, a label around the wrong structure, such as a PKCS#1 RSAPrivateKey under `PRIVATE KEY`) or invalid (an off-curve point, RSA under 2048 bits, public or private, or a PKCS#8 v2 publicKey that is a valid key but not the public key of the private key, `reject-ed25519-pkcs8-v2-mismatched-public`, ADR 0043 §3).
 
 ## `keys.export_pem`
 

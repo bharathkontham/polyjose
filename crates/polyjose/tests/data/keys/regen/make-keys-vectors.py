@@ -175,6 +175,16 @@ for name, j, fmt, code, what in [
     export_refusals.append((name, src, j, fmt, code, what))
 
 # --- the representative import negatives ---------------------------------
+# ADR 0043 §3: the RFC 8410 §10.3 v2 key with the RFC 8037 A.2 public key, a
+# valid Ed25519 key of another seed, in place of its own [1] publicKey (the
+# last 32 octets, after 81 21 00). Its own publicKey is the x of its expected
+# JWK, so the A.2 key is not the public key of its d.
+def b64u_decode(s): return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+v2_label, v2_der = unwrap(text('rfc', 'rfc8410-10.3-ed25519-pkcs8-v2-attr-pub.pem'))
+v2_own_x = b64u_decode(jwk('rfc', 'rfc8410-10.3-ed25519-pkcs8-v2-attr-pub.jwk.json')['x'])
+a2_x = b64u_decode(jwk('rfc', 'rfc8037-a2-ed25519-spki.jwk.json')['x'])
+assert v2_der[-35:-32] == b'\x81\x21\x00' and v2_der[-32:] == v2_own_x and a2_x != v2_own_x
+v2_mismatched_public = wrap(v2_label, v2_der[:-32] + a2_x)
 negs = [
   ('reject-pkcs8-encrypted', 'polyjose', text('openssl', 'reject-ec-p256-pkcs8-encrypted.pem'), 'UnsupportedAlgorithm', 'an ENCRYPTED PRIVATE KEY (EncryptedPrivateKeyInfo, RFC 5958 §3; RFC 7468 §11, made by OpenSSL 4.1.0 with PBES2/AES-256-CBC): encrypted keys are out of scope (ADR 0018 §4)'),
   ('reject-pem-legacy-encrypted', 'polyjose', text('openssl', 'reject-ec-p256-sec1-legacy-encrypted.pem'), 'UnsupportedAlgorithm', 'a legacy Proc-Type: 4,ENCRYPTED EC PRIVATE KEY (RFC 1421 §4.6.1.1, made by OpenSSL 4.1.0): encrypted keys are out of scope (ADR 0018 §4)'),
@@ -187,6 +197,7 @@ negs = [
   ('reject-text-before-begin', 'polyjose', text('negative', 'P07-text-before-begin.pem'), 'InvalidKey', 'explanatory text before the BEGIN line, which RFC 7468 §2 permits and polyjose deliberately rejects (ADR 0018 §2)'),
   ('reject-public-key-label-around-pkcs8', 'polyjose', text('negative', 'P14-label-public-key-body-pkcs8.pem'), 'InvalidKey', 'a PUBLIC KEY label (RFC 7468 §13) around a PKCS#8 body: the label selects SPKI and the body is not one, so the private key is never read (ADR 0018 §2)'),
   ('reject-ec-point-off-curve', 'polyjose', neg_pem('N31-point-off-curve.der', 'PUBLIC KEY'), 'InvalidKey', 'the RFC 7517 A.1 P-256 SPKI with the last octet of y flipped, a point not on the curve (RFC 8725 §3.4, ADR 0041 §4)'),
+  ('reject-ed25519-pkcs8-v2-mismatched-public', 'polyjose', v2_mismatched_public, 'InvalidKey', 'the RFC 8410 §10.3 Ed25519 PKCS#8 v2 key with the RFC 8037 A.2 public key, a valid key of another seed, in place of its own publicKey: the publicKey must be the public key of d (RFC 5958 §2, RFC 8410 §7; RFC 8037 §2, RFC 8032 §5.1.5), and a mismatched pair is the class behind RUSTSEC-2022-0093 (ADR 0043 §3)'),
   ('reject-rsa-1024-bits', 'polyjose', text('openssl', 'reject-rsa1024-spki.pem'), 'InvalidKey', 'a 1024-bit RSA SPKI made by OpenSSL 4.1.0: RSA keys must be at least 2048 bits (RFC 7518 §3.3, §4.2; ADR 0007)'),
   ('reject-ed448', 'polyjose', text('openssl', 'reject-ed448-pkcs8.pem'), 'UnsupportedAlgorithm', 'an Ed448 PKCS#8 (id-Ed448, RFC 8410 §3) made by OpenSSL 4.1.0: Ed448 is not supported (ADR 0006)'),
   ('reject-certificate', 'polyjose', text('openssl', 'reject-ec-p256-cert.pem'), 'UnsupportedAlgorithm', 'a CERTIFICATE block (RFC 7468 §5): not a key label, refused from the BEGIN line (ADR 0018 §2)'),
@@ -208,6 +219,7 @@ der_negs = {
   'reject-ber-indefinite-length': 'the RFC 8037 A.1 Ed25519 PKCS#8 with an indefinite outer length, a BER-only encoding (X.690 §10.1, §8.1.3.6; ADR 0018 §2)',
   'reject-trailing-der-garbage': 'the RFC 8037 A.1 Ed25519 PKCS#8 followed by one 0x00 octet: no data may follow the outermost element (X.690 §8.1.1, RFC 5958 §2)',
   'reject-ec-point-off-curve': 'the RFC 7517 A.1 P-256 SPKI with the last octet of y flipped, a point not on the curve (RFC 8725 §3.4, ADR 0041 §4)',
+  'reject-ed25519-pkcs8-v2-mismatched-public': 'the RFC 8410 §10.3 Ed25519 PKCS#8 v2 key with the RFC 8037 A.2 public key, a valid key of another seed, in place of its own publicKey: the publicKey must be the public key of d (RFC 5958 §2, RFC 8410 §7; RFC 8037 §2, RFC 8032 §5.1.5), and a mismatched pair is the class behind RUSTSEC-2022-0093 (ADR 0043 §3)',
   'reject-rsa-1024-bits': 'a 1024-bit RSA SPKI made by OpenSSL 4.1.0: RSA keys must be at least 2048 bits (RFC 7518 §3.3, §4.2; ADR 0007)',
   'reject-ed448': 'an Ed448 PKCS#8 (id-Ed448, RFC 8410 §3) made by OpenSSL 4.1.0: Ed448 is not supported (ADR 0006)',
 }
