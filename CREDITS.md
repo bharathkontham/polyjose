@@ -13,7 +13,8 @@ polyjose. Test-only dependencies are not listed. The frameworks of the language 
 part of the core crate; they are listed separately under [Binding frameworks](#binding-frameworks).
 
 - **License:** as each crate declares it in its manifest. polyjose itself is MIT.
-- **Version:** the exact version that `Cargo.lock` resolves for the core crate.
+- **Version:** the exact version that `Cargo.lock` resolves for the core crate. A Rust project
+  that builds polyjose from source can resolve a later compatible release; see [AUDITS.md](AUDITS.md).
 - **Audit status:** taken from polyjose's audit register, [AUDITS.md](AUDITS.md). polyjose never
   claims an audit beyond what is written there.
 - **Kept current:** `scripts/check-deps.sh` fails when this file, `deps-allowlist.txt` and the

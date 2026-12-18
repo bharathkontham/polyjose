@@ -36,11 +36,13 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0"]
 
 [advisories]
-# RUSTSEC-2023-0071 (Marvin) is not ignored: rsa 0.10.0, the exact pin, is its first patched release
-# (advisory-db `patched = [">= 0.10.0"]`; ADR 0067). RSA private-key operations are allowed only
-# through rsa's blinded entry points and only in the RSA files; key generation, RSA1_5, unblinded
-# paths and hazmat stay blocked by scripts/check-deps.sh (checks 9-12) and
-# scripts/check-rsa-symbols.sh (ADR 0067 §6, ADR 0049 §1). Never add an ignore for an rsa advisory.
+# RUSTSEC-2023-0071 (Marvin) is not ignored: rsa 0.10.0, the minimum version polyjose requires
+# (ADR 0079) and the one Cargo.lock locks, is its first patched release (advisory-db
+# `patched = [">= 0.10.0"]`; ADR 0067), so no version the requirement allows is affected. RSA
+# private-key operations are allowed only through rsa's blinded entry points and only in the RSA
+# files; key generation, RSA1_5, unblinded paths and hazmat stay blocked by scripts/check-deps.sh
+# (checks 9-12) and scripts/check-rsa-symbols.sh (ADR 0067 §6, ADR 0049 §1). Never add an ignore
+# for an rsa advisory.
 ignore = [
   # basic-toml is *unmaintained* (not a vulnerability). It reaches us only through uniffi_bindgen,
   # the build-time code generator behind uniffi's "cli" feature; it is never linked into a shipped
