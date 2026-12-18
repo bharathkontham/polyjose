@@ -11,7 +11,7 @@ This is the index of the JWE vectors (RFC 7516, RFC 7518 §4–§5, RFC 7520 §5
 | Directory | Files | `source` values | Features | Generator |
 |---|---|---|---|---|
 | `compact/` | 12 (4 decrypt, 8 encrypt) | RFC 7516 App. A.3; RFC 7520 §5.6, §5.8; `polyjose` (round trips, AAD) | 3 `fixed-rng` | T09, historical |
-| `negative-structure/` | 49 (39 decrypt, 10 encrypt) | `polyjose` (the plan.md error contract, one rule per file); RFC 7516 App. A.1, A.2 and RFC 7520 §5.1, §5.2 (RSA-OAEP and RSA1_5 refused); RFC 9964 §3 (an AKP key serves no JWE algorithm) | 1 `fixed-rng` | T09, historical |
+| `negative-structure/` | 49 (39 decrypt, 10 encrypt) | `polyjose` (one rule per file); RFC 7516 App. A.1, A.2 and RFC 7520 §5.1, §5.2 (RSA-OAEP and RSA1_5 refused); RFC 9964 §3 (an AKP key serves no JWE algorithm) | 1 `fixed-rng` | T09, historical |
 | `gcmkw/` | 29 (22 decrypt, 7 encrypt) | RFC 7520 §5.7; RFC 7518 §4.7.1 (iv and tag in the per-recipient header); `polyjose`; the Node/OpenSSL oracle | 2 `fixed-rng` | `t10-gcmkw.mjs` (24), `t18-cross-family.mjs` (5) |
 | `rsa-oaep-256/` | 21 (9 decrypt, 12 encrypt) | the Node/OpenSSL oracle (`../../tools/rsa-oaep-oracle.mjs`); RFC 7518 §4.3 and ADR 0067 (decryption with the test-only private keys of the oracle's JWEs); `polyjose` | 6 `fixed-rng` | `t11-rsa-oaep-256.mjs` (6); the other 15, historical (the ADR 0067 decrypt vectors reuse the oracle's JWEs and plaintexts and the `keys/` JWKs) |
 | `pbes2/` | 27 (16 decrypt, 11 encrypt) | RFC 7520 §5.3; RFC 7517 App. C; RFC 7518 §4.8.1, §4.8.1.1, §4.8.1.2, §8.8; RFC 7516 §11.5; ADR 0023; ADR 0050 §2 (per-token budget, encrypt limits); `polyjose` | 2 `fixed-rng` | `t12-pbes2.py` (24), `f07-pbes2-budget.mjs` (3) |

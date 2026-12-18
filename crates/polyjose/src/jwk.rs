@@ -847,11 +847,12 @@ pub struct EcKey {
 /// [`DEAD_STACK_WIPE`] bytes each, which hold the temporaries of an EC or
 /// Ed25519 key's moves above with a wide margin. An ML-DSA expanded key is
 /// built from far deeper frames, and its clone copies 24–47 KB, so its
-/// boxes name larger wipes, each measured for its own step (`akp::wipe`). The WASM memory test (`bindings/wasm/tests/memory.rs`,
-/// ADR 0030 §7) checks that no copy is left in its dev profile and at the
-/// shipped opt-level, before wasm-opt. Rust promises
-/// nothing about stack layout, so this is best-effort, as the wiping of
-/// upstream temporaries is everywhere else in polyjose.
+/// boxes name larger wipes, each measured for its own step (`akp::wipe`).
+/// The WASM memory test (`bindings/wasm/tests/memory.rs`, ADR 0030 §7)
+/// checks that no copy is left in its dev profile and at the shipped
+/// opt-level, before wasm-opt. Rust promises nothing about stack layout,
+/// so this is best-effort, as the wiping of upstream temporaries is
+/// everywhere else in polyjose.
 struct SecretBox<
     T,
     const WIPE_WORDS: usize = { DEAD_STACK_WIPE / 8 },

@@ -116,17 +116,19 @@ pub(crate) const SEED_LEN: usize = 32;
 /// stack each such step used as soon as it returns, so that no copy of the
 /// secret is left there (best-effort; see the `wipe` sizes in this
 /// module's source). These steps need this much free stack below the
-/// caller, measured on aarch64-apple-darwin (the real depth reached, not a
-/// requested thread size; wasm32 needs about the same), for ML-DSA-44 /
-/// ML-DSA-65 / ML-DSA-87:
+/// caller, for ML-DSA-44 / ML-DSA-65 / ML-DSA-87: the real depth reached
+/// (not a requested thread size), the deeper of aarch64-apple-darwin and
+/// wasm32, rounded up to 5 KiB, measured on 2026-12-18. Release is the
+/// optimized build (aarch64 with LTO, wasm32 at opt-level `z`), debug the
+/// dev profile:
 ///
 /// | Operation | Release build | Debug build |
 /// |---|---|---|
-/// | Private-key import (a JWK, or a JWK Set member, with `priv`) | 165 / 230 / 310 KiB | 285 / 395 / 510 KiB |
-/// | Key generation (`keys::generate_for`) | 165 / 230 / 310 KiB | 285 / 395 / 510 KiB |
-/// | Cloning a private key (`Clone` of [`Jwk`](super::Jwk), [`KeyMaterial`](super::KeyMaterial) or `AkpKey`) | 65 / 100 / 130 KiB | 115 / 145 / 195 KiB |
-/// | Signing (JWS, JWT) | 130 / 140 / 185 KiB | 220 / 300 / 380 KiB |
-/// | Verification | 100 / 115 / 135 KiB | 110 / 145 / 185 KiB |
+/// | Private-key import (a JWK, or a JWK Set member, with `priv`) | 185 / 245 / 345 KiB | 320 / 415 / 540 KiB |
+/// | Key generation (`keys::generate_for`) | 185 / 245 / 345 KiB | 315 / 410 / 540 KiB |
+/// | Cloning a private key (`Clone` of [`Jwk`](super::Jwk), [`JwkSet`](super::JwkSet), [`KeyMaterial`](super::KeyMaterial) or `AkpKey`) | 85 / 115 / 145 KiB | 135 / 165 / 215 KiB |
+/// | Signing (JWS, JWT) | 120 / 150 / 185 KiB | 240 / 320 / 400 KiB |
+/// | Verification | 100 / 110 / 135 KiB | 115 / 150 / 185 KiB |
 ///
 /// Verification and public keys hold no secret, so they wipe nothing:
 /// importing a public key needs a few KiB, and verification only what the
@@ -169,25 +171,38 @@ struct AkpPrivate {
 /// vectors (s1, s2, t0 and their NTT forms: 24–47 KB for the three
 /// parameter sets) and the expanded key it returns by value in stack frames
 /// below the caller, far more than the 16 KiB that covers an EC or Ed25519
-/// key; signing (Algorithm 7) keeps the mask y, c·s1, c·s2 and the rejected
-/// candidates there; a clone passes one by-value copy of the expanded key
-/// through the stack on its way into the new box. Each size covers the
-/// stack that step was measured to use below polyjose's frame, with a
-/// margin of about 15% (key building), 30% (signing) or 20–30% (cloning).
+/// key; signing (Algorithm 7) keeps the mask y and its NTT form, c·s2 and
+/// the rejected candidates there; a clone passes one by-value copy of the
+/// expanded key through the stack on its way into the new box. Each of
+/// these steps runs in an `#[inline(never)]` frame of its own for each
+/// parameter set, so how deep it reaches does not depend on what the
+/// optimiser merges across parameter sets.
 ///
-/// The measurements: stack painting through polyjose's own import,
-/// generation, clone and signing with `ml-dsa` 0.1.3, on
-/// aarch64-apple-darwin (release with LTO, opt-level `z`, and the dev
-/// profile) and, for cloning, also on wasm32 (opt-level `z` and dev).
-/// Key building used at most 128 / 190 / 254 KiB optimized and
-/// 231 / 327 / 423 KiB unoptimized; signing in the crate 73 / 99 / 131 KiB
-/// optimized and 166 / 224 / 291 KiB unoptimized; cloning, with no wipe
-/// after it, 53 / 74 / 100 KiB optimized (aarch64 release; opt-level `z`
-/// 35 / 47 / 63, wasm32 34 / 52 / 70) and 88 / 114 / 151 KiB unoptimized
-/// (wasm32 84 / 111 / 149). After each step with its wipe, neither the
-/// seed nor the expanded key's secret `K` was found below the frame. On
-/// wasm32 the WASM memory test (`bindings/wasm/tests/memory.rs`) checks
-/// the same in the dev profile and at the shipped opt-level.
+/// **Measured** on 2026-12-18 with `ml-dsa` 0.1.3 and rustc 1.99.1, by
+/// painting 900 KiB of stack below a probe frame, running one operation
+/// through polyjose's public API and reading the stack back. The
+/// operations: `Jwk::from_json` of a private key and `JwkSet::from_json`
+/// of a set with a forged private member (key building),
+/// `keys::generate_for` (key building, twice), `jws::sign_compact` and
+/// `jwt::sign` (signing), and `Clone` of a `Jwk` and of a `JwkSet`
+/// (cloning). The binaries: an aarch64-apple-darwin test binary in the
+/// release profile (LTO, one codegen unit: the shipped native build) and
+/// in the dev profile, and wasm32 under Node at opt-level `z` (the shipped
+/// `.wasm` before wasm-opt) and in the dev profile. A step's depth is its
+/// deepest write with every ML-DSA wipe set to zero, less the depth the
+/// wipe starts at (the deepest write with the wipe on, less its size).
+/// Each size is the smallest multiple of 16 KiB at least a third over the
+/// deepest of the two optimized, or the two unoptimized, binaries; the
+/// figures are next to each constant (aarch64 / wasm32, in KiB). With
+/// these sizes, none of the following was found on the stack after any of
+/// those operations, in full or as any 64-octet run: the seed, ρ′, K, s1,
+/// s2, t0 and the NTT forms of the last three, and after signing y
+/// (recomputed as z − c·s1 from the seed and the signature), its NTT form,
+/// c·s1 and c·s2. Without the wipes, the same scan finds K, s1, s2, t0
+/// and their NTT forms after building and cloning, and y and c·s2 after
+/// signing, in every one of those binaries. On wasm32 the WASM memory test
+/// (`bindings/wasm/tests/memory.rs`) checks the seed, ρ′, K and, after
+/// signing, y, in the dev profile and at the shipped opt-level.
 ///
 /// Builds without optimization use far more stack, so they get their own
 /// figures, selected by `debug_assertions` (on in the dev and test
@@ -195,9 +210,9 @@ struct AkpPrivate {
 /// assertions on takes the large unoptimized wipes, and a build at
 /// opt-level 0 with debug assertions off takes the optimized ones, which
 /// do not cover its deeper frames, so it may leave secret temporaries on
-/// the stack. A wipe reaches about as deep as the step it follows, so it
-/// adds little to the peak stack use; the free stack each operation needs
-/// is listed on [`AkpKey`].
+/// the stack. Each wipe reaches a third or more deeper than the step it
+/// follows, so the free stack each operation needs, listed on [`AkpKey`],
+/// is set by the wipes.
 mod wipe {
     /// KiB to words.
     const fn words(kib: usize) -> usize {
@@ -214,29 +229,33 @@ mod wipe {
         }
     }
 
-    /// Building an ML-DSA-44 key (measured 128 KiB optimized, 231 KiB
-    /// unoptimized).
-    pub(super) const ML_DSA_44: usize = pick(272, 160);
-    /// Building an ML-DSA-65 key (measured 190 KiB, 327 KiB).
-    pub(super) const ML_DSA_65: usize = pick(384, 224);
-    /// Building an ML-DSA-87 key (measured 254 KiB, 423 KiB).
-    pub(super) const ML_DSA_87: usize = pick(496, 304);
-    /// Cloning an ML-DSA-44 key (measured 53 KiB optimized, 88 KiB
-    /// unoptimized: the deepest write of `jwk::cloned` and the key clone
-    /// around it, with no wipe after it, the most of aarch64-apple-darwin
-    /// and wasm32).
-    pub(super) const CLONE_ML_DSA_44: usize = pick(112, 64);
-    /// Cloning an ML-DSA-65 key (measured 74 KiB, 114 KiB).
-    pub(super) const CLONE_ML_DSA_65: usize = pick(144, 96);
-    /// Cloning an ML-DSA-87 key (measured 100 KiB, 151 KiB).
-    pub(super) const CLONE_ML_DSA_87: usize = pick(192, 128);
-    /// Signing with an ML-DSA-44 key (measured 73 KiB optimized, 166 KiB
-    /// unoptimized).
-    pub(super) const SIGN_ML_DSA_44: usize = pick(208, 96);
-    /// Signing with an ML-DSA-65 key (measured 99 KiB, 224 KiB).
-    pub(super) const SIGN_ML_DSA_65: usize = pick(288, 128);
-    /// Signing with an ML-DSA-87 key (measured 131 KiB, 291 KiB).
-    pub(super) const SIGN_ML_DSA_87: usize = pick(368, 176);
+    /// Building an ML-DSA-44 key: measured 126.4 / 106.6 KiB optimized
+    /// (wipe margin 39%), 218.0 / 199.6 KiB unoptimized (39%).
+    pub(super) const ML_DSA_44: usize = pick(304, 176);
+    /// Building an ML-DSA-65 key: 171.3 / 149.9 KiB (40%), 300.7 / 277.4
+    /// KiB (33%).
+    pub(super) const ML_DSA_65: usize = pick(400, 240);
+    /// Building an ML-DSA-87 key: 245.5 / 199.2 KiB (37%), 395.3 / 366.3
+    /// KiB (34%).
+    pub(super) const ML_DSA_87: usize = pick(528, 336);
+    /// Cloning an ML-DSA-44 key: 52.6 / 34.1 KiB (52%), 86.8 / 83.9 KiB
+    /// (47%).
+    pub(super) const CLONE_ML_DSA_44: usize = pick(128, 80);
+    /// Cloning an ML-DSA-65 key: 73.4 / 52.2 KiB (53%), 112.9 / 110.8 KiB
+    /// (42%).
+    pub(super) const CLONE_ML_DSA_65: usize = pick(160, 112);
+    /// Cloning an ML-DSA-87 key: 99.7 / 70.2 KiB (44%), 149.5 / 148.7 KiB
+    /// (39%).
+    pub(super) const CLONE_ML_DSA_87: usize = pick(208, 144);
+    /// Signing with an ML-DSA-44 key: 73.5 / 66.3 KiB (52%), 163.4 / 145.0
+    /// KiB (37%).
+    pub(super) const SIGN_ML_DSA_44: usize = pick(224, 112);
+    /// Signing with an ML-DSA-65 key: 98.5 / 90.3 KiB (46%), 220.5 / 197.1
+    /// KiB (38%).
+    pub(super) const SIGN_ML_DSA_65: usize = pick(304, 144);
+    /// Signing with an ML-DSA-87 key: 124.8 / 118.6 KiB (41%), 286.8 /
+    /// 257.4 KiB (34%).
+    pub(super) const SIGN_ML_DSA_87: usize = pick(384, 176);
 }
 
 /// The expanded signing key of a private [`AkpKey`], one variant per
@@ -447,7 +466,9 @@ impl MlDsaSigningKey {
     /// candidate z, any of which with the signature can reveal s1. The
     /// signature is computed in an `#[inline(never)]` frame and the stack
     /// it used is wiped as soon as that frame returns, as at import
-    /// ([`wipe`]).
+    /// ([`wipe`]). Each parameter set signs in a frame of its own
+    /// ([`signed`]), so the wipe that follows covers that parameter set's
+    /// frames, whatever the optimiser inlines.
     ///
     /// # Errors
     ///
@@ -458,38 +479,42 @@ impl MlDsaSigningKey {
     /// loop runs a few times on average and its nonce space allows
     /// thousands of iterations).
     fn sign<R: TryCryptoRng + ?Sized>(&self, message: &[u8], rng: &mut R) -> Result<Vec<u8>> {
-        let signature = sign_in_frame(self, message, rng);
         match self {
-            MlDsaSigningKey::MlDsa44(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_44 }>(),
-            MlDsaSigningKey::MlDsa65(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_65 }>(),
-            MlDsaSigningKey::MlDsa87(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_87 }>(),
+            MlDsaSigningKey::MlDsa44(key) => {
+                let signature = signed(key, message, rng);
+                super::wipe_stack::<{ wipe::SIGN_ML_DSA_44 }>();
+                signature
+            }
+            MlDsaSigningKey::MlDsa65(key) => {
+                let signature = signed(key, message, rng);
+                super::wipe_stack::<{ wipe::SIGN_ML_DSA_65 }>();
+                signature
+            }
+            MlDsaSigningKey::MlDsa87(key) => {
+                let signature = signed(key, message, rng);
+                super::wipe_stack::<{ wipe::SIGN_ML_DSA_87 }>();
+                signature
+            }
         }
-        signature
     }
 }
 
-/// [`MlDsaSigningKey::sign`]'s signing step, in a frame of its own so that
-/// every temporary lies in stack the caller then wipes.
+/// [`MlDsaSigningKey::sign`]'s signing step on one parameter set (FIPS 204
+/// Algorithm 2 with the empty context, RFC 9964 §5), in a frame of its own
+/// so that every temporary lies in stack the caller then wipes. Not inlined
+/// and generic over `P`, so each parameter set has a frame of its own: one
+/// function that matched on the parameter set would be optimised into a
+/// single frame as deep as the deepest parameter set's, below a wipe sized
+/// for the smaller one (delta audit M1, 0036).
 #[inline(never)]
-fn sign_in_frame<R: TryCryptoRng + ?Sized>(
-    key: &MlDsaSigningKey,
+fn signed<P: MlDsaParams, R: TryCryptoRng + ?Sized>(
+    key: &ExpandedSigningKey<P>,
     message: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>> {
-    fn signed<P: MlDsaParams, R: TryCryptoRng + ?Sized>(
-        key: &ExpandedSigningKey<P>,
-        message: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>> {
-        key.sign_randomized(message, &[], rng)
-            .map(|signature| signature.encode().to_vec())
-            .map_err(|_| Error::RandomnessUnavailable)
-    }
-    match key {
-        MlDsaSigningKey::MlDsa44(key) => signed(key, message, rng),
-        MlDsaSigningKey::MlDsa65(key) => signed(key, message, rng),
-        MlDsaSigningKey::MlDsa87(key) => signed(key, message, rng),
-    }
+    key.sign_randomized(message, &[], rng)
+        .map(|signature| signature.encode().to_vec())
+        .map_err(|_| Error::RandomnessUnavailable)
 }
 
 /// [`MlDsaSigningKey::new`]'s expansion, run inside
@@ -509,34 +534,40 @@ fn expand<P: MlDsaParams>(seed: &Seed, public: &[u8]) -> Option<Box<ExpandedSign
 /// # Secrets (best-effort)
 ///
 /// The expanded key is built and dropped (and so wiped) inside an
-/// `#[inline(never)]` frame, and the stack it used is wiped as soon as that
-/// frame returns, as [`SecretBox::new`] does at import.
+/// `#[inline(never)]` frame of its own per parameter set ([`encoded`]),
+/// and the stack it used is wiped as soon as that frame returns, as
+/// [`SecretBox::new`] does at import.
 pub(crate) fn public_key_of_seed(alg: AkpAlg, seed: &[u8; SEED_LEN]) -> Vec<u8> {
     let seed = Seed::cast_from_core(seed);
-    let public = derive_public(alg, seed);
     match alg {
-        AkpAlg::MlDsa44 => super::wipe_stack::<{ wipe::ML_DSA_44 }>(),
-        AkpAlg::MlDsa65 => super::wipe_stack::<{ wipe::ML_DSA_65 }>(),
-        AkpAlg::MlDsa87 => super::wipe_stack::<{ wipe::ML_DSA_87 }>(),
+        AkpAlg::MlDsa44 => {
+            let public = encoded::<MlDsa44>(seed);
+            super::wipe_stack::<{ wipe::ML_DSA_44 }>();
+            public
+        }
+        AkpAlg::MlDsa65 => {
+            let public = encoded::<MlDsa65>(seed);
+            super::wipe_stack::<{ wipe::ML_DSA_65 }>();
+            public
+        }
+        AkpAlg::MlDsa87 => {
+            let public = encoded::<MlDsa87>(seed);
+            super::wipe_stack::<{ wipe::ML_DSA_87 }>();
+            public
+        }
     }
-    public
 }
 
-/// [`public_key_of_seed`]'s expansion, in a frame of its own so that every
-/// temporary lies in stack the caller then wipes.
+/// [`public_key_of_seed`]'s expansion on one parameter set (FIPS 204
+/// Algorithm 6, then pkEncode, Algorithm 22), in a frame of its own so that
+/// every temporary lies in stack the caller then wipes: not inlined, and
+/// one per parameter set, like [`signed`].
 #[inline(never)]
-fn derive_public(alg: AkpAlg, seed: &Seed) -> Vec<u8> {
-    fn encoded<P: MlDsaParams>(seed: &Seed) -> Vec<u8> {
-        ExpandedSigningKey::<P>::from_seed(seed)
-            .verifying_key()
-            .encode()
-            .to_vec()
-    }
-    match alg {
-        AkpAlg::MlDsa44 => encoded::<MlDsa44>(seed),
-        AkpAlg::MlDsa65 => encoded::<MlDsa65>(seed),
-        AkpAlg::MlDsa87 => encoded::<MlDsa87>(seed),
-    }
+fn encoded<P: MlDsaParams>(seed: &Seed) -> Vec<u8> {
+    ExpandedSigningKey::<P>::from_seed(seed)
+        .verifying_key()
+        .encode()
+        .to_vec()
 }
 
 #[cfg(test)]
