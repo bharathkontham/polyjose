@@ -1,6 +1,9 @@
 //! The JWT exports (ADR 0030 §4, "JWT"): `jwt_sign`, `jwt_verify`, `jwt_verify_with_jwks`,
 //! `jwt_encrypt_nested`, `jwt_decrypt_nested` and `jwt_decrypt_nested_with_jwks` (RFC 7519,
-//! RFC 8725, RFC 9068; ADR 0027, ADR 0028, ADR 0029).
+//! RFC 8725, RFC 9068; ADR 0027, ADR 0028, ADR 0029), and the key-object operations
+//! `jwt_sign_with_key`, `jwt_verify_with_key`, `jwt_verify_with_key_set`,
+//! `jwt_decrypt_nested_with_key` and `jwt_decrypt_nested_with_key_set` (ADR 0075 §2), which take
+//! a [`Key`] or a [`KeySet`] instead of JWK text.
 //!
 //! Each export is a type conversion and one call into `polyjose_surface::jwt` (ADR 0030 §1,
 //! "the adapter test"). One key or a JWK Set is chosen by which function is called, and signed
@@ -31,6 +34,7 @@ use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
 
 use crate::PolyjoseError;
+use crate::key_object::{Key, KeySet};
 use crate::platform_key::{HostKey, PlatformKey};
 use crate::records::{
     JweDecryptOptions, JweEncryptOptions, JwtNestedVerified, JwtSignOptions, JwtVerified,
@@ -266,4 +270,121 @@ pub fn jwt_decrypt_nested_with_platform_key_and_jwks(
         )?
         .into(),
     )
+}
+
+/// Signs the JWT Claims Set `claims` (JSON text) with the reusable `key` into a compact JWS
+/// (ADR 0075 §2; RFC 7519 §7.1): [`jwt_sign`] with a key parsed once by `Key.fromJwk`.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_sign`] otherwise, among them
+/// `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to (RFC 8725 §3.1,
+/// ADR 0075 §3).
+#[uniffi::export]
+pub fn jwt_sign_with_key(
+    claims: String,
+    key: Arc<Key>,
+    options: JwtSignOptions,
+) -> Result<String, PolyjoseError> {
+    let claims = Zeroizing::new(claims);
+    let key = key.get()?;
+    let options = surface::JwtSignOptions::from(options);
+    Ok(polyjose_surface::jwt::jwt_sign_with_key(
+        &claims, &key, &options,
+    )?)
+}
+
+/// Verifies the compact JWS `token` as a JWT with the reusable `key`, then validates its claims
+/// (ADR 0075 §2; RFC 7519 §7.2; RFC 8725 §3.1): [`jwt_verify`] with a key parsed once by
+/// `Key.fromJwk`. The allow-list is required and the key adds no algorithm to it (ADR 0007).
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_verify`] otherwise.
+#[uniffi::export]
+pub fn jwt_verify_with_key(
+    token: String,
+    key: Arc<Key>,
+    options: JwtVerifyOptions,
+) -> Result<JwtVerified, PolyjoseError> {
+    let key = key.get()?;
+    let options = surface::JwtVerifyOptions::from(options);
+    Ok(polyjose_surface::jwt::jwt_verify_with_key(&token, &key, &options)?.into())
+}
+
+/// Verifies the compact JWS `token` as a JWT against the reusable `key_set`, then validates its
+/// claims (ADR 0075 §2; RFC 7519 §7.2; ADR 0029): [`jwt_verify_with_jwks`] with the set parsed
+/// once by `KeySet.fromJwks`.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released set (ADR 0076 §3); those of [`jwt_verify_with_jwks`] otherwise.
+#[uniffi::export]
+pub fn jwt_verify_with_key_set(
+    token: String,
+    key_set: Arc<KeySet>,
+    options: JwtVerifyOptions,
+) -> Result<JwtVerified, PolyjoseError> {
+    let key_set = key_set.get()?;
+    let options = surface::JwtVerifyOptions::from(options);
+    Ok(polyjose_surface::jwt::jwt_verify_with_key_set(&token, &key_set, &options)?.into())
+}
+
+/// Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+/// the inner JWT with the reusable `key` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8; RFC 8725
+/// §3.3): [`jwt_decrypt_nested`] with both keys parsed once.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_decrypt_nested`] otherwise.
+#[uniffi::export]
+pub fn jwt_decrypt_nested_with_key(
+    token: String,
+    decrypt_key: Arc<Key>,
+    decrypt_options: JweDecryptOptions,
+    key: Arc<Key>,
+    options: JwtVerifyOptions,
+) -> Result<JwtNestedVerified, PolyjoseError> {
+    let decrypt_key = decrypt_key.get()?;
+    let decrypt_options = surface::JweDecryptOptions::from(decrypt_options);
+    let key = key.get()?;
+    let options = surface::JwtVerifyOptions::from(options);
+    Ok(polyjose_surface::jwt::jwt_decrypt_nested_with_key(
+        &token,
+        &decrypt_key,
+        &decrypt_options,
+        &key,
+        &options,
+    )?
+    .into())
+}
+
+/// Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+/// the inner JWT against the reusable `key_set` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8;
+/// ADR 0029): [`jwt_decrypt_nested_with_jwks`] with the key and the set parsed once.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key or set (ADR 0076 §3); those of
+/// [`jwt_decrypt_nested_with_jwks`] otherwise.
+#[uniffi::export]
+pub fn jwt_decrypt_nested_with_key_set(
+    token: String,
+    decrypt_key: Arc<Key>,
+    decrypt_options: JweDecryptOptions,
+    key_set: Arc<KeySet>,
+    options: JwtVerifyOptions,
+) -> Result<JwtNestedVerified, PolyjoseError> {
+    let decrypt_key = decrypt_key.get()?;
+    let decrypt_options = surface::JweDecryptOptions::from(decrypt_options);
+    let key_set = key_set.get()?;
+    let options = surface::JwtVerifyOptions::from(options);
+    Ok(polyjose_surface::jwt::jwt_decrypt_nested_with_key_set(
+        &token,
+        &decrypt_key,
+        &decrypt_options,
+        &key_set,
+        &options,
+    )?
+    .into())
 }

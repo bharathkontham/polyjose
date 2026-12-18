@@ -143,20 +143,26 @@ run_check surface
 check "an object not in UpperCamel fails" 1 'object needs an UpperCamel name: object keySet only surface'
 
 new_case member-name
-edit $inv '  member isPrivate' '  member is_private'
+edit $inv '  member isPrivate
+' '  member is_private
+'
 run_check surface
 check "a member not in camelCase fails" 1 'member needs a camelCase name: member is_private'
 
 new_case member-only-outside-object-modes
-edit $inv '  member isPrivate' '  member isPrivate only js'
+edit $inv '  member isPrivate
+' '  member isPrivate only js
+'
 run_check surface
 check "a member marked for a mode its object is not marked for fails" 1 \
   'api-inventory\.txt:[0-9]+: member only names js, which its object is not marked for' '^check-binding-api: inventory: FAIL$'
 
 new_case member-only-narrows
 edit $inv 'object Key only surface' 'object Key only surface js'
-edit $inv '  member isPrivate' '  member isPrivate
-  member dispose only js'
+edit $inv '  member isPrivate
+' '  member isPrivate
+  member dispose only js
+'
 run_check surface
 check "a member marked for one of its object's modes is left out of the others" 0 '^check-binding-api: surface: PASS '
 

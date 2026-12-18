@@ -6,6 +6,7 @@ import dev.polyjose.JwsVerifyOptions
 import dev.polyjose.JwtSignOptions
 import dev.polyjose.JwtVerifyOptions
 import dev.polyjose.JwkSelector
+import dev.polyjose.Key
 import dev.polyjose.PolyjoseException
 import dev.polyjose.base64urlDecode
 import dev.polyjose.base64urlEncode
@@ -17,8 +18,12 @@ import dev.polyjose.jwkToPublic
 import dev.polyjose.jwksSelect
 import dev.polyjose.jwsSignCompact
 import dev.polyjose.jwsSignFlattened
+import dev.polyjose.jwsSignCompactWithKey
 import dev.polyjose.jwsVerifyCompact
+import dev.polyjose.jwsVerifyCompactWithKey
 import dev.polyjose.jwtSign
+import dev.polyjose.jwtSignWithKey
+import dev.polyjose.jwtVerify
 import dev.polyjose.jwtVerifyWithJwks
 import org.json.JSONObject
 
@@ -39,14 +44,16 @@ object MlDsaChecks {
 
     /**
      * Every check, by name. [vectorText] returns the text of a file under `conformance/vectors/`
-     * by its `/`-separated path (the JVM reads the checkout, Android the test APK's assets).
+     * by its `/`-separated path (the JVM reads the checkout, Android the test APK's assets); [log]
+     * writes a line to the test log (standard output on the JVM, logcat on the device).
      */
-    fun all(vectorText: (String) -> String): List<Pair<String, () -> Unit>> = listOf(
+    fun all(vectorText: (String) -> String, log: (String) -> Unit = ::println): List<Pair<String, () -> Unit>> = listOf(
         "ML-DSA-44/65/87: generate, compact sign, verify with the public JWK" to ::generateSignVerify,
         "ML-DSA-44/65/87: JWT verified with a JWK Set of EC, AKP and OKP keys reports the AKP index" to ::jwtWithMixedSet,
         "ML-DSA-44/65/87: a priv of the wrong length is InvalidKey" to ::wrongLengthPriv,
         "RFC 9964 A.1: each key's thumbprint is its kid" to { rfc9964Thumbprints(vectorText) },
         "ML-DSA-87: generate, sign and verify on a 512 KiB thread" to ::mlDsa87OnSmallStack,
+        "ML-DSA-87: a key object built, used and closed on a 512 KiB thread" to { mlDsa87KeyObjectOnSmallStack(log) },
         "a marked AKP priv appears in no error and no printed record" to ::markedPrivIsNeverShown,
     )
 
@@ -161,6 +168,39 @@ object MlDsaChecks {
         thread.start()
         thread.join()
         failure?.let { throw AssertionError("ML-DSA-87 on a ${SMALL_STACK_BYTES / 1024} KiB thread failed: $it", it) }
+    }
+
+    /**
+     * ML-DSA-87 through a key object (ADR 0075, ADR 0076) on a thread with a 512 KiB stack:
+     * `Key.fromJwk` of a private JWK, `jwsSignCompactWithKey`, `jwtSignWithKey`, then
+     * `jwsVerifyCompactWithKey` twice with the same key (the first verification of a reused key
+     * may build what later ones reuse, ADR 0081 §6), then `close()`; every native call runs on that
+     * thread's stack. The log line names the thread's stack size. A crash is a blocking finding.
+     */
+    private fun mlDsa87KeyObjectOnSmallStack(log: (String) -> Unit) {
+        val jwk = jwkGenerateForAlg("ML-DSA-87")
+        val public = jwkToPublic(jwk)
+        var failure: Throwable? = null
+        val thread = Thread(null, {
+            try {
+                val key = Key.fromJwk(jwk)
+                val token = jwsSignCompactWithKey(PAYLOAD, key, header("ML-DSA-87"))
+                val jwt = jwtSignWithKey(CLAIMS, key, JwtSignOptions(alg = "ML-DSA-87"))
+                val options = JwsVerifyOptions(allowedAlgs = listOf("ML-DSA-87"))
+                repeat(2) { round ->
+                    val verified = jwsVerifyCompactWithKey(token, key, options)
+                    check(verified.payload.contentEquals(PAYLOAD)) { "verification ${round + 1}: the payload differs" }
+                }
+                key.close()
+                check(jwtVerify(jwt, public, JwtVerifyOptions(allowedAlgs = listOf("ML-DSA-87"), now = NOW)).alg == "ML-DSA-87") { "the JWT does not verify" }
+            } catch (e: Throwable) {
+                failure = e
+            }
+        }, "mldsa-key", SMALL_STACK_BYTES)
+        thread.start()
+        thread.join()
+        failure?.let { throw AssertionError("ML-DSA-87 key object on a ${SMALL_STACK_BYTES / 1024} KiB thread failed: $it", it) }
+        log("ML-DSA-87 key object: fromJwk, sign, JWT sign, verify twice, close on a ${SMALL_STACK_BYTES / 1024} KiB thread (\"${thread.name}\"): passed")
     }
 
     /**

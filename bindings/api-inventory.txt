@@ -123,7 +123,8 @@ enum PlatformKeyError only surface kotlin swift
 ##
 ## Rust surface: keyFromJwk(jwk, alg?) and keySetFromJwks(jwks) build them (alg is optional: Rust
 ## Option<&str>), the eleven operations below take them, and KeyHandle is the release primitive the
-## adapters hold (surface only: hosts see it as the release member of their Key and KeySet).
+## adapters hold (hosts see it as the release member of their Key and KeySet; the Kotlin generated
+## handle of the same name shares its entry below, ADR 0080 §3).
 ##
 ## A binding adds its mode to these markers in the change that ships it, so every mode matches its
 ## binding at every commit:
@@ -133,8 +134,12 @@ enum PlatformKeyError only surface kotlin swift
 ##   - js: on Key and KeySet, with `member fromJwk only js` (static fromJwk(jwk, alg?): Promise<Key>),
 ##     `member fromJwks only js` (static fromJwks(jwks): Promise<KeySet>) and `member dispose only js`
 ##     on both ([Symbol.dispose]() is host idiom, not listed);
-##   - kotlin and swift: on the eleven operations and JweEncryptWithKeyOptions, and on Key and KeySet
-##     with fromJwk / fromJwks (alg = null / nil) and close.
+##   - kotlin and swift (added): on the eleven operations and JweEncryptWithKeyOptions, and on Key and
+##     KeySet, with `member fromJwk only kotlin swift` (fromJwk(jwk, alg = null / nil)),
+##     `member fromJwks only kotlin swift` and `member close only kotlin swift` on both. Kotlin's Key,
+##     KeySet and eleven operations are hand-written over the generated KeyHandle, KeySetHandle and
+##     `…WithKeyHandle`/`…WithKeySetHandle` functions (ADR 0080 §2), listed below as Kotlin
+##     internal-use names; Swift's are generated (ADR 0080 §4).
 ## The JS facade adds no function: these existing arguments also accept a Key, or a KeySet where
 ## marked (this format lists no parameters, so the widening is recorded here): key of jwsSignCompact,
 ## jwsVerifyCompact, jwsVerifyJson, jweDecryptCompact, jweDecryptJson, jwtSign and jwtVerify;
@@ -143,22 +148,23 @@ enum PlatformKeyError only surface kotlin swift
 ## of jweEncryptCompact, when recipients holds exactly one entry.
 op keyFromJwk only surface
 op keySetFromJwks only surface
-op jwsSignCompactWithKey only surface
-op jwsVerifyCompactWithKey only surface
-op jwsVerifyJsonWithKey only surface
-op jweEncryptCompactWithKey only surface
-op jweDecryptCompactWithKey only surface
-op jweDecryptJsonWithKey only surface
-op jwtSignWithKey only surface
-op jwtVerifyWithKey only surface
-op jwtVerifyWithKeySet only surface
-op jwtDecryptNestedWithKey only surface
-op jwtDecryptNestedWithKeySet only surface
+op jwsSignCompactWithKey only surface kotlin swift
+op jwsVerifyCompactWithKey only surface kotlin swift
+op jwsVerifyJsonWithKey only surface kotlin swift
+op jweEncryptCompactWithKey only surface kotlin swift
+op jweDecryptCompactWithKey only surface kotlin swift
+op jweDecryptJsonWithKey only surface kotlin swift
+op jwtSignWithKey only surface kotlin swift
+op jwtVerifyWithKey only surface kotlin swift
+op jwtVerifyWithKeySet only surface kotlin swift
+op jwtDecryptNestedWithKey only surface kotlin swift
+op jwtDecryptNestedWithKeySet only surface kotlin swift
 
 # Members return public data only: the bound alg (or none), kty, crv, kid, whether it holds secret
 # material, the public JWK (JSON text; JS: an object) and the RFC 7638 thumbprint (hash optional, as
 # for jwkThumbprint). No member returns private key material (ADR 0076 §5).
-object Key only surface
+object Key only surface kotlin swift
+  member fromJwk only kotlin swift
   member alg
   member kty
   member crv
@@ -166,13 +172,43 @@ object Key only surface
   member isPrivate
   member publicJwk
   member thumbprint
+  member close only kotlin swift
 
-object KeySet only surface
+object KeySet only surface kotlin swift
+  member fromJwks only kotlin swift
+  member close only kotlin swift
 
-object KeyHandle only surface
-  member new
-  member get
+# Kotlin internal-use names of the generated handle class and functions behind the hand-written
+# wrappers (ADR 0080 §2, §3); not API, never in docs. Each `…WithKeyHandle`/`…WithKeySetHandle`
+# function needs its hand-written forwarder of the same name without Handle (the kotlin mode checks
+# it). The surface's KeyHandle (the release primitive) and the generated Kotlin KeyHandle share this
+# entry: new and get are the surface's, alg to thumbprint Kotlin's, release both.
+object KeyHandle only surface kotlin
+  member new only surface
+  member get only surface
   member release
+  member alg only kotlin
+  member kty only kotlin
+  member crv only kotlin
+  member kid only kotlin
+  member isPrivate only kotlin
+  member publicJwk only kotlin
+  member thumbprint only kotlin
+
+object KeySetHandle only kotlin
+  member release
+
+op jwsSignCompactWithKeyHandle only kotlin
+op jwsVerifyCompactWithKeyHandle only kotlin
+op jwsVerifyJsonWithKeyHandle only kotlin
+op jweEncryptCompactWithKeyHandle only kotlin
+op jweDecryptCompactWithKeyHandle only kotlin
+op jweDecryptJsonWithKeyHandle only kotlin
+op jwtSignWithKeyHandle only kotlin
+op jwtVerifyWithKeyHandle only kotlin
+op jwtVerifyWithKeySetHandle only kotlin
+op jwtDecryptNestedWithKeyHandle only kotlin
+op jwtDecryptNestedWithKeySetHandle only kotlin
 
 ## Records (ADR 0030 §3, §4)
 record JwkSelector
@@ -223,7 +259,7 @@ record JweRecipient
 
 # The options of jweEncryptCompactWithKey (ADR 0075 §2): JweEncryptOptions for exactly one recipient,
 # whose key and alg are arguments, with that recipient's other JweRecipient members.
-record JweEncryptWithKeyOptions only surface
+record JweEncryptWithKeyOptions only surface kotlin swift
   field enc
   field protectedHeader?
   field sharedUnprotectedHeader?

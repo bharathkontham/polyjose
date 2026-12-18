@@ -106,6 +106,7 @@ class PatchTest {
         val ADR_0065: Map<String, List<String>> = mapOf(
             "JweDecrypted" to listOf("plaintext", "aad"),
             "JweEncryptOptions" to listOf("aad"),
+            "JweEncryptWithKeyOptions" to listOf("aad"),
             "JweRecipient" to listOf("key"),
             "JwsSigner" to listOf("key"),
             "JwsUnverified" to listOf("payload"),

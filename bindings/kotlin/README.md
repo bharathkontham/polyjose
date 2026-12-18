@@ -105,6 +105,37 @@ try {
 Printing a result redacts its secret fields, but reading a field gives the secret: never log
 `verified.payload`, `decrypted.plaintext` or a key.
 
+## Reuse a key
+
+A key you use more than once can be parsed once into a `Key` (or a JWK Set into a `KeySet`) and
+passed to the `…WithKey` functions instead of JWK text. Each call then skips the JWK parse and the
+key checks, and the secret crosses into native memory once, not on every call.
+
+```kotlin
+Key.fromJwk(privateKey).use { key ->
+    val token = jwtSignWithKey(claims, key, JwtSignOptions(alg = "ES256"))
+    // ...
+}
+
+val verifier = Key.fromJwk(publicKey) // keep it as long as you verify with this key
+val verified = jwtVerifyWithKey(token, verifier, JwtVerifyOptions(allowedAlgs = listOf("ES256")))
+verifier.close()
+```
+
+- The functions are `jwsSignCompactWithKey`, `jwsVerifyCompactWithKey`, `jwsVerifyJsonWithKey`,
+  `jweEncryptCompactWithKey` (one recipient, options in `JweEncryptWithKeyOptions`),
+  `jweDecryptCompactWithKey`, `jweDecryptJsonWithKey`, `jwtSignWithKey`, `jwtVerifyWithKey`,
+  `jwtVerifyWithKeySet`, `jwtDecryptNestedWithKey` and `jwtDecryptNestedWithKeySet`. They take the
+  same options, check the same things and fail with the same codes as their JWK-text twins.
+- Verify and decrypt still need their allow-lists: a key never adds an algorithm to one.
+  `Key.fromJwk(jwk, alg = "ES256")` also binds the key to that one algorithm.
+- `close()` (or `use {}`) wipes the key as soon as no call is using it. Afterwards every member and
+  every call given the key throws `PolyjoseException.InvalidKey`. A key you never close is freed
+  by the garbage collector at some later time, so close keys holding secrets.
+- A key may be used from several threads at once. `toString()` shows no key material.
+- `KeyHandle`, `KeySetHandle` and the `…WithKeyHandle` functions are internal names of the
+  generated code behind `Key`, `KeySet` and the `…WithKey` functions. Don't use them.
+
 ## Platform keys: the Android Keystore (AAR only)
 
 `AndroidKeystoreKey` is a private key held by the Android Keystore (the TEE, or StrongBox), which
@@ -268,7 +299,8 @@ date. The modules depend on these tasks; nothing generated is committed.
   (`target/conformance/jvm.json`, ADR 0034). For feature 0008 F05 it also gets the patch's input
   and output and build-logic's jar (`PatchTest`), the host library the build produced
   (`LoaderTest`), and `loaderTestJar` with the child class path (`LoaderPocTest`, which starts a
-  child JVM per planted-library case). `RedactionTest` covers ADR 0065's fields.
+  child JVM per planted-library case). `RedactionTest` covers ADR 0065's fields. `KeyObjectTest`
+  runs the shared key-object checks (below).
 - `:polyjose` androidTest (JUnit 4, AndroidJUnitRunner) runs on an emulator:
   `ConformanceInstrumentedTest` (runner `android-emulator`), `SecurityInstrumentedTest` (the
   marker test for the JWS family, ADR 0030 §5; two generated keys differ, ADR 0005) and
@@ -283,7 +315,13 @@ date. The modules depend on these tasks; nothing generated is committed.
   `conformanceAssets` task copies `conformance/vectors/` and `conformance/schema/vectors.schema.json` byte for byte
   into the test APK's assets under `conformance/`; the device hashes the bytes it parses for
   `vectors_digest` (ADR 0060), so a bundle that differs from the checkout fails parity.
-- Both test source sets include `shared-test/kotlin`, the conformance runner they share.
+- Both test source sets include `shared-test/kotlin`, the conformance runner they share, with its
+  key mode (each passing vector again with `Key` objects, compared in the runner), the ML-DSA
+  checks and `KeyObjectChecks` (ADR 0080 §5: use after `close()` of every function and member,
+  double close, close during 8 concurrent threads, 10,000 unclosed and temporary keys collected
+  and freed by the cleaner, AKP keys, secrets). The emulator runs them in `MlDsaInstrumentedTest`
+  and `KeyObjectInstrumentedTest`, and `:sample-minified` repeats the key-object round trip, use
+  after close and the temporary-key case in the R8-minified build.
 
 #### The instrumented run (`scripts/run-instrumented.sh`)
 

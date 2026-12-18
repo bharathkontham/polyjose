@@ -1,5 +1,7 @@
 //! The JWS exports (ADR 0030 §4, "JWS"): `jws_sign_compact`, `jws_sign_flattened`,
-//! `jws_sign_general`, `jws_verify_compact` and `jws_verify_json` (RFC 7515, RFC 7797, RFC 8037).
+//! `jws_sign_general`, `jws_verify_compact` and `jws_verify_json` (RFC 7515, RFC 7797, RFC 8037),
+//! and the key-object operations `jws_sign_compact_with_key`, `jws_verify_compact_with_key` and
+//! `jws_verify_json_with_key` (ADR 0075 §2), which take a [`Key`] instead of JWK text.
 //!
 //! Each export is a type conversion and one call into `polyjose_surface::jws` (ADR 0030 §1,
 //! "the adapter test"). Verification takes the caller's allow-list and key only: no header
@@ -30,6 +32,7 @@ use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
 
 use crate::PolyjoseError;
+use crate::key_object::Key;
 use crate::platform_key::{HostKey, PlatformKey};
 use crate::records::{JwsSignOptions, JwsSigner, JwsVerified, JwsVerifyOptions};
 
@@ -173,4 +176,66 @@ pub fn jws_verify_json(
     let key = Zeroizing::new(key);
     let options = surface::JwsVerifyOptions::from(options);
     Ok(polyjose_surface::jws::jws_verify_json(&jws, &key, &options)?.into())
+}
+
+/// Signs `payload` with the reusable `key` into a JWS Compact Serialization (ADR 0075 §2;
+/// RFC 7515 §5.1, §7.1): [`jws_sign_compact`] with a key parsed once by `Key.fromJwk`.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_sign_compact`] otherwise, among
+/// them `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to (RFC 8725
+/// §3.1, ADR 0075 §3).
+#[uniffi::export]
+pub fn jws_sign_compact_with_key(
+    payload: Vec<u8>,
+    key: Arc<Key>,
+    options: JwsSignOptions,
+) -> Result<String, PolyjoseError> {
+    let payload = Zeroizing::new(payload);
+    let key = key.get()?;
+    let options = surface::JwsSignOptions::from(options);
+    Ok(polyjose_surface::jws::jws_sign_compact_with_key(
+        &payload, &key, &options,
+    )?)
+}
+
+/// Verifies the JWS Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+/// RFC 7515 §5.2, §7.1): [`jws_verify_compact`] with a key parsed once by `Key.fromJwk`.
+///
+/// Only an `alg` in `options.allowed_algs` is accepted, and `none` never is: the key adds no
+/// algorithm to the allow-list (RFC 8725 §3.1, ADR 0007, ADR 0075 §3).
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_verify_compact`] otherwise.
+#[uniffi::export]
+pub fn jws_verify_compact_with_key(
+    token: String,
+    key: Arc<Key>,
+    options: JwsVerifyOptions,
+) -> Result<JwsVerified, PolyjoseError> {
+    let key = key.get()?;
+    let options = surface::JwsVerifyOptions::from(options);
+    Ok(polyjose_surface::jws::jws_verify_compact_with_key(&token, &key, &options)?.into())
+}
+
+/// Verifies the flattened or general JWS JSON Serialization `jws` with the reusable `key`
+/// (ADR 0075 §2; RFC 7515 §5.2, §7.2): [`jws_verify_json`] with a key parsed once by
+/// `Key.fromJwk`.
+///
+/// **`unprotected_header` is not integrity-protected** (ADR 0049 §2; RFC 7515 §7.2.1).
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_verify_json`] otherwise.
+#[uniffi::export]
+pub fn jws_verify_json_with_key(
+    jws: String,
+    key: Arc<Key>,
+    options: JwsVerifyOptions,
+) -> Result<JwsVerified, PolyjoseError> {
+    let key = key.get()?;
+    let options = surface::JwsVerifyOptions::from(options);
+    Ok(polyjose_surface::jws::jws_verify_json_with_key(&jws, &key, &options)?.into())
 }

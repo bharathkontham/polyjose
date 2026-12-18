@@ -8,6 +8,8 @@
 # use are seen too (F01): declarations sharing a line with an extension, a brace or each other,
 # declarations with attributes (also with arguments over several lines) or modifiers (`final`,
 # `nonisolated`, ...) before the access keyword, and `open` declarations, read like `public`.
+# The generated objects (ADR 0075 §1): a renamed protocol requirement or an extra static func of
+# the class fails as a member difference.
 #
 # Usage: scripts/tests/check-binding-api/swift.sh (under /bin/bash 3.2 and bash 5).
 set -euo pipefail
@@ -32,16 +34,17 @@ grep -Ev '^[[:space:]]*(type|member) ' "$repo/$list" >"$base/$list" || lib_die "
 
 ops=$(inventory_count op swift) records=$(inventory_count record swift) fields=$(inventory_count field swift) codes=$(inventory_count code)
 ifaces=$(inventory_count interface swift) methods=$(inventory_count method swift) enums=$(inventory_count enum swift) cases=$(inventory_count case swift)
+objects=$(inventory_count object swift) members=$(inventory_count member swift)
 
 new_case pass
 run_check swift
 check_last_line "the Swift API matches the inventory" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 new_case checkout-host-types "$checkout"
 run_check swift
 check_last_line "the checkout's Swift API, with its host types, matches the inventory and swift.host-types" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $host_types host types, $host_members host members)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members, $host_types host types, $host_members host members)"
 
 new_case renamed-op
 edit $gen 'public func jwkToPublic(jwk: String)' 'public func jwkToPublicKey(jwk: String)'
@@ -245,7 +248,7 @@ extension JwsVerified { static func helper() {}; final private class Hidden {} }
 infix operator <~>: AdditionPrecedence'
 run_check swift
 check_last_line "declarations with modifiers but no public or open do not count" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 # B01: an attribute whose arguments span lines, the declaration on the closing line.
 
@@ -362,7 +365,7 @@ extension Int { @available(iOS 16,
   *) func internalTwo() {} }'
 run_check swift
 check_last_line "non-public declarations after multi-line attributes do not count" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 new_case non-public-forms
 append $src/Extra.swift 'extension JwsVerified { func helper() {}; internal var opened: Bool { false } }
@@ -371,7 +374,7 @@ private let openSesame = 1
 fileprivate struct Plain {}'
 run_check swift
 check_last_line "internal, private and fileprivate declarations, also on one line, do not count" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 # F05: a protocol conformance is public API too. Only the generated `Sendable` ones and the three
 # printing conformances of Redaction.swift (ADR 0065) are allowed. An extension header may span
@@ -459,7 +462,7 @@ edit $src/Redaction.swift \
     private var helper: Int { 0 }'
 run_check swift
 check_last_line "the printing conformances and members on a listed record in Redaction.swift pass, also under a header over lines" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 new_case redaction-member-other-type
 append $src/Redaction.swift 'extension JwsSigner: CustomStringConvertible {
@@ -538,7 +541,7 @@ fileprivate enum Plain3: Error { case a }
 extension Int { func internalOnly() {} }'
 run_check swift
 check_last_line "conformances of non-public types do not count" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members)"
 
 # --- Platform-key interface, error enum and host types (feature 0025 T02; ADR 0071 §5) -------------
 
@@ -563,6 +566,32 @@ append $gen '
 public protocol Extra: AnyObject {}'
 run_check swift
 check_diffs "an extra generated protocol is an extra interface" 'extra in swift (not in the inventory): interface Extra'
+
+# --- Objects (ADR 0075 §1, ADR 0080 §4) -------------------------------------------------------------
+
+new_case object-member-renamed
+edit $gen '    func kid() throws  -> String?
+' '    func keyId() throws  -> String?
+'
+run_check swift
+check_diffs "a renamed requirement of an object's protocol fails as missing and extra" \
+  'missing from swift (in the inventory): member Key.kid' \
+  'extra in swift (not in the inventory): member Key.keyId'
+
+new_case object-extra-static-func
+edit $gen 'open class Key: KeyProtocol, @unchecked Sendable {
+' 'open class Key: KeyProtocol, @unchecked Sendable {
+    public static func fromPem(pem: String) throws -> Key { fatalError() }
+'
+run_check swift
+check_diffs "an extra public static func of an object class is an extra member" \
+  'extra in swift (not in the inventory): member Key.fromPem'
+
+new_case object-class-without-protocol
+edit $gen 'open class KeySet: KeySetProtocol, @unchecked Sendable {' 'open class KeySet: @unchecked Sendable {'
+run_check swift
+check "an object class that does not adopt its protocol fails" 1 \
+  'Polyjose\.swift:[0-9]+: open class KeySet is neither an operation, a record nor the error type' '^check-binding-api: swift: FAIL$'
 
 host_type='public final class AppleKey: PlatformKey, @unchecked Sendable {
     public enum Protection { case secureEnclave, keychain }
@@ -601,7 +630,7 @@ $host_type"
 append scripts/check-binding-api.d/swift.host-types "$host_list"
 run_check swift
 check_last_line "a listed host type with exactly its public members passes" 0 \
-  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, 1 host types, 9 host members)"
+  "check-binding-api: swift: PASS ($ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members, 1 host types, 9 host members)"
 
 new_case host-member-unlisted
 append $src/AppleKey.swift "import Foundation
