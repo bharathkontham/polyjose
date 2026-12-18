@@ -18,7 +18,7 @@
 # Each mode derives its binding's names in the inventory's normal form, one per line:
 #   op <name> | record <Name> | field <Name>.<name>[?|=false] | code <Code>
 #   | interface <Name> | method <Name>.<name> | enum <Name> | case <Name>.<Case>
-#   | hosttype <Name> | hostmember <Name>.<name>
+#   | object <Name> | member <Name>.<name> | hosttype <Name> | hostmember <Name>.<name>
 # The derived set must equal the inventory's, restricted to the kinds the mode checks and to the
 # entries that exist in the mode's binding (an entry marked `only <mode>...` in the inventory is
 # expected only in those modes, ADR 0071 §5); codes are also compared in order. A name derived
@@ -60,8 +60,9 @@
 # Helpers: $repo (the repository root), $mode_scratch (an empty directory of the mode's own),
 # skip, mode_fail, the awk function file $camel_awk (`camel("key_use")` = "keyUse"),
 # $mode_inventory (the inventory's entries that exist in this mode's binding, in normal form,
-# without the `only` marker), and, for a mode with MODE_HOST_TYPES, $host_types: its list in
-# normal form (hosttype/hostmember lines).
+# without the `only` marker), `inventory_for <mode>` (the same lines for another mode, on stdout:
+# a package that ships another mode's API checks its exports against it), and, for a mode with
+# MODE_HOST_TYPES, $host_types: its list in normal form (hosttype/hostmember lines).
 #
 # Runs on macOS /bin/bash 3.2 and Linux bash 5; needs only awk, sed, sort and comm (a mode may need
 # more, and skips without it).
@@ -95,7 +96,8 @@ AWK
 
 # inventory_lines: the inventory in normal form on stdout, or its format errors on stderr (exit 1).
 # An entry that exists in some bindings only keeps its marker, normalized: `<line> only <mode>...`
-# (an op, record, interface or enum line; its fields, methods or cases inherit it).
+# (an op, record, interface, enum or object line; its fields, methods, cases or members inherit it,
+# and a member line may narrow it with its own marker).
 inventory_lines() {
   awk '
     function bad(msg) { printf "%s:%d: %s\n", FILENAME, FNR, msg > "/dev/stderr"; errors++ }
@@ -128,7 +130,7 @@ inventory_lines() {
       if (once("op " rest)) emit("op " rest, only)
       next
     }
-    kind == "record" || kind == "interface" || kind == "enum" {
+    kind == "record" || kind == "interface" || kind == "enum" || kind == "object" {
       parent = ""; parent_kind = ""
       if (!marker(1)) next
       if (rest !~ /^[A-Z][A-Za-z0-9]*$/) { bad(kind " needs an UpperCamel name: " line); next }
@@ -153,6 +155,18 @@ inventory_lines() {
       if (once("method " parent "." rest)) emit("method " parent "." rest, parent_only)
       next
     }
+    kind == "member" {
+      if (!marker(1)) next
+      if (parent_kind != "object") { bad("member outside an object: " line); next }
+      if (rest !~ /^[a-z][A-Za-z0-9]*$/) { bad("member needs a camelCase name: " line); next }
+      if (only != "" && parent_only != "") {
+        n = split(only, w, " "); m = split(parent_only, p, " ")
+        for (i = 1; i <= n; i++) { found = 0; for (j = 1; j <= m; j++) if (w[i] == p[j]) found = 1
+          if (!found) { bad("member only names " w[i] ", which its object is not marked for: " line); next } }
+      }
+      if (once("member " parent "." rest)) emit("member " parent "." rest, only == "" ? parent_only : only)
+      next
+    }
     kind == "case" {
       if (!marker(0)) next
       if (parent_kind != "enum") { bad("case outside an enum: " line); next }
@@ -166,7 +180,7 @@ inventory_lines() {
       if (once("code " rest)) print "code " rest
       next
     }
-    { bad("unknown entry (op, record, field, interface, method, enum, case or code): " line) }
+    { bad("unknown entry (op, record, field, interface, method, enum, case, object, member or code): " line) }
     END { exit errors > 0 }
   ' "$inventory"
 }
@@ -213,6 +227,10 @@ for_mode() {
     { print }
   '
 }
+
+# inventory_for <mode>: the inventory's entries that exist in <mode>'s binding, in normal form,
+# without the marker (see the header; available to the modes).
+inventory_for() { for_mode "$1" <"$scratch/inventory"; }
 
 # core_codes: polyjose::Error::CODES in order, one per line (see the header).
 core_codes() {
@@ -313,7 +331,7 @@ run_mode() {
     if grep -q '^error ' "$mode_scratch/derived"; then
       sed -n "s/^error /$me: $mode: /p" "$mode_scratch/derived"; echo "$me: $mode: FAIL"; exit 1
     fi
-    bad=$(grep -Ev '^(op [a-z][A-Za-z0-9]*|record [A-Z][A-Za-z0-9]*|field [A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*(\?|=false)?|code [A-Z][A-Za-z0-9]*|interface [A-Z][A-Za-z0-9]*|method [A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*|enum [A-Z][A-Za-z0-9]*|case [A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*|hosttype [A-Z][A-Za-z0-9]*|hostmember [A-Z][A-Za-z0-9]*\.[A-Za-z_][A-Za-z0-9_]*)$' "$mode_scratch/derived")
+    bad=$(grep -Ev '^(op [a-z][A-Za-z0-9]*|record [A-Z][A-Za-z0-9]*|field [A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*(\?|=false)?|code [A-Z][A-Za-z0-9]*|interface [A-Z][A-Za-z0-9]*|method [A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*|enum [A-Z][A-Za-z0-9]*|case [A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*|object [A-Z][A-Za-z0-9]*|member [A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*|hosttype [A-Z][A-Za-z0-9]*|hostmember [A-Z][A-Za-z0-9]*\.[A-Za-z_][A-Za-z0-9_]*)$' "$mode_scratch/derived")
     [ -z "$bad" ] || mode_fail "derived lines not in the normal form: $bad"
     kinds_filter "$MODE_KINDS" <"$mode_inventory" >"$mode_scratch/inventory"
     if declare -F mode_expect >/dev/null; then
@@ -332,6 +350,7 @@ run_mode() {
         if (n["code"]) printf ", %d codes", n["code"]
         if (n["interface"]) printf ", %d interfaces, %d methods", n["interface"], n["method"]
         if (n["enum"]) printf ", %d enums, %d cases", n["enum"], n["case"]
+        if (n["object"]) printf ", %d objects, %d members", n["object"], n["member"]
         if (n["hosttype"]) printf ", %d host types, %d host members", n["hosttype"], n["hostmember"]
       }' "$mode_scratch/derived.kinds")
       echo "$me: $mode: PASS ($counts)"

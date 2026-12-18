@@ -55,7 +55,14 @@ pub fn jwk_parse(jwk: &str) -> SurfaceResult<SecretString> {
 ///   for exporting an `oct` key's public half as SPKI (ADR 0018 §3 format matrix), so the same
 ///   request fails the same way through both operations.
 pub fn jwk_to_public(jwk: &str) -> SurfaceResult<String> {
-    let public = parse(jwk)?
+    public_of(&parse(jwk)?)
+}
+
+/// The public JWK of a parsed key, as [`jwk_to_public`] returns it (RFC 7517 §4, RFC 7518 §6.4:
+/// `UnsupportedAlgorithm` for `oct`). Shared with the key object's `public_jwk` (ADR 0075 §1), so
+/// both answer alike.
+pub(crate) fn public_of(key: &Jwk) -> SurfaceResult<String> {
+    let public = key
         .to_public()
         .ok_or(SurfaceError::from(polyjose::Error::UnsupportedAlgorithm))?;
     // A public JWK holds no secret, so it leaves the core's zeroizing buffer as a plain String
@@ -76,7 +83,7 @@ pub fn jwk_to_public(jwk: &str) -> SurfaceResult<String> {
 ///
 /// `UnsupportedAlgorithm` from the core for any other name, SHA-1 among them (ADR 0022). The
 /// name is not echoed.
-fn thumbprint_hash(hash: Option<&str>) -> SurfaceResult<ThumbprintHash> {
+pub(crate) fn thumbprint_hash(hash: Option<&str>) -> SurfaceResult<ThumbprintHash> {
     Ok(match hash {
         Some(name) => ThumbprintHash::from_name(name)?,
         None => ThumbprintHash::default(),

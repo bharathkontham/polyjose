@@ -201,6 +201,62 @@ run_check node
 check "index.d.ts must re-export the facade's records" 1 \
   'does not re-export the facade.s records' '^check-binding-api: node: FAIL$'
 
+# --- Adapter exports the package does not re-export (ADR 0075 §2) ----------------------
+
+# regen: rewrites the case's declarations from its own (edited) inventory, as a build would.
+regen() {
+  python3 -I "$fixtures/declarations.py" "$case_dir/bindings/api-inventory.txt" "$scratch/codes" "$case_dir/$pkg" \
+    || lib_die "could not rewrite the fixture declarations in $case_dir/$pkg"
+  fresh
+}
+
+node_case adapter-only-op
+append bindings/api-inventory.txt 'op probeWithKey only surface node'
+regen
+run_check node
+check "an operation marked for node but not js is a binding.d.ts export the index leaves out" 0 '^check-binding-api: node: PASS '
+
+node_case adapter-only-op-missing
+append bindings/api-inventory.txt 'op probeWithKey only surface node'
+fresh
+run_check node
+check_diffs "an adapter-only operation binding.d.ts lacks fails" 'missing from node (in the inventory): op probeWithKey'
+
+node_case adapter-only-op-reexported
+append bindings/api-inventory.txt 'op probeWithKey only surface node'
+regen
+edit $pkg/index.d.ts 'export declare const ' 'export declare const probeWithKey: () => void, '
+fresh
+run_check node
+check "the package re-exporting an adapter-only operation fails" 1 \
+  '^check-binding-api: node: index\.d\.ts: extra export \(not in the inventory\): probeWithKey$' '^check-binding-api: node: FAIL$'
+
+node_case adapter-class
+append $pkg/binding.d.ts '
+/** An adapter handle (napi class). */
+export declare class KeyHandle {
+  release(): void
+}'
+fresh
+run_check node
+check "an adapter class in binding.d.ts is not public API" 0 '^check-binding-api: node: PASS '
+
+node_case facade-object
+append bindings/api-inventory.txt 'object Probe only js'
+regen
+run_check node
+check "a facade object (js) is one of the package's exports" 0 '^check-binding-api: node: PASS '
+grep -q 'Probe: typeof import' "$case_dir/$pkg/index.d.ts" \
+  && report "the fixture index exports the facade object" 1 "" \
+  || report "the fixture index exports the facade object" 0 "no Probe export in the fixture index.d.ts"
+
+node_case facade-object-not-exported
+append bindings/api-inventory.txt 'object Probe only js'
+fresh
+run_check node
+check "a facade object the package does not export fails" 1 \
+  '^check-binding-api: node: index\.d\.ts: missing export \(in the inventory or the host idiom\): Probe$'
+
 # --- Codes -------------------------------------------------------------------------------------------
 
 # The first two codes swapped; the codes come from the core (lib.sh), not from this file.

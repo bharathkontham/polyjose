@@ -126,14 +126,15 @@ check "the same codes in another order fail" 1 \
 new_case expect-filter
 fixture_mode js2 'MODE_KINDS="field"
 mode_expect() { sed "s/=false\$/?/"; }
-# Derives every inventory field as a host would show it: a flag ("= false") as optional.
+# Derives every inventory field of a record this mode has (none marked only for other modes) as a
+# host would show it: a flag ("= false") as optional.
 mode_derive() {
-  awk "/^record / { r = \$2 } /^ *field / { print \"field \" r \".\" \$2 (\$3 == \"=\" ? \"?\" : \"\") }" \
+  awk "/^record / { r = \$2; keep = (\$3 != \"only\") } /^ *field / && keep { print \"field \" r \".\" \$2 (\$3 == \"=\" ? \"?\" : \"\") }" \
     "$repo/bindings/api-inventory.txt" >"$1"
 }'
 run_check js2
 check "mode_expect maps the inventory to the host idiom (flags read as optional)" 0 \
-  "^check-binding-api: js2: PASS \\(0 operations, 0 records, $(inventory_count field) fields\\)\$"
+  "^check-binding-api: js2: PASS \\(0 operations, 0 records, $(inventory_count field js2) fields\\)\$"
 
 new_case error-line
 fixture_mode kotlin 'MODE_KINDS="op"

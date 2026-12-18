@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Negative tests of the surface mode of scripts/check-binding-api.sh (feature 0013 T13; ADR 0030
 # §2, §8): a renamed, missing or extra pub fn, record or field of bindings/surface fails with
-# exactly that difference, and items that are not part of the API (methods, pub(crate), private
-# fields, the error and secret types) do not count.
+# exactly that difference, and items that are not part of the API (record methods, pub(crate),
+# private fields, the error and secret types) do not count. An opaque struct (no public field) is
+# an object whose inherent pub fns are its members (ADR 0075 §1).
 #
 # Usage: scripts/tests/check-binding-api/surface.sh (under /bin/bash 3.2 and bash 5).
 set -euo pipefail
@@ -15,7 +16,7 @@ src=bindings/surface/src
 new_case pass
 run_check surface
 check_last_line "the surface matches the inventory" 0 \
-  "check-binding-api: surface: PASS ($(inventory_count op surface) operations, $(inventory_count record surface) records, $(inventory_count field surface) fields, $(inventory_count interface surface) interfaces, $(inventory_count method surface) methods, $(inventory_count enum surface) enums, $(inventory_count case surface) cases)"
+  "check-binding-api: surface: PASS ($(inventory_count op surface) operations, $(inventory_count record surface) records, $(inventory_count field surface) fields, $(inventory_count interface surface) interfaces, $(inventory_count method surface) methods, $(inventory_count enum surface) enums, $(inventory_count case surface) cases, $(inventory_count object surface) objects, $(inventory_count member surface) members)"
 
 # --- Operations --------------------------------------------------------------------------------------
 
@@ -85,7 +86,13 @@ check_diffs "an optional field made required fails" \
   'extra in surface (not in the inventory): field JwsVerifyOptions.maxSignatures'
 
 new_case flag-to-optional
-edit $src/records.rs '    pub compress: bool,' '    pub compress: Option<bool>,'
+edit $src/records.rs '    pub compress: bool,
+}
+
+impl JweEncryptOptions {' '    pub compress: Option<bool>,
+}
+
+impl JweEncryptOptions {'
 run_check surface
 check_diffs "a flag (bool, absent = false) made Option fails" \
   'missing from surface (in the inventory): field JweEncryptOptions.compress=false' \
@@ -162,6 +169,70 @@ run_check surface
 check_diffs "an operation the inventory lacks fails" 'extra in surface (not in the inventory): op jwksSelect'
 
 # --- Missing inputs ----------------------------------------------------------------------------------
+
+# --- Objects and members (ADR 0075 §1) -------------------------------------------------
+
+new_case renamed-member
+edit $src/key_object.rs '    pub fn kty(&self)' '    pub fn key_type(&self)'
+edit $src/key_object.rs '.field("kty", &self.kty())' '.field("kty", &self.key_type())'
+run_check surface
+check_diffs "a renamed object member fails as missing and extra" \
+  'missing from surface (in the inventory): member Key.kty' \
+  'extra in surface (not in the inventory): member Key.keyType'
+
+new_case extra-member
+append $src/key_object.rs '
+impl Key {
+    /// Not in the inventory.
+    pub fn is_bound(&self) -> bool {
+        self.alg().is_some()
+    }
+}'
+run_check surface
+check_diffs "an extra pub fn on an object, in another impl block, fails" \
+  'extra in surface (not in the inventory): member Key.isBound'
+
+new_case not-members
+append $src/key_object.rs '
+impl Default for KeySet {
+    fn default() -> Self {
+        unimplemented!()
+    }
+}
+
+impl<T> KeyHandle<T> {
+    pub(crate) fn crate_only(&self) {}
+}'
+run_check surface
+check "trait impls and pub(crate) fns of an object are not members" 0 '^check-binding-api: surface: PASS '
+
+new_case extra-object
+append $src/util.rs '
+/// Not in the inventory.
+pub struct Probe<T> {
+    inner: T,
+}
+
+impl<T> Probe<T> {
+    /// A member.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+}'
+run_check surface
+check_diffs "an extra opaque struct fails as an object with its members" \
+  'extra in surface (not in the inventory): object Probe' \
+  'extra in surface (not in the inventory): member Probe.inner'
+
+new_case object-to-record
+edit $src/key_object.rs 'pub struct KeySet {
+    set: JwkSet,' 'pub struct KeySet {
+    pub set: JwkSet,'
+run_check surface
+check_diffs "an object that gains a public field is a record, not the object" \
+  'missing from surface (in the inventory): object KeySet' \
+  'extra in surface (not in the inventory): record KeySet' \
+  'extra in surface (not in the inventory): field KeySet.set'
 
 new_case no-surface
 rm -rf "${case_dir:?}/$src"

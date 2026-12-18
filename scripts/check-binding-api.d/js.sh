@@ -17,6 +17,12 @@
 #   - records: every other `export interface` of dist/src/api.d.ts and dist/src/types.d.ts, with
 #     its members as fields (`name?:` is optional); api.d.ts must re-export the records
 #     (`export type * from "./types.js"`);
+#   - objects: every `export declare class <Name>` of any dist/src/*.d.ts but PolyjoseError, with
+#     its public members (methods, static factories, properties, accessors) at four spaces;
+#     private and protected members, `#private`, and symbol-keyed members (`[Symbol.dispose]()`)
+#     are host idiom and not reported (ADR 0075 §1, ADR 0076 §3). A PolyjoseApi member named as a
+#     declared class (UpperCamel) is that class's export, not an operation; any other UpperCamel
+#     member fails the mode;
 #   - codes: the ERROR_CODES tuple of dist/src/error-codes.d.ts, in order (ADR 0030 §5);
 #   - and that api.d.ts exports `class PolyjoseError` (ADR 0030 §5).
 # In TypeScript a flag is an optional boolean (`detached?: boolean`, absent is false), so
@@ -26,7 +32,7 @@
 # §5): the PolyjoseApi container itself, its `PolyjoseError` member, and the plain-object JSON
 # types a JS caller may pass instead of JSON text. Adding a name here is a review decision.
 
-MODE_KINDS="op record field code"
+MODE_KINDS="op record field code object member"
 JS_IDIOM="PolyjoseApi PolyjoseApi.PolyjoseError JsonObject JwkObject JwkSetObject"
 
 mode_expect() { sed 's/=false$/?/'; }
@@ -61,7 +67,8 @@ inblock {
     opt = (name ~ /^[A-Za-z0-9_$]*\?/) ? "?" : ""
     sub(/[^A-Za-z0-9_$].*/, "", name)
     if ((block "." name) in other) next
-    if (block == "PolyjoseApi") print "op " name
+    if (block == "PolyjoseApi" && name ~ /^[A-Z]/) print "apiclass " name
+    else if (block == "PolyjoseApi") print "op " name
     else if (block != "") print "field " block "." name opt
   } else if ($0 !~ /^    (\/\*\*|\*|\/\/|\[)/ && $0 !~ /^     \*/) {
     print "error " file ":" FNR ": cannot read this member of " block ": " $0
@@ -88,5 +95,38 @@ END {
   while (match(list, /"[^"]*"/)) { print "code " substr(list, RSTART + 1, RLENGTH - 2); list = substr(list, RSTART + RLENGTH) }
 }
 AWK
-  awk -v idiom="$JS_IDIOM" -f "$mode_scratch/js.awk" "$dist/src/api.d.ts" "$dist/src/types.d.ts" "$dist/src/error-codes.d.ts" >"$out" || return 1
+  awk -v idiom="$JS_IDIOM" -f "$mode_scratch/js.awk" "$dist/src/api.d.ts" "$dist/src/types.d.ts" "$dist/src/error-codes.d.ts" >"$mode_scratch/js.lines" || return 1
+  # Classes (the key objects), in any declaration file.
+  cat >"$mode_scratch/classes.awk" <<'AWK'
+function base(f) { sub(/.*\//, "", f); return f }
+FNR == 1 { cls = ""; file = base(FILENAME) }
+cls != "" && /^}/ { cls = ""; next }
+cls != "" {
+  line = $0
+  if (line ~ /^    (\/\*\*|\*|\/\/|#)/ || line ~ /^     \*/ || line ~ /^    (private|protected) /) next
+  if (line ~ /^    ((static|readonly|get|set) )*\[/) next
+  if (line ~ /^    ((static|readonly|get|set|abstract) )*[A-Za-z_$][A-Za-z0-9_$]*\??[(<:;]/) {
+    sub(/^    ((static|readonly|get|set|abstract) )*/, "", line); sub(/[^A-Za-z0-9_$].*/, "", line)
+    print "member " cls "." line
+  } else if (line !~ /^[ \t]*$/) {
+    print "error " file ":" FNR ": cannot read this member of class " cls ": " $0
+  }
+  next
+}
+/^export declare (abstract )?class [A-Za-z_$][A-Za-z0-9_$]*/ {
+  name = $0; sub(/^export declare (abstract )?class /, "", name); sub(/[^A-Za-z0-9_$].*/, "", name)
+  if (name == "PolyjoseError") next
+  print "object " name
+  if ($0 ~ /\{[ \t]*$/) cls = name
+  next
+}
+AWK
+  awk -f "$mode_scratch/classes.awk" "$dist"/src/*.d.ts >>"$mode_scratch/js.lines" || return 1
+  # A PolyjoseApi member named as a class is the class's export (see the header).
+  awk '
+    $1 == "object" { object[$2] = 1 }
+    $1 == "apiclass" { api[$2] = 1; next }
+    { print }
+    END { for (name in api) if (!(name in object)) print "error api.d.ts: PolyjoseApi member " name " is neither an operation (camelCase) nor a declared class" }
+  ' "$mode_scratch/js.lines" >"$out"
 }
