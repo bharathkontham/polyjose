@@ -4,6 +4,12 @@ All notable changes to polyjose are documented in this file. The format is based
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and polyjose follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Rust: crypto dependencies are required by minimum version, not exact version** ([#47](https://github.com/bharathkontham/polyjose/issues/47)). The published crate now requires `sha2`, `hmac`, `p256`, `p384`, `p521`, `k256`, `ed25519-dalek`, `x25519-dalek`, `rsa`, `aes`, `aes-gcm`, `aes-kw`, `cbc` and `pbkdf2` as `x.y.z` instead of `=x.y.z`, with the same versions and features. A yanked patch release no longer stops a project without a lockfile from resolving polyjose, a Rust project can take an upstream security fix without waiting for a polyjose release, and an app that needs a newer compatible version of one of these crates can use polyjose alongside it. polyjose's own `Cargo.lock` is unchanged, so the prebuilt npm, Maven and Swift packages contain exactly the versions listed in `AUDITS.md`; a Rust project that wants those versions locks them in its own `Cargo.lock`. polyjose 0.5.1 and earlier keep their exact requirements. No API or behaviour change.
+
 ## [0.5.1] - 2026-12-16
 
 A new Rust project can install polyjose again. RustCrypto yanked `p521` 0.14.0, which polyjose 0.5.0 and earlier pin exactly, so `cargo add polyjose` failed to resolve in a project without a lockfile; 0.5.1 pins `p521` 0.14.1. This release also updates dependencies for five advisories, none of which affects polyjose's prebuilt binaries, and adds `AndroidKeystoreKey.supports` on Android. No existing function, type or signature changed on any platform, and signing, verification, encryption and decryption return the same results as in 0.5.0.

@@ -17,8 +17,10 @@ reviews, not audits, and polyjose does not present them as audits.
 
 One row per primitive crate: every crate that `crates/polyjose` depends on directly, plus the
 arithmetic crates beneath the curves and RSA (`curve25519-dalek`, `crypto-bigint`). The version is
-the one `Cargo.lock` resolves. "None known" means that no published independent audit of the crate
-was found. An audit of an earlier release line does not cover the version polyjose uses; the
+the one `Cargo.lock` resolves: the version polyjose tests and ships in its prebuilt packages (npm,
+Maven, Swift). A Rust project that builds polyjose from source can resolve a later compatible
+release (see below). "None known" means that no published independent audit of the crate was
+found. An audit of an earlier release line does not cover the version polyjose uses; the
 notes say where that applies. Every other crate in the tree is listed in [CREDITS.md](CREDITS.md).
 
 | Crate | Version | Third-party audit | Notes |
@@ -69,5 +71,13 @@ key lives only from the platform's own answer.
 - It runs the RFC test vectors, and Wycheproof where it applies, against the exact versions above,
   through its own JOSE layer.
 - `cargo deny` checks the dependency tree against the RustSec advisory database.
-- Crypto crates are pinned to exact versions (`=x.y.z`). An upgrade re-runs the full test suite and
+- `Cargo.lock` fixes the exact version of every crate, so the prebuilt packages contain the
+  versions listed above. A change to a crypto crate in the lockfile re-runs the full test suite and
   updates this file.
+- The published crate requires each crypto crate it depends on directly by a tested minimum version
+  (`x.y.z`, not `=x.y.z`), so a Rust project can pick up a later compatible release, such as a
+  security fix or the replacement of a yanked version, without waiting for a polyjose release.
+  Before each release, polyjose also runs its test suite and its minimum Rust version check against
+  the newest compatible versions of that day; a version published upstream after that has not been
+  tested by polyjose. A project that wants exactly the versions listed above locks them in its own
+  `Cargo.lock`, for example with `cargo update -p <crate> --precise <version>`.
