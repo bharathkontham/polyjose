@@ -18,14 +18,17 @@
 //!   `public`, `private`, `shared`: XDH and ECDH `ecpoint`),
 //!   [`Test::jwk_agreement`] (JWK `public` and `private`, raw `shared`: XDH
 //!   JWK and ECDH `webcrypto`), [`Test::pbkdf`] (`password`, `salt`,
-//!   `iterationCount`, `dkLen`, `dk`) or [`Test::jwe`] (`jwe`, `pt`, `enc`).
+//!   `iterationCount`, `dkLen`, `dk`), [`Test::jwe`] (`jwe`, `pt`, `enc`) or,
+//!   for ML-DSA, [`Test::ml_dsa`] (`msg`, `ctx`, `mu`, `rnd`, `sig`).
 //! - [`Group`]: the parameters (`key_size`, `tag_size`, `sha`, `mgf_sha`,
 //!   `salt_len`), the file's `keyJwk`/`publicKeyJwk` as JSON text
 //!   ([`Group::key_jwk`]), the raw key ([`PublicKey`]: `modulus` and
 //!   `publicExponent`, `wx`/`wy`, or `pk`), and for the JOSE-level file the
 //!   `private`/`public` JWKs ([`JwsKeys`], in [`Group::jws_keys`] or
 //!   [`Group::jwe_keys`]), plus `ivSize`, `curve` and `encoding` where the
-//!   JWE-family schemas have them. [`Group::verification_jwk`]
+//!   JWE-family schemas have them; the ML-DSA groups carry
+//!   [`Group::private_seed`] or [`Group::ml_dsa_public_key`] instead.
+//!   [`Group::verification_jwk`]
 //!   gives the key to verify with, rebuilding a JWK from the raw key where
 //!   the file has none ([`PublicKey::to_jwk`]).
 //!
@@ -224,6 +227,17 @@ pub(crate) enum Schema {
     /// decryption (RFC 8017 §7.1.2). Groups carry the RSA private key, `sha`
     /// and `mgfSha`; tests [`Input::Oaep`].
     RsaesOaepDecrypt,
+    /// `mldsa_sign_seed_schema.json` (`MlDsaSign`): ML-DSA signing
+    /// (FIPS 204 Algorithm 2) from the 32-octet seed, the private key form
+    /// of an AKP JWK (RFC 9964 §4). Groups carry [`Group::private_seed`] and,
+    /// except where the seed has the wrong length, the public key; tests
+    /// [`Input::MlDsa`] with the expected signature (deterministic, or with
+    /// the test's `rnd`).
+    MlDsaSignSeed,
+    /// `mldsa_verify_schema.json` (`MlDsaVerify`): ML-DSA verification
+    /// (FIPS 204 Algorithm 3). Groups carry [`Group::ml_dsa_public_key`];
+    /// tests [`Input::MlDsa`].
+    MlDsaVerify,
 }
 
 impl Schema {
@@ -247,6 +261,8 @@ impl Schema {
             Schema::JsonWebEncryption => "JsonWebEncryption",
             Schema::RsassaPkcs1Generate => "RsassaPkcs1Generate",
             Schema::RsaesOaepDecrypt => "RsaesOaepDecrypt",
+            Schema::MlDsaSignSeed => "MlDsaSign",
+            Schema::MlDsaVerify => "MlDsaVerify",
         }
     }
 
@@ -270,6 +286,8 @@ impl Schema {
             Schema::JsonWebEncryption => "json_web_encryption_schema_v1.json",
             Schema::RsassaPkcs1Generate => "rsassa_pkcs1_generate_schema_v1.json",
             Schema::RsaesOaepDecrypt => "rsaes_oaep_decrypt_schema_v1.json",
+            Schema::MlDsaSignSeed => "mldsa_sign_seed_schema.json",
+            Schema::MlDsaVerify => "mldsa_verify_schema.json",
         }
     }
 }
@@ -462,6 +480,24 @@ const SUITES: &[(&str, Schema, Option<&str>)] = &[
         Some(OAEP),
     ),
     ("rsa_oaep_misc", Schema::RsaesOaepDecrypt, Some(OAEP)),
+    (
+        "mldsa_44_sign_seed",
+        Schema::MlDsaSignSeed,
+        Some("ML-DSA-44"),
+    ),
+    (
+        "mldsa_65_sign_seed",
+        Schema::MlDsaSignSeed,
+        Some("ML-DSA-65"),
+    ),
+    (
+        "mldsa_87_sign_seed",
+        Schema::MlDsaSignSeed,
+        Some("ML-DSA-87"),
+    ),
+    ("mldsa_44_verify", Schema::MlDsaVerify, Some("ML-DSA-44")),
+    ("mldsa_65_verify", Schema::MlDsaVerify, Some("ML-DSA-65")),
+    ("mldsa_87_verify", Schema::MlDsaVerify, Some("ML-DSA-87")),
 ];
 const OAEP: &str = "RSAES-OAEP";
 const PKCS1: &str = "RSASSA-PKCS1-v1_5";
@@ -469,7 +505,12 @@ const PKCS1: &str = "RSASSA-PKCS1-v1_5";
 /// pinned commit: `(suite, flag)`. [`load`] accepts exactly these, and the
 /// `every_undefined_flag_exception_is_needed` test fails once upstream
 /// defines them, so the list cannot hide a new gap.
-const UNDEFINED_FLAGS: &[(&str, &str)] = &[("json_web_encryption", "Pkcs5Padding")];
+const UNDEFINED_FLAGS: &[(&str, &str)] = &[
+    ("json_web_encryption", "Pkcs5Padding"),
+    ("mldsa_44_verify", "InvalidSignature"),
+    ("mldsa_65_verify", "InvalidSignature"),
+    ("mldsa_87_verify", "InvalidSignature"),
+];
 const PSS: &str = "RSASSA-PSS";
 
 /// The names of the vendored suites that start with `prefix`, for example
@@ -574,6 +615,13 @@ pub(crate) struct Group {
     /// `encoding` of the peer key (`EcdhEcpoint`: `"ecpoint"`,
     /// `EcdhWebcrypto`: `"webcrypto"`).
     pub(crate) encoding: Option<String>,
+    /// `privateSeed` (`MlDsaSignSeed`): the FIPS 204 seed ξ, 32 octets
+    /// except in the groups that test other lengths (0, 31, 33).
+    pub(crate) private_seed: Option<Vec<u8>>,
+    /// The encoded ML-DSA public key `publicKey` (FIPS 204 Algorithm 22
+    /// pkEncode): always in `MlDsaVerify` groups (some of the wrong
+    /// length), and in `MlDsaSignSeed` groups whose seed has 32 octets.
+    pub(crate) ml_dsa_public_key: Option<Vec<u8>>,
     /// The tests, in file order.
     pub(crate) tests: Vec<Test>,
 }
@@ -762,6 +810,28 @@ pub(crate) enum Input {
         ct: Vec<u8>,
         label: Vec<u8>,
     },
+    /// `MlDsaSignSeed` and `MlDsaVerify`: one ML-DSA test.
+    MlDsa(MlDsaInput),
+}
+
+/// The inputs of an ML-DSA test (hex-decoded).
+pub(crate) struct MlDsaInput {
+    /// The message M. Absent from the `Internal` tests, which give only
+    /// `mu` (for ML-DSA.Sign_internal / Verify_internal, FIPS 204
+    /// Algorithms 7–8).
+    pub(crate) msg: Option<Vec<u8>>,
+    /// The context string `ctx` (FIPS 204 Algorithm 2), when the test
+    /// gives one; absent means empty. Present and empty in some tests.
+    pub(crate) ctx: Option<Vec<u8>>,
+    /// μ, the message representative (`MlDsaSignSeed` only).
+    pub(crate) mu: Option<Vec<u8>>,
+    /// The 32-octet `rnd` of a hedged signature (the `Randomized` test);
+    /// absent means the deterministic variant, `rnd` = 32 zero octets
+    /// (FIPS 204 Algorithm 2 step 5, §3.4).
+    pub(crate) rnd: Option<Vec<u8>>,
+    /// The signature σ: the expected one for signing (empty where the key
+    /// is invalid), the one under test for verification.
+    pub(crate) sig: Vec<u8>,
 }
 
 /// The inputs of an `Aead` test (hex-decoded).
@@ -895,6 +965,14 @@ impl Test {
         match &self.input {
             Input::Jwe(input) => input,
             _ => panic!("tcId {} is not a JWE test", self.tc_id),
+        }
+    }
+
+    /// The inputs of an ML-DSA test. Panics on another schema.
+    pub(crate) fn ml_dsa(&self) -> &MlDsaInput {
+        match &self.input {
+            Input::MlDsa(input) => input,
+            _ => panic!("tcId {} is not an ML-DSA test", self.tc_id),
         }
     }
 
@@ -1224,7 +1302,9 @@ struct RawGroup {
     mgf: Option<String>,
     mgf_sha: Option<String>,
     s_len: Option<u32>,
-    public_key: Option<RawPublicKey>,
+    public_key: Option<RawPublicKeyMember>,
+    // ML-DSA sign groups: the seed (hex).
+    private_seed: Option<String>,
     // The ASN.1, DER and PEM encodings repeat `publicKey`.
     #[serde(rename = "publicKeyAsn")]
     _public_key_asn: Option<IgnoredAny>,
@@ -1301,6 +1381,15 @@ impl RawPrivateKey {
     }
 }
 
+/// `publicKey`: an object for RSA, EC and EdDSA, a hex string (the encoded
+/// key) for ML-DSA.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPublicKeyMember {
+    Fields(RawPublicKey),
+    Encoded(String),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawPublicKey {
@@ -1345,6 +1434,9 @@ struct RawTest {
     pt: Option<String>,
     enc: Option<String>,
     label: Option<String>,
+    ctx: Option<String>,
+    mu: Option<String>,
+    rnd: Option<String>,
 }
 
 /// Decodes hex (either case, even length).
@@ -1445,7 +1537,16 @@ fn parse_group(schema: Schema, raw: RawGroup) -> Result<Group, String> {
         (Some(jwk), None) | (None, Some(jwk)) => Some(json_text(jwk)?),
         (None, None) => None,
     };
-    let public_key = raw.public_key.map(parse_public_key).transpose()?;
+    let (public_key, ml_dsa_public_key) = match raw.public_key {
+        None => (None, None),
+        Some(RawPublicKeyMember::Fields(key)) => (Some(parse_public_key(key)?), None),
+        Some(RawPublicKeyMember::Encoded(text)) => (None, Some(hex(&text)?)),
+    };
+    let private_seed = raw.private_seed.as_deref().map(hex).transpose()?;
+    let is_ml_dsa = matches!(schema, Schema::MlDsaSignSeed | Schema::MlDsaVerify);
+    if !is_ml_dsa && (ml_dsa_public_key.is_some() || private_seed.is_some()) {
+        return Err("an encoded publicKey or a privateSeed outside an ML-DSA file".to_owned());
+    }
     let jose_keys = match (&raw.private, &raw.public) {
         (Some(private), public) => Some(JwsKeys {
             private: json_text(private)?,
@@ -1556,6 +1657,21 @@ fn parse_group(schema: Schema, raw: RawGroup) -> Result<Group, String> {
                 && jws_keys.is_none()
                 && no_jwe_params
         }
+        // A seed of 32 octets comes with its public key; the groups that
+        // test other seed lengths have none (`publicKey: null`).
+        Schema::MlDsaSignSeed => {
+            private_seed
+                .as_ref()
+                .is_some_and(|seed| (seed.len() == 32) == ml_dsa_public_key.is_some())
+                && no_signature_key
+                && no_jwe_params
+        }
+        Schema::MlDsaVerify => {
+            ml_dsa_public_key.is_some()
+                && private_seed.is_none()
+                && no_signature_key
+                && no_jwe_params
+        }
     };
     let private_key_jwk = match (&raw.private_key_jwk, &raw.private_key) {
         (Some(jwk), _) => Some(json_text(jwk)?),
@@ -1588,6 +1704,8 @@ fn parse_group(schema: Schema, raw: RawGroup) -> Result<Group, String> {
         iv_size: raw.iv_size,
         curve: raw.curve,
         encoding: raw.encoding,
+        private_seed,
+        ml_dsa_public_key,
         tests,
     })
 }
@@ -1657,6 +1775,8 @@ impl Schema {
             }
             Schema::Pbkdf => (&["password", "salt", "iterationCount", "dkLen", "dk"], &[]),
             Schema::JsonWebEncryption => (&["jwe", "enc"], &["pt"]),
+            Schema::MlDsaSignSeed => (&["sig"], &["msg", "ctx", "mu", "rnd"]),
+            Schema::MlDsaVerify => (&["msg", "sig"], &["ctx"]),
         }
     }
 }
@@ -1706,6 +1826,9 @@ fn parse_test(schema: Schema, raw: RawTest) -> Result<Test, String> {
         pt,
         enc,
         label,
+        ctx,
+        mu,
+        rnd,
     } = raw;
     let present = [
         ("key", key.is_some()),
@@ -1728,6 +1851,9 @@ fn parse_test(schema: Schema, raw: RawTest) -> Result<Test, String> {
         ("pt", pt.is_some()),
         ("enc", enc.is_some()),
         ("label", label.is_some()),
+        ("ctx", ctx.is_some()),
+        ("mu", mu.is_some()),
+        ("rnd", rnd.is_some()),
     ];
     let (required, optional) = schema.test_fields();
     for (name, is_present) in present {
@@ -1798,6 +1924,21 @@ fn parse_test(schema: Schema, raw: RawTest) -> Result<Test, String> {
             ct: hex_member(ct, "ct")?,
             label: hex_member(label, "label")?,
         },
+        Schema::MlDsaSignSeed | Schema::MlDsaVerify => {
+            let decode = |value: Option<String>| value.as_deref().map(hex).transpose();
+            let input = MlDsaInput {
+                msg: decode(msg)?,
+                ctx: decode(ctx)?,
+                mu: decode(mu)?,
+                rnd: decode(rnd)?,
+                sig: hex_member(sig, "sig")?,
+            };
+            // Every test has the message or, for Sign_internal, only μ.
+            if input.msg.is_none() && input.mu.is_none() {
+                return Err(format!("tcId {tc_id}: neither msg nor mu"));
+            }
+            Input::MlDsa(input)
+        }
     };
     Ok(Test {
         tc_id,
@@ -2446,12 +2587,66 @@ mod tests {
         assert!(std::panic::catch_unwind(|| test.jwk_agreement()).is_err());
         assert!(std::panic::catch_unwind(|| test.pbkdf()).is_err());
         assert!(std::panic::catch_unwind(|| test.jwe()).is_err());
+        assert!(std::panic::catch_unwind(|| test.ml_dsa()).is_err());
         let _ = test.signature();
         let suite = load("aes_wrap");
         let (_, test) = suite.tests().next().unwrap_or_else(|| panic!("no tests"));
         assert!(std::panic::catch_unwind(|| test.aead()).is_err());
         assert!(std::panic::catch_unwind(|| test.signature()).is_err());
         let _ = test.key_wrap();
+    }
+
+    /// The ML-DSA suites (FIPS 204 Table 2 sizes): sign groups carry the
+    /// seed and, with a 32-octet seed, the public key; verify groups the
+    /// public key; tests carry the message or (Internal) only μ.
+    #[test]
+    fn ml_dsa_suites_have_seeds_public_keys_and_signatures() {
+        for (set, pk_len, sig_len) in [(44, 1312, 2420), (65, 1952, 3309), (87, 2592, 4627)] {
+            let sign = load(&format!("mldsa_{set}_sign_seed"));
+            let mut seed_lengths = BTreeSet::new();
+            for (group, test) in sign.tests() {
+                let seed = group.private_seed.as_deref().unwrap_or_default();
+                seed_lengths.insert(seed.len());
+                let input = test.ml_dsa();
+                if seed.len() == 32 {
+                    assert_eq!(group.ml_dsa_public_key.as_ref().map(Vec::len), Some(pk_len));
+                    // InvalidContext tests have no signature.
+                    let expected = if test.has_flag("InvalidContext") {
+                        0
+                    } else {
+                        sig_len
+                    };
+                    assert_eq!(input.sig.len(), expected, "tcId {}", test.tc_id);
+                } else {
+                    assert!(group.ml_dsa_public_key.is_none());
+                    assert!(test.has_flag("IncorrectPrivateKeyLength"));
+                    assert!(input.sig.is_empty() && test.result == Expected::Invalid);
+                }
+                assert_eq!(
+                    input.msg.is_none(),
+                    test.has_flag("Internal"),
+                    "tcId {}",
+                    test.tc_id
+                );
+                assert_eq!(input.rnd.is_some(), test.has_flag("Randomized"));
+                assert!(input.rnd.as_ref().is_none_or(|rnd| rnd.len() == 32));
+            }
+            assert_eq!(seed_lengths, BTreeSet::from([0, 31, 32, 33]), "{set}");
+            let verify = load(&format!("mldsa_{set}_verify"));
+            for (group, test) in verify.tests() {
+                let pk = group.ml_dsa_public_key.as_deref().unwrap_or_default();
+                assert!(group.private_seed.is_none());
+                assert_eq!(
+                    pk.len() != pk_len,
+                    test.has_flag("IncorrectPublicKeyLength"),
+                    "tcId {}",
+                    test.tc_id
+                );
+                let input = test.ml_dsa();
+                assert!(input.msg.is_some() && input.mu.is_none() && input.rnd.is_none());
+            }
+            assert!(std::panic::catch_unwind(|| verify.groups[0].tests[0].signature()).is_err());
+        }
     }
 
     #[test]

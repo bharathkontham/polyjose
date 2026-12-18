@@ -80,8 +80,8 @@ function namedKey(keys, name) {
   return structuredClone(jwk);
 }
 
-// Private members per key type: RFC 7518 §6.2.2 (EC), §6.3.2 (RSA), RFC 8037 §2 (OKP).
-const PRIVATE_MEMBERS = { EC: ["d"], OKP: ["d"], RSA: ["d", "p", "q", "dp", "dq", "qi", "oth"] };
+// Private members per key type: RFC 7518 §6.2.2 (EC), §6.3.2 (RSA), RFC 8037 §2 (OKP), RFC 9964 §4 (AKP).
+const PRIVATE_MEMBERS = { EC: ["d"], OKP: ["d"], RSA: ["d", "p", "q", "dp", "dq", "qi", "oth"], AKP: ["priv"] };
 
 function publicPart(jwk, name) {
   const priv = PRIVATE_MEMBERS[jwk.kty];
@@ -160,8 +160,8 @@ function signingKey(key, keys, what) {
 // JWS (RFC 7515)
 // ---------------------------------------------------------------------------
 
-// RFC 7518 §3.1, RFC 8037 §3.1, RFC 9864 §2.2. RS*/PS* are absent on purpose:
-// no RSA private key is ever used for signing (ADR 0021).
+// RFC 7518 §3.1, RFC 8037 §3.1, RFC 9864 §2.2, RFC 9964 §5. RS*/PS* are absent
+// on purpose: no RSA private key is ever used for signing (ADR 0021).
 const SIGNERS = {
   HS256: { kty: "oct", hash: "sha256", bytes: 32 },
   HS384: { kty: "oct", hash: "sha384", bytes: 48 },
@@ -171,6 +171,10 @@ const SIGNERS = {
   ES512: { kty: "EC", crv: "P-521", hash: "sha512", bytes: 132 },
   EdDSA: { kty: "OKP", crv: "Ed25519", hash: null, bytes: 64 },
   Ed25519: { kty: "OKP", crv: "Ed25519", hash: null, bytes: 64 },
+  // Pure ML-DSA, empty context (RFC 9964 §5); signature sizes from FIPS 204 Table 2.
+  "ML-DSA-44": { kty: "AKP", hash: null, bytes: 2420 },
+  "ML-DSA-65": { kty: "AKP", hash: null, bytes: 3309 },
+  "ML-DSA-87": { kty: "AKP", hash: null, bytes: 4627 },
 };
 
 /** Signs `input` with `jwk` under `alg`, and checks the result with an independent verify. */
@@ -191,7 +195,11 @@ function jwsSign(alg, jwk, input) {
     sig = createHmac(s.hash, k).update(input).digest();
     return sig;
   }
-  if (jwk.d === undefined) fail(`${alg}: the signing key has no private member d`);
+  if (s.kty === "AKP") {
+    // RFC 9964 §3: an AKP key's alg names its parameter set, so it must be the JWS alg.
+    if (jwk.alg !== alg) fail(`${alg} needs an AKP key whose alg is ${alg}, got ${jwk.alg}`);
+    if (jwk.priv === undefined) fail(`${alg}: the signing key has no private member priv`);
+  } else if (jwk.d === undefined) fail(`${alg}: the signing key has no private member d`);
   const priv = createPrivateKey({ key: jwk, format: "jwk" });
   // RFC 7518 §3.4: the ECDSA signature is R || S, each the coordinate size (ieee-p1363).
   const opts = s.kty === "EC" ? { key: priv, dsaEncoding: "ieee-p1363" } : priv;
