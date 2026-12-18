@@ -61,12 +61,22 @@ internal object Operations {
     /** The payload or plaintext of every `use_with` round trip: the ASCII octets of `polyjose` (ADR 0034 §6). */
     private val USE_WITH_PAYLOAD = "polyjose".toByteArray(Charsets.US_ASCII)
 
-    /** The members a generated private key has (RFC 7518 §6.2.1-§6.2.2, RFC 8037 §2, RFC 7518 §6.4.1), plus `alg`. */
+    /**
+     * The members a generated private key has (RFC 7518 §6.2.1-§6.2.2, RFC 8037 §2, RFC 7518 §6.4.1), plus `alg`;
+     * for AKP, `kty`, `alg`, `pub` and `priv` (RFC 9964 §3-§4). Sorted.
+     */
     private val GENERATED_MEMBERS = mapOf(
         "EC" to listOf("alg", "crv", "d", "kty", "x", "y"),
         "OKP" to listOf("alg", "crv", "d", "kty", "x"),
         "oct" to listOf("alg", "k", "kty"),
+        "AKP" to listOf("alg", "kty", "priv", "pub"),
     )
+
+    /** The octet length of an AKP `pub` per parameter set (FIPS 204 Table 2; RFC 9964 §3). */
+    private val AKP_PUB_OCTETS = mapOf("ML-DSA-44" to 1312, "ML-DSA-65" to 1952, "ML-DSA-87" to 2592)
+
+    /** The octet length of an AKP `priv`, the ML-DSA seed (RFC 9964 §4). */
+    private const val AKP_PRIV_OCTETS = 32
 
     /** [GENERATED_MEMBERS] of a key bound to no algorithm (`jwkGenerateOct`, `Ec`, `Okp`): no `alg`. */
     private val UNBOUND_MEMBERS = GENERATED_MEMBERS.mapValues { (_, names) -> names - "alg" }
@@ -484,15 +494,34 @@ internal object Operations {
     private fun generatedShape(jwkText: String, members: Map<String, List<String>>): Obj {
         val jwk = obj(parseOutput(jwkText, "the generated JWK"))
         val kty = jwk["kty"] as? String ?: ""
-        if (!(kty == "oct" || jwk.containsKey("d"))) throw HarnessError("the generator returned a public key")
+        val private = when (kty) {
+            "oct" -> true
+            "AKP" -> jwk.containsKey("priv")
+            else -> jwk.containsKey("d")
+        }
+        if (!private) throw HarnessError("the generator returned a public key")
         val names = jwk.keys.sorted()
         if (members[kty] != names) throw HarnessError("the generator returned a JWK with members ${toJson(names)}")
+        if (kty == "AKP") checkAkpLengths(jwk)
         val again = check("the generated JWK does not import") { jwkParse(jwkText) }
         if (!jsonEqual(parseOutput(again, "the re-imported JWK"), jwk)) throw HarnessError("the generated JWK imports as a different key")
         val shape = LinkedHashMap<String, Any?>()
         for (name in listOf("kty", "crv", "alg")) if (jwk.containsKey(name)) shape[name] = jwk[name]
         (jwk["k"] as? String)?.let { shape["k_octets"] = decode(it, "the generated k").size.toLong() }
         return shape
+    }
+
+    /**
+     * Rust `check_akp_lengths`: what an AKP shape cannot say, the octet lengths of `pub` for the key's
+     * `alg` (FIPS 204 Table 2; RFC 9964 §3) and of `priv`, the seed (RFC 9964 §4).
+     */
+    private fun checkAkpLengths(jwk: Obj) {
+        val pubOctets = AKP_PUB_OCTETS[jwk["alg"]] ?: throw HarnessError("the generator returned an AKP key with an unexpected alg")
+        if (decode(jwk["pub"], "the generated pub").size != pubOctets ||
+            decode(jwk["priv"], "the generated priv").size != AKP_PRIV_OCTETS
+        ) {
+            throw HarnessError("the generator returned an AKP key with a wrong pub or priv length")
+        }
     }
 
     /** Runs the expectation's `use_with` round trip on [jwk], if it has one, and echoes it back as an output. */

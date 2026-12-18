@@ -187,6 +187,19 @@ final class RedactionTests: XCTestCase {
         XCTAssertTrue(dumped.contains("- recipientIndex: 2\n"), dumped)
     }
 
+    /// A `JwsSigner` holding a private AKP JWK (RFC 9964 §4; ADR 0078 §6, feature 0036 T04) whose
+    /// `priv` is the marker: no printing path and no `Mirror` child shows it.
+    func testJwsSignerWithAkpKeyIsRedacted() {
+        let akp = #"{"kty":"AKP","alg":"ML-DSA-44","pub":"AAAA","priv":"\#(Self.marker)"}"#
+        let signer = JwsSigner(key: akp, protectedHeader: #"{"alg":"ML-DSA-44"}"#)
+        assertRedacted(signer, showing: ["key: <redacted, \(akp.count) chars>"])
+        let mirror = Mirror(reflecting: signer)
+        XCTAssertEqual(mirror.children.first?.label, "key")
+        for child in mirror.children {
+            XCTAssertFalse(String(describing: child.value).contains(Self.marker), "\(child.label ?? "") shows the priv")
+        }
+    }
+
     /// `JwsUnverified`'s Mirror (ADR 0065 §2, ADR 0069 §5): both fields in order, the payload a
     /// redacted form with no byte children, the header printed as is.
     func testJwsUnverifiedMirrorHasNoPayloadBytes() {
