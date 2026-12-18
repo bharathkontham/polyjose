@@ -9,6 +9,10 @@ readme = "README.md"
 rust-version.workspace = true
 keywords = ["jose", "jwt", "jws", "jwe", "jwk"]
 categories = ["cryptography", "authentication", "wasm"]
+# The vendored third-party suites (Wycheproof, NIST ACVP, the RFC 7520 cookbook, JSONTestSuite) are
+# test data of the repository, not of the published crate: they would take the .crate close to
+# crates.io's 10 MB limit. Their tests run from a checkout; the crate keeps every other test file.
+exclude = ["tests/third_party/"]
 
 [lints]
 workspace = true

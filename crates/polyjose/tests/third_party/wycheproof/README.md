@@ -2,15 +2,21 @@
 
 - Upstream: https://github.com/C2SP/wycheproof
 - Commit: `d17cc89fa5c8f4f4d378b5385ebf75da5d0926c9` (2026-10-23, "go.mod: bump go directive to 1.27.3")
-- Vendored: 52 files from `testvectors_v1/` plus the repository `LICENSE`, byte for byte, on 2026-11-06
+- Vendored: 58 files from `testvectors_v1/` plus the repository `LICENSE`, byte for byte, on 2026-11-06
   (25 for JWS in feature 0002, 17 for JWE in feature 0003), 2026-11-10 (7 for RSA signing and
-  RSA-OAEP-256 decryption in feature 0020) and 2026-11-15 (3 ASN.1 DER ECDSA files for the
-  platform-key DER → R‖S converter in feature 0025),
+  RSA-OAEP-256 decryption in feature 0020), 2026-11-15 (3 ASN.1 DER ECDSA files for the
+  platform-key DER → R‖S converter in feature 0025) and 2026-12-18 (6 ML-DSA files for
+  RFC 9964 in feature 0036: `mldsa_{44,65,87}_sign_seed_test.json` and
+  `mldsa_{44,65,87}_verify_test.json`; the `sign_noseed` files are not vendored, because their
+  private keys are FIPS 204 expanded keys, which no AKP JWK can carry: RFC 9964 §4 makes the
+  32-octet seed the only private key form),
   from `https://raw.githubusercontent.com/C2SP/wycheproof/<commit>/testvectors_v1/<file>`.
 - License: Apache-2.0. See `LICENSE` in this directory. The files are unmodified.
 
 These are ADR 0008 layer 1 (Rust) vectors. The bindings don't run them, and
 they are not part of `conformance/vectors/`.
+Like everything under `tests/third_party/`, they are left out of the published
+crate (`exclude` in `crates/polyjose/Cargo.toml`) and run from the repository.
 
 `crates/polyjose/src/test_support/wycheproof.rs` (test builds only) loads them.
 It checks each file against the table below before parsing it, and its
@@ -49,6 +55,12 @@ lists the `tcId` in its deviation list with an RFC or ADR reason.
 | `hmac_sha512_test.json` | 88023 | `b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207` |
 | `json_web_encryption_test.json` | 120449 | `2fee073795830ee029ddb84d2d7bcbad05fde6e55ee2d00b153a0aa40a72d7d2` |
 | `json_web_signature_test.json` | 252527 | `8e687a06fe8359f4ec51480f1a9f73c8faebd6f4c01b818b843b44eee54fd5d9` |
+| `mldsa_44_sign_seed_test.json` | 513942 | `cc12df1c6c7dd5591195151ed2ae98708bf5de2df24bb06dc00b031f7c60b8cd` |
+| `mldsa_44_verify_test.json` | 1082507 | `f70759c95146ff3057ae9708438f6e8d25ba822e3af11d2e87bb20d9a9c39d0e` |
+| `mldsa_65_sign_seed_test.json` | 886331 | `e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0` |
+| `mldsa_65_verify_test.json` | 1664284 | `1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034` |
+| `mldsa_87_sign_seed_test.json` | 1114925 | `6e801c2916fee64e71cd845928513726cdbfe688ef41be4544e472e4d8742c8e` |
+| `mldsa_87_verify_test.json` | 2590324 | `54adffe10f6dad7941ffd97f77ad4e5c85cb3a54d44cf5ce1c95cb1757b9ba14` |
 | `pbkdf2_hmacsha256_test.json` | 27868 | `1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192` |
 | `pbkdf2_hmacsha384_test.json` | 26845 | `892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483` |
 | `pbkdf2_hmacsha512_test.json` | 26845 | `6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8` |
