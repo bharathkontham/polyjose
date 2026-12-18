@@ -95,7 +95,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use js_sys::{Array, JsString, Object, Reflect, Uint8Array, Uint32Array};
+use js_sys::{Array, Int32Array, JsString, Object, Reflect, Uint8Array, Uint32Array};
 use polyjose_wasm::{jwe, jwk, jws, jwt, key_object, keys, util};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::{console_log, wasm_bindgen_test};
@@ -198,6 +198,31 @@ export function snapshot(memory) { return new Uint8Array(memory.buffer.slice(0))
 export function lowestChange(a, b, limit) {
   for (let i = 0; i < limit; i++) if (a[i] !== b[i]) return i;
   return -1;
+}
+// The non-zero bytes of [from, to) below `to`, a call's frame, in runs (zero gaps under 512
+// bytes belong to the run): [the depth below `to` of the deepest byte of the runs that lie within
+// `bound`, the depth of the deepest byte of the first other run, or -1]. A run deeper than
+// `bound` is allowed only as a wipe's own frame: at most `footprint` bytes long, under at least
+// `zeros` zero bytes. An Int32Array, so the result adds no block to the wasm heap.
+export function wipedResidue(mem, from, to, bound, footprint, zeros) {
+  let shallow = 0, above = to, top = -1, last = -1;
+  const bad = () => {
+    if (top < 0 || to - last <= bound) { shallow = top < 0 ? shallow : to - last; return -1; }
+    const own = to - top > bound && top - last < footprint && above - top - 1 >= zeros;
+    return own ? -1 : to - last;
+  };
+  for (let a = to - 1; a >= from; a--) {
+    if (mem[a] === 0) continue;
+    if (top >= 0 && last - a > 512) {
+      const deep = bad();
+      if (deep >= 0) return Int32Array.of(shallow, deep);
+      above = last; top = -1;
+    }
+    if (top < 0) top = a;
+    last = a;
+  }
+  const deep = bad();
+  return Int32Array.of(shallow, deep);
 }
 // An ML-DSA private AKP JWK (RFC 9964 §3-§4) made from a seed made here, with Node's crypto
 // (OpenSSL): a seed-only PKCS #8 key (RFC 9881 §6, the `seed` CHOICE of the private key)
@@ -348,6 +373,15 @@ extern "C" {
     fn snapshot(memory: &JsValue) -> Uint8Array;
     #[wasm_bindgen(js_name = lowestChange)]
     fn lowest_change(a: &Uint8Array, b: &Uint8Array, limit: u32) -> i32;
+    #[wasm_bindgen(js_name = wipedResidue)]
+    fn wiped_residue_js(
+        memory: &Uint8Array,
+        from: u32,
+        to: u32,
+        bound: u32,
+        footprint: u32,
+        zeros: u32,
+    ) -> Int32Array;
     #[wasm_bindgen(js_name = akpFromSeed)]
     fn akp_from_seed(alg: &str, seed: &Uint8Array) -> JsValue;
     fn scan(memory: &Uint8Array, secret: &Uint8Array, window: u32) -> Uint32Array;
@@ -684,10 +718,12 @@ impl Octets {
     }
 }
 
-/// Linear memory right before and right after one call, as JS-side copies.
+/// Linear memory right before and right after one call, as JS-side copies, and the bottom of
+/// the shadow stack [`scrub_stack`] zeroed before it.
 struct Measured {
     before: Uint8Array,
     after: Uint8Array,
+    floor: u32,
 }
 
 /// The address of a local of the caller's frame.
@@ -713,7 +749,77 @@ fn measure<R>(call: impl FnOnce() -> R) -> (Measured, R) {
          raise SCRUB_BYTES",
         SCRUB_BYTES / 1024
     );
-    (Measured { before, after }, out)
+    (
+        Measured {
+            before,
+            after,
+            floor,
+        },
+        out,
+    )
+}
+
+/// How far below an ML-DSA call's frame a non-zero byte may remain after the call
+/// ([`measure_wiped`]). The core wipes the stack each ML-DSA step used as soon as the step
+/// returns (`crates/polyjose/src/jwk/akp.rs`, `wipe`; ADR 0078 §6, ADR 0077 §1), so what is left
+/// is the live frames above each step and what the call wrote after the wipe. A step's secret
+/// temporaries lie from tens to hundreds of KiB down (FIPS 204 Algorithms 6 and 7), so a wipe
+/// that falls short leaves non-zero bytes below this bound, whatever their value, where the
+/// scans of [`Report::check`] look only for the forms they know.
+///
+/// Measured on 2026-12-19 under Node, the deepest non-zero byte above the wipes, below the
+/// call's frame (the same for ML-DSA-44, -65 and -87), dev profile / opt-level z:
+/// `jwkGenerateForAlg` 3987 / 3954 bytes, `jwkParse` 5059 / 4354, `jwsSignCompact` 8651 / 6710,
+/// `jwtSign` 8411 / 7494, and a key object's `keyFromJwk`, `jwsSignCompactWithKey`, release and
+/// drop 7835 / 6294. The bound leaves about 40% over the deepest.
+const WIPED_RESIDUE_BYTES: usize = 12 * 1024;
+
+/// The one non-zero residue allowed deeper than [`WIPED_RESIDUE_BYTES`]: a wipe's own frame, at
+/// the bottom of the stack it zeroed. In the dev profile `jwk::wipe_stack` keeps 126 bytes of
+/// loop state below its zeroed array (55 of them non-zero, measured with the bound above); at
+/// opt-level z it keeps none, so no residue is allowed there. A run this short, under at least
+/// [`WIPE_ZEROS_ABOVE`] zero bytes, is that frame; a step that reached below its wipe leaves
+/// kilobytes there.
+const WIPE_FOOTPRINT_BYTES: usize = if cfg!(debug_assertions) { 256 } else { 0 };
+
+/// The zeroed stack above a wipe's own frame: less than the smallest ML-DSA wipe (80 KiB).
+const WIPE_ZEROS_ABOVE: usize = 64 * 1024;
+
+/// Checks the shadow stack of `m` below `top`, the frame of the measured call: no non-zero byte
+/// deeper than [`WIPED_RESIDUE_BYTES`] but a wipe's own frame ([`WIPE_FOOTPRINT_BYTES`]). The
+/// depth of the deepest non-zero byte within the bound, or an error naming the first other one.
+fn wiped_residue(m: &Measured, top: usize) -> Result<usize, String> {
+    let to = u32::try_from(top).unwrap();
+    let k = |n: usize| u32::try_from(n).unwrap();
+    let found = wiped_residue_js(
+        &m.after,
+        m.floor,
+        to,
+        k(WIPED_RESIDUE_BYTES),
+        k(WIPE_FOOTPRINT_BYTES),
+        k(WIPE_ZEROS_ABOVE),
+    );
+    match usize::try_from(found.get_index(1)) {
+        Err(_) => Ok(usize::try_from(found.get_index(0)).unwrap()),
+        Ok(depth) => Err(format!(
+            "a non-zero byte {depth} bytes below the call's frame at {to:#x}, deeper than the \
+             {WIPED_RESIDUE_BYTES} bytes the wiped stack may hold and not a wipe's own frame"
+        )),
+    }
+}
+
+/// [`measure`] for a call that runs an ML-DSA step the core wipes the stack after (importing or
+/// generating a private key, signing): the call must also leave no non-zero byte deeper than
+/// [`WIPED_RESIDUE_BYTES`] below its frame ([`wiped_residue`]). Verification is not measured
+/// this way: it holds no secret and wipes nothing.
+/// `what` and `alg` name the call in a failure; nothing is formatted otherwise, so the heap
+/// layout that [`KNOWN`]'s counts depend on is the same as under [`measure`].
+fn measure_wiped<R>(what: &str, alg: &str, call: impl FnOnce() -> R) -> (Measured, R) {
+    let (m, (top, out)) = measure(|| (stack_address(), call()));
+    if let Err(e) = wiped_residue(&m, top) {
+        panic!("{what}({alg}): {e}");
+    }
+    (m, out)
 }
 
 /// The copies of a secret in one snapshot: full copies by address, and partial copies by the
@@ -1426,7 +1532,9 @@ impl MlDsaKey {
 fn ml_dsa() {
     let mut r = Report::new();
     for alg in ML_DSA_ALGS {
-        let (m, jwk) = measure(|| js(keys::jwk_generate_for_alg(alg)));
+        let (m, jwk) = measure_wiped("jwkGenerateForAlg", alg, || {
+            js(keys::jwk_generate_for_alg(alg))
+        });
         let seed = Octets::member("seed", "seed (base64url)", &jwk, "priv");
         r.check(
             &format!("jwkGenerateForAlg({alg})"),
@@ -1435,13 +1543,13 @@ fn ml_dsa() {
         );
 
         let key = MlDsaKey::new(alg);
-        let (m, _) = measure(|| js(jwk::jwk_parse(s(&key.jwk))));
+        let (m, _) = measure_wiped("jwkParse", alg, || js(jwk::jwk_parse(s(&key.jwk))));
         r.check(&format!("jwkParse({alg})"), &m, &key.with(&[]));
 
         let key = MlDsaKey::new(alg);
         let payload = payload();
         let options = object(&[("protectedHeader", protected(alg))]);
-        let (m, token) = measure(|| {
+        let (m, token) = measure_wiped("jwsSignCompact", alg, || {
             js(jws::jws_sign_compact(
                 b(&payload.raw.bytes),
                 s(&key.jwk),
@@ -1465,7 +1573,9 @@ fn ml_dsa() {
         let key = MlDsaKey::new(alg);
         let c = fresh_claims();
         let sign_options = object(&[("alg", alg.into())]);
-        let (m, token) = measure(|| js(jwt::jwt_sign(s(&c.text), s(&key.jwk), &sign_options)));
+        let (m, token) = measure_wiped("jwtSign", alg, || {
+            js(jwt::jwt_sign(s(&c.text), s(&key.jwk), &sign_options))
+        });
         let case = format!("jwtSign({alg})");
         r.check(&case, &m, &key.with(&[&c.sub, &c.sub_b64u]));
         key.mask(&token).each(|y| r.check(&case, &m, &[y]));
@@ -1479,8 +1589,11 @@ fn ml_dsa() {
 /// (ADR 0076 §2: the key is wiped when the last reference drops): P-256 `d`; the ML-DSA seed and,
 /// in Node, rho' and K; the payload; and the signature's mask y, scanned as for the JWK path
 /// ([`ml_dsa`]). The cases are those whose JWK-text twins leave nothing, so any copy is the key
-/// object's own. Named to run last (the harness runs tests in reverse name order), so the heap
-/// layout that [`KNOWN`]'s JWT claims counts depend on is unchanged for the other tests.
+/// object's own. For ML-DSA a second key object is built, signs, and is released and dropped in
+/// a measured call of its own, which [`measure_wiped`] also holds to the wiped-stack bound. Named
+/// to run last (the harness runs tests in reverse name order), so the heap layout that
+/// [`KNOWN`]'s JWT claims counts depend on is unchanged for the other tests; for the same reason
+/// it ends with the bound's negative control ([`a_signer_without_a_wipe_fails_the_wiped_stack_bound`]).
 #[wasm_bindgen_test]
 fn a_released_key_object_leaves_no_copy() {
     let mut r = Report::new();
@@ -1506,6 +1619,28 @@ fn a_released_key_object_leaves_no_copy() {
     );
 
     for alg in ML_DSA_ALGS {
+        // Building the key object and signing with it (the steps the core wipes the stack after),
+        // then releasing and dropping it, measured without a verification so that the
+        // wiped-stack bound applies ([`measure_wiped`]): a verification leaves public frames
+        // deeper than that bound and wipes nothing.
+        let key = MlDsaKey::new(alg);
+        let signed = payload();
+        let options = object(&[("protectedHeader", protected(alg))]);
+        let (m, token) = measure_wiped("keyFromJwk, jwsSignCompactWithKey", alg, || {
+            let handle = ok(key_object::key_from_jwk(s(&key.jwk), None));
+            let token = js(jws::jws_sign_compact_with_key(
+                b(&signed.raw.bytes),
+                &handle,
+                &options,
+            ));
+            handle.release();
+            drop(handle);
+            token
+        });
+        let case = format!("keyObject({alg}): keyFromJwk, jwsSignCompactWithKey, release, drop");
+        r.check(&case, &m, &key.with(&[&signed.raw, &signed.text]));
+        key.mask(&token).each(|y| r.check(&case, &m, &[y]));
+
         let key = MlDsaKey::new(alg);
         let payload = payload();
         let options = object(&[("protectedHeader", protected(alg))]);
@@ -1535,7 +1670,63 @@ fn a_released_key_object_leaves_no_copy() {
         r.check(&case, &m, &key.with(&[&payload.raw, &payload.text]));
         key.mask(&token).each(|y| r.check(&case, &m, &[y]));
     }
+    a_signer_without_a_wipe_fails_the_wiped_stack_bound(&r);
     r.finish();
+}
+
+/// Negative control for the wiped-stack bound of [`measure_wiped`]: the `ml-dsa` crate's own
+/// signer, called directly with no polyjose wipe after it (FIPS 204 Algorithm 7 in its
+/// deterministic variant, which keeps the same secret temporaries on the stack), must leave
+/// non-zero bytes deeper than [`WIPED_RESIDUE_BYTES`] below its frame, and in Node the y scan of
+/// [`ml_dsa`] must find the mask y in that residue. A wipe that falls short then fails the bound
+/// whatever the residue's value. Called at the end of [`a_released_key_object_leaves_no_copy`],
+/// the last test, not as a test of its own: it copies the seed and the signature onto the heap,
+/// and one more test changes the harness's own heap use, which moved a JWT claims count of
+/// [`KNOWN`] (measured 2026-12-19: `jwtVerifyWithJwks(HS512)`, from 2 to 1).
+fn a_signer_without_a_wipe_fails_the_wiped_stack_bound(report: &Report) {
+    #[inline(never)]
+    fn sign<P: ml_dsa::MlDsaParams>(seed: &ml_dsa::Seed, message: &[u8]) -> Vec<u8> {
+        ml_dsa::ExpandedSigningKey::<P>::from_seed(seed)
+            .sign_deterministic(message, &[])
+            .unwrap()
+            .encode()
+            .to_vec()
+    }
+
+    for alg in ML_DSA_ALGS {
+        let key = MlDsaKey::new(alg);
+        let seed = ml_dsa::Seed::try_from(key.seed.raw.bytes.to_vec().as_slice()).unwrap();
+        let message = rand(64).to_vec();
+        let (m, (top, signature)) = measure(|| {
+            let top = stack_address();
+            let signature = match alg {
+                "ML-DSA-44" => sign::<ml_dsa::MlDsa44>(&seed, &message),
+                "ML-DSA-65" => sign::<ml_dsa::MlDsa65>(&seed, &message),
+                _ => sign::<ml_dsa::MlDsa87>(&seed, &message),
+            };
+            (top, signature)
+        });
+        let residue = wiped_residue(&m, top);
+        assert!(
+            residue.is_err(),
+            "{alg}: an unwiped ml-dsa signer passed the wiped-stack bound ({residue:?})"
+        );
+        let mut seen = 0;
+        key.mask(&b64u(&Uint8Array::from(signature.as_slice())))
+            .each(|y| {
+                let (before, after) = (find(&m.before, y), find(&m.after, y));
+                let full = after.full.difference(&before.full);
+                let partial = after
+                    .partial
+                    .keys()
+                    .filter(|a| !before.partial.contains_key(a));
+                seen += usize::from(full.chain(partial).any(|&a| report.layout.on_stack(a)));
+            });
+        assert!(
+            cfg!(feature = "browser") || seen > 0,
+            "{alg}: the y scan found no y in the unwiped signer's stack residue"
+        );
+    }
 }
 
 /// Positive control for [`ml_dsa`]: its scan must see each form it looks for. Inside a measured

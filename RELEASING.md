@@ -39,7 +39,7 @@ gh attestation verify <asset> --repo bharathkontham/polyjose
 
 ## 3. Pre-release checklist
 
-Before the tag (items 1–6) and before Gate 3 (items 7–8):
+Before the tag (items 1–7) and before Gate 3 (items 8–9):
 
 1. [ ] The candidate run (step 2 below) is green, at the release PR head, and less than about 90 days old.
 2. [ ] `scripts/fuzz.sh --seconds 600` reports no crash. `jws` and `jwe` get far fewer execs per second, so also give those two a longer budget, for example `scripts/fuzz.sh --seconds 3600 jws jwe`.
@@ -47,8 +47,9 @@ Before the tag (items 1–6) and before Gate 3 (items 7–8):
 4. [ ] Advisories: `cargo deny --all-features check advisories` is clean, with no `rsa` ignore in `deny.toml`. Note any `rsa` 0.10.x newer than the locked one for a later update; a dependency bump is never part of the current release.
 5. [ ] An orchestrator short check of `publish.yml` (secrets, pins, gating, inputs, permissions). Needed only when `publish.yml` or `scripts/release/` changed since the last release.
 6. [ ] Version and changelog: `scripts/release/check-version.sh X.Y.Z --notes "$(mktemp)"` passes.
-7. [ ] The tag run is green and the draft holds every asset (step 5 below).
-8. [ ] Only when the release changes platform-key code (`PlatformKey`, `AppleKey`, `AndroidKeystoreKey`, or the core's platform-key paths): the device runbooks `bindings/swift/DEVICE-TESTS.md` and `bindings/kotlin/DEVICE-TESTS.md` have been run on real devices for this release.
+7. [ ] ML-DSA stack wipes: `scripts/check-mldsa-stack-depth.sh` passes on the release tree (every ML-DSA step of the six native libraries it builds reaches at most 75% of the stack wipe after it). If it fails, the release stops, and the wipe sizes are measured again by the rule in the `wipe` module of `crates/polyjose/src/jwk/akp.rs`.
+8. [ ] The tag run is green and the draft holds every asset (step 5 below).
+9. [ ] Only when the release changes platform-key code (`PlatformKey`, `AppleKey`, `AndroidKeystoreKey`, or the core's platform-key paths): the device runbooks `bindings/swift/DEVICE-TESTS.md` and `bindings/kotlin/DEVICE-TESTS.md` have been run on real devices for this release.
 
 ## 4. Release steps
 
@@ -63,7 +64,7 @@ Before the tag (items 1–6) and before Gate 3 (items 7–8):
    - `gh run download <run-id> --name apple-xcframework`
    - write the zip's SHA-256 into `Package.swift`'s `checksum:`
    - write `bindings/swift/release-candidate.json` with exactly `{"run_id": <run-id>, "commit": "<the run's 40-hex head sha>", "sha256": "<zip sha256>"}`
-   - commit only those two files, then run the checklist (items 1–6).
+   - commit only those two files, then run the checklist (items 1–7).
 3. **Merge** the release PR (owner review, then git-ops). Nothing else may land on `main` between the candidate commit and the tag (section 5).
 4. **Tag** (release agent): `git tag -a vX.Y.Z -m "polyjose X.Y.Z"` on the merged commit, then `git push origin vX.Y.Z`. Then, with the owner's go-ahead, run the tag-mode dispatch **from the tag ref**: `gh workflow run release.yml --repo bharathkontham/polyjose --ref vX.Y.Z -f mode=tag -f tag=vX.Y.Z`. It builds and tests nothing again (ADR 0068 §1). Its `candidate` job takes every artifact (the crate, `@polyjose/node`, `@polyjose/wasm`, the Maven repository and the Apple zip) from the candidate run recorded in `bindings/swift/release-candidate.json`. [`candidate.sh`](scripts/release/candidate.sh) first checks that the run is a successful `workflow_dispatch` of `release.yml` in this repository at the recorded commit, and that the tag differs from that commit only by the tree rule (section 5). Only the `.crate` is re-packaged at the tag, without a compile, and it must equal the candidate's except `.cargo_vcs_info.json`. Then the run signs in `release-signing`, attests the reused bytes, and creates the draft.
 5. **Check the draft** (release agent): the tag run is green, and `gh release view vX.Y.Z --repo bharathkontham/polyjose --json isDraft,assets` shows a draft with every asset. The draft is verified once, by `publish.yml`'s `assets` job, which every publish job needs (ADR 0068 §3). It runs [`verify-draft.sh`](scripts/release/verify-draft.sh), which checks `SHA256SUMS.asc` against the committed key and every asset against `SHA256SUMS`. A local verification is no longer part of the routine. It stays available as a manual tool, in a fresh directory (listing a draft needs push access):

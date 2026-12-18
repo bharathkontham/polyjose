@@ -1263,6 +1263,7 @@ version = "0.5.1"
 dependencies = [
  "getrandom",
  "js-sys",
+ "ml-dsa",
  "polyjose",
  "polyjose-surface",
  "sha2",
