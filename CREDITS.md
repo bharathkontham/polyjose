@@ -614,8 +614,8 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
   with the empty context. Built with `alloc`, `zeroize` and `rand_core` only (ADR 0077); its
   `zeroize` feature wipes the seed and the expanded signing key on drop.
 - **Audit status:** no independent audit (its README says so). GHSA-hcp2-x6j4-29j7 /
-  RUSTSEC-2025-0144, GHSA-5x2r-hc65-25f9 and GHSA-h37v-hp6w-2pp8 affected release candidates only,
-  none affects 0.1.3. See [AUDITS.md](AUDITS.md).
+  RUSTSEC-2025-0144, GHSA-5x2r-hc65-25f9 and GHSA-h37v-hp6w-2pp8 affected only versions before
+  0.1.0 (pre-releases and release candidates); none affects 0.1.3. See [AUDITS.md](AUDITS.md).
 
 ### `module-lattice`
 
