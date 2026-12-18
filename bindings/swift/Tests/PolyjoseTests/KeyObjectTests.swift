@@ -359,6 +359,104 @@ final class KeyObjectTests: XCTestCase {
         print("polyjose key objects: close during use, 100 runs: \(tally.successes) calls succeeded, \(tally.released) were InvalidKey")
     }
 
+    // MARK: - Bound keys and concurrent close of one object (ADR 0075 §3, ADR 0076 §3, §8)
+
+    /// RFC 8725 §3.1: a key bound to one algorithm by `Key.fromJwk(jwk:alg:)` refuses every other
+    /// one, with the code of the same JWK carrying that `alg` member.
+    func testBoundKeyRefusesOtherAlgorithms() throws {
+        func withAlg(_ jwk: String, _ alg: String) throws -> String {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jwk.utf8)) as? [String: Any])
+            object["alg"] = alg
+            return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        }
+        let payload = try Self.a1Payload()
+        let hs256 = try Key.fromJwk(jwk: Self.rfc7515A1Key, alg: "HS256")
+        let sign384 = JwsSignOptions(protectedHeader: #"{"alg":"HS384"}"#)
+        let signTwin = polyjoseError("HS384 with an HS256 JWK") { try jwsSignCompact(payload: payload, key: try withAlg(Self.rfc7515A1Key, "HS256"), options: sign384) }
+        let signKeyed = polyjoseError("HS384 with an HS256-bound key") { try jwsSignCompactWithKey(payload: payload, key: hs256, options: sign384) }
+        XCTAssertEqual(signTwin?.code(), "KeyAlgorithmMismatch")
+        XCTAssertEqual(signKeyed?.code(), signTwin?.code())
+        expectCode("JWT as HS384 with an HS256-bound key", "KeyAlgorithmMismatch") {
+            try jwtSignWithKey(claims: "{}", key: hs256, options: JwtSignOptions(alg: "HS384"))
+        }
+        XCTAssertEqual(try jwsSignCompactWithKey(payload: payload, key: hs256, options: Self.a1SignOptions), Self.rfc7515A1Jws)
+
+        // The token says HS256 and the allow-list allows it, but the key is bound to HS384.
+        let hs384 = try Key.fromJwk(jwk: Self.rfc7515A1Key, alg: "HS384")
+        let verifyTwin = polyjoseError("HS256 token, HS384 JWK") {
+            try jwsVerifyCompact(token: Self.rfc7515A1Jws, key: try withAlg(Self.rfc7515A1Key, "HS384"), options: Self.verifyOptions(["HS256"]))
+        }
+        let verifyKeyed = polyjoseError("HS256 token, HS384-bound key") {
+            try jwsVerifyCompactWithKey(token: Self.rfc7515A1Jws, key: hs384, options: Self.verifyOptions(["HS256"]))
+        }
+        XCTAssertNotNil(verifyTwin)
+        XCTAssertEqual(verifyKeyed?.code(), verifyTwin?.code())
+        let jwt = polyjoseError("HS256 JWT, HS384-bound key") { try jwtVerifyWithKey(token: Self.rfc7515A1Jws, key: hs384, options: Self.jwtOptions) }
+        XCTAssertEqual(jwt?.code(), verifyTwin?.code())
+
+        // A key bound to A128KW does not serve A256KW.
+        let kek = try Key.fromJwk(jwk: Self.rfc7516A3Key, alg: "A128KW")
+        let encryptTwin = polyjoseError("A256KW with an A128KW JWK") {
+            try jweEncryptCompact(
+                plaintext: Self.rfc7516A3Plaintext,
+                options: JweEncryptOptions(enc: "A128CBC-HS256", recipients: [JweRecipient(alg: "A256KW", key: try withAlg(Self.rfc7516A3Key, "A128KW"))]))
+        }
+        let encryptKeyed = polyjoseError("A256KW with an A128KW-bound key") {
+            try jweEncryptCompactWithKey(plaintext: Self.rfc7516A3Plaintext, key: kek, alg: "A256KW", options: Self.a3EncryptOptions)
+        }
+        XCTAssertNotNil(encryptTwin)
+        XCTAssertEqual(encryptKeyed?.code(), encryptTwin?.code())
+    }
+
+    /// ADR 0076 §3, §8: 8 threads close one `Key` and one `KeySet` together, 100 times: nothing
+    /// throws or crashes, and every use afterwards is `InvalidKey`. Then a `KeySet` closed during
+    /// 8 threads of `jwtVerifyWithKeySet`: every call is right or `InvalidKey`.
+    func testConcurrentCloseOfOneObject() throws {
+        for _ in 0..<100 {
+            let key = try Key.fromJwk(jwk: Self.rfc7515A1Key)
+            let set = try KeySet.fromJwks(jwks: Self.a1Jwks)
+            let go = DispatchSemaphore(value: 0)
+            let done = DispatchGroup()
+            for _ in 0..<8 {
+                done.enter()
+                Thread {
+                    go.wait()
+                    key.close()
+                    set.close()
+                    done.leave()
+                }.start()
+            }
+            for _ in 0..<8 { go.signal() }
+            done.wait()
+            expectReleased("key after the closes") { try key.kty() }
+            expectReleased("set after the closes") { try jwtVerifyWithKeySet(token: Self.rfc7515A1Jws, keySet: set, options: Self.jwtOptions) }
+        }
+        let tally = Tally()
+        for _ in 0..<100 {
+            tally.resetCompleted()
+            let set = try KeySet.fromJwks(jwks: Self.a1Jwks)
+            let go = DispatchSemaphore(value: 0)
+            let done = DispatchGroup()
+            for _ in 0..<8 {
+                done.enter()
+                Thread {
+                    go.wait()
+                    var released = false
+                    for _ in 0..<25 {
+                        let verified = Result { try jwtVerifyWithKeySet(token: Self.rfc7515A1Jws, keySet: set, options: Self.jwtOptions) }
+                        released = tally.record(verified, released) { $0.alg == "HS256" }
+                    }
+                    done.leave()
+                }.start()
+            }
+            for _ in 0..<8 { go.signal() }
+            while tally.completed < 8 { sched_yield() }
+            set.close()
+            done.wait()
+        }
+        XCTAssertEqual(tally.problems, [])
+    }
+
     // MARK: - ARC (ADR 0076 §3)
 
     func testDeinitFreesAnUnclosedKey() throws {

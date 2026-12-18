@@ -62,9 +62,12 @@ object KeyObjectChecks {
         "members of the RFC 7638 and RFC 7517 keys are public data" to ::members,
         "every …WithKey operation gives the result of its JWK-text twin" to ::operationsMatchJwkText,
         "verify and decrypt keep their allow-lists, and none is refused" to ::allowListsStay,
+        "a key bound to an algorithm refuses every other, as its JWK-text twin does" to ::boundKeyRefusesOtherAlgs,
         "after close(), every member and every operation is InvalidKey" to ::useAfterClose,
         "close() twice and close() after use {} are no-ops" to ::closeIsIdempotent,
         "close() during 8 threads of sign and verify, 100 times" to ::closeDuringConcurrentUse,
+        "8 threads closing one Key or KeySet together, and a KeySet closed during 8 threads of jwtVerifyWithKeySet" to ::concurrentCloseOfSameObject,
+        "the handle is not public API of Key and KeySet" to ::handleIsNotPublic,
         "10,000 unclosed and temporary keys are collected and freed by the cleaner" to { gcFreesUnclosedKeys(nativeBytes, log) },
         "RFC 9964 A.1: ML-DSA key objects verify the RFC signatures and round-trip; AKP is refused for JWE" to { akpKeys(vectorText) },
         "Key.fromJwk(platformKey.publicJwk()) verifies the platform key's signature" to ::platformKeyPublicJwk,
@@ -225,6 +228,116 @@ object KeyObjectChecks {
         }
         check(live.kty() == "oct") { "the other key was released too" }
         live.close()
+    }
+
+    /**
+     * ADR 0075 §3, RFC 8725 §3.1: a key bound to one algorithm, by `Key.fromJwk(jwk, alg)`, refuses
+     * every other algorithm with the code of the same JWK carrying that `alg` member.
+     */
+    private fun boundKeyRefusesOtherAlgs() {
+        fun withAlg(jwk: String, alg: String) = JSONObject(jwk).put("alg", alg).toString()
+        val hs256Twin = withAlg(RFC7515_A1_KEY, "HS256")
+        Key.fromJwk(RFC7515_A1_KEY, "HS256").use { bound ->
+            val sign384 = JwsSignOptions(protectedHeader = """{"alg":"HS384"}""")
+            val twin = failure { jwsSignCompact(A1_PAYLOAD, hs256Twin, sign384) }
+            val keyed = failure { jwsSignCompactWithKey(A1_PAYLOAD, bound, sign384) }
+            check(twin == "KeyAlgorithmMismatch" && keyed == twin) { "HS256-bound key signs HS384: key object $keyed, JWK text $twin" }
+            val jwt = failure { jwtSignWithKey("{}", bound, JwtSignOptions(alg = "HS384")) }
+            check(jwt == "KeyAlgorithmMismatch") { "HS256-bound key signs a JWT as HS384: $jwt" }
+            check(jwsSignCompactWithKey(A1_PAYLOAD, bound, A1_SIGN) == RFC7515_A1_JWS) { "the bound algorithm itself must work" }
+        }
+        // Verifying: the token says HS256, the allow-list allows it, the key is bound to HS384.
+        val hs384 = withAlg(RFC7515_A1_KEY, "HS384")
+        Key.fromJwk(RFC7515_A1_KEY, "HS384").use { bound ->
+            val twin = failure { jwsVerifyCompact(RFC7515_A1_JWS, hs384, HS256) }
+            val keyed = failure { jwsVerifyCompactWithKey(RFC7515_A1_JWS, bound, HS256) }
+            check(keyed == twin && keyed != "") { "HS384-bound key verifies an HS256 token: key object $keyed, JWK text $twin" }
+            val jwt = failure { jwtVerifyWithKey(RFC7515_A1_JWS, bound, JWT_OPTIONS) }
+            check(jwt == twin) { "JWT: $jwt, expected $twin" }
+        }
+        // Encrypting: a key bound to A128KW does not serve A256KW.
+        Key.fromJwk(RFC7516_A3_KEY, "A128KW").use { bound ->
+            val twin = failure { jweEncryptCompact(RFC7516_A3_PLAINTEXT, JweEncryptOptions(enc = "A128CBC-HS256", recipients = listOf(JweRecipient(alg = "A256KW", key = withAlg(RFC7516_A3_KEY, "A128KW"))))) }
+            val keyed = failure { jweEncryptCompactWithKey(RFC7516_A3_PLAINTEXT, bound, "A256KW", A3_ENCRYPT) }
+            check(keyed == twin) { "A128KW-bound key encrypts as A256KW: key object $keyed, JWK text $twin" }
+        }
+    }
+
+    /**
+     * ADR 0076 §3, §8: `close()` called by 8 threads at once on one `Key` and one `KeySet`
+     * throws nothing, and afterwards every use is `InvalidKey`; then a `KeySet` closed during 8
+     * threads of `jwtVerifyWithKeySet` gives each call the right result or `InvalidKey`.
+     */
+    private fun concurrentCloseOfSameObject() {
+        repeat(100) { round ->
+            val key = Key.fromJwk(RFC7515_A1_KEY)
+            val set = KeySet.fromJwks(A1_SET)
+            val start = CyclicBarrier(8)
+            val failures = java.util.Collections.synchronizedList(mutableListOf<String>())
+            (0 until 8).map {
+                Thread {
+                    try {
+                        start.await()
+                        key.close()
+                        set.close()
+                    } catch (e: Throwable) {
+                        failures += "round $round: $e"
+                    }
+                }.apply { start() }
+            }.forEach { it.join() }
+            check(failures.isEmpty()) { failures.joinToString("\n") }
+            expectCode("InvalidKey", "round $round key after the closes") { key.kty() }
+            expectCode("InvalidKey", "round $round set after the closes") { jwtVerifyWithKeySet(RFC7515_A1_JWS, set, JWT_OPTIONS) }
+        }
+        repeat(100) { round ->
+            val set = KeySet.fromJwks(A1_SET)
+            val start = CyclicBarrier(9)
+            val failures = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val threads = (0 until 8).map {
+                Thread {
+                    try {
+                        start.await()
+                        var released = false
+                        repeat(25) {
+                            try {
+                                val verified = jwtVerifyWithKeySet(RFC7515_A1_JWS, set, JWT_OPTIONS)
+                                check(!released) { "a call succeeded after one saw the release" }
+                                check(verified.alg == "HS256") { "wrong result" }
+                            } catch (e: PolyjoseException.InvalidKey) {
+                                released = true
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        failures += "round $round: $e"
+                    }
+                }.apply { start() }
+            }
+            start.await()
+            Thread.yield()
+            set.close()
+            threads.forEach { it.join() }
+            check(failures.isEmpty()) { failures.joinToString("\n") }
+        }
+    }
+
+    /**
+     * ADR 0080 §2: the generated handle is not API. Every declared field of `Key` and `KeySet` is
+     * private, no public member is named `handle`, and the constructors are private (`fromJwk` and
+     * `fromJwks` are the only way in).
+     */
+    private fun handleIsNotPublic() {
+        for (type in listOf(Key::class.java, KeySet::class.java)) {
+            for (field in type.declaredFields) {
+                check(java.lang.reflect.Modifier.isPrivate(field.modifiers) || field.name == "Companion") { "${type.simpleName}.${field.name} is not private" }
+            }
+            for (method in type.methods) {
+                check(method.name != "getHandle" && method.name != "handle") { "${type.simpleName}.${method.name} is public" }
+                check(method.returnType.simpleName !in setOf("KeyHandle", "KeySetHandle") || method.name.contains('$')) { "${type.simpleName}.${method.name} returns a handle" }
+            }
+            check(type.constructors.none { java.lang.reflect.Modifier.isPublic(it.modifiers) && it.parameterTypes.none { p -> p.name == "kotlin.jvm.internal.DefaultConstructorMarker" } }) {
+                "${type.simpleName} has a public constructor"
+            }
+        }
     }
 
     private fun closeIsIdempotent() {
