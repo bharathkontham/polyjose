@@ -340,6 +340,38 @@ fn unbound_keys_are_key_algorithm_mismatch_without_agree_or_decrypt() {
     }
 }
 
+/// An AKP (ML-DSA) public JWK behind a platform key serves no key
+/// management algorithm (RFC 9964 §3; ADR 0078 §3): an ECDH-ES or
+/// RSA-OAEP-256 JWE the key lists is `KeyAlgorithmMismatch` at key
+/// binding, and no private step runs (ADR 0071 §2 item 3).
+#[test]
+fn an_akp_public_jwk_never_decrypts() {
+    let ec = ec_private(EcCurve::P256);
+    let ec_token = compact(&A::EcdhEs, &E::A128GCM, &Fake::new(&ec, &[]).public());
+    let rsa = rsa_keys()[0].clone();
+    let rsa_token = compact(&A::RsaOaep256, &E::A128GCM, &Fake::new(&rsa, &[]).public());
+    let p = policy(&[A::EcdhEs, A::RsaOaep256], &[E::A128GCM]);
+    for alg in [
+        SigningAlg::MlDsa44,
+        SigningAlg::MlDsa65,
+        SigningAlg::MlDsa87,
+    ] {
+        let private = polyjose::keys::generate_for(alg.clone())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_json()
+            .to_string();
+        let key = Fake::new(&private, &["ECDH-ES", "RSA-OAEP-256"]);
+        for token in [&ec_token, &rsa_token] {
+            assert_eq!(
+                code(decrypt_compact_with_platform_key(token, &key, &p)),
+                "KeyAlgorithmMismatch",
+                "{alg}"
+            );
+        }
+        assert_eq!(key.calls().private(), 0, "{alg}");
+    }
+}
+
 #[test]
 fn a_public_jwk_with_private_members_is_invalid_key() {
     for (private, alg, token_alg) in [

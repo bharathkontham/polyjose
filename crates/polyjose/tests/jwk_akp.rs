@@ -367,8 +367,7 @@ fn export_round_trips_and_to_public_drops_priv() {
 #[test]
 fn thumbprints_are_the_printed_kids() {
     // SHA-384 and SHA-512 of the RFC 7638 §3 input {"alg","kty","pub"},
-    // computed independently with Python's hashlib (scratch extractor of
-    // 0036 T01) from the RFC text.
+    // computed independently with Python's hashlib from the RFC text.
     let others = [
         (
             "ePMtrj-l0JtIw47h1Qee2lWbJZZFNIVVw8XSA3OD_oJyUyUjDGZlgfJ43yG_6ohO",
@@ -404,8 +403,7 @@ fn thumbprints_are_the_printed_kids() {
     }
 }
 
-/// ADR 0078 §3 with mixed JWK Sets (RFC 7517 §5; owner decision
-/// 2026-12-18): valid public and private AKP members import beside EC,
+/// ADR 0078 §3 with mixed JWK Sets (RFC 7517 §5): valid public and private AKP members import beside EC,
 /// OKP, RSA and oct keys; a malformed AKP member and one with an
 /// unsupported `alg` are skipped (ADR 0041, ADR 0029 §3), as is an unknown
 /// `kty`; the selector finds exactly the member of an ML-DSA `alg`.
@@ -474,7 +472,7 @@ fn mixed_sets_keep_valid_akp_members_and_skip_the_rest() {
     assert_eq!(set.select(&encrypt).err(), Some(Error::NoMatchingKey));
 }
 
-/// ADR 0078 §6, PRD 0011 acceptance 7: `Debug` of a private AKP key, of
+/// ADR 0078 §6: `Debug` of a private AKP key, of
 /// its material and of every import error contains no seed, in base64url
 /// or in hex.
 #[test]

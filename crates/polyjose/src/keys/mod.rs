@@ -1,7 +1,8 @@
 //! Key generation and PEM/DER key import and export.
 //!
-//! - **Generation** of `oct`, EC (P-256, P-384, P-521, secp256k1) and OKP
-//!   (Ed25519, X25519) keys from the OS CSPRNG (ADR 0005). There is no RSA
+//! - **Generation** of `oct`, EC (P-256, P-384, P-521, secp256k1), OKP
+//!   (Ed25519, X25519) and AKP (ML-DSA-44, ML-DSA-65, ML-DSA-87: a 32-octet
+//!   seed, RFC 9964 §4) keys from the OS CSPRNG (ADR 0005). There is no RSA
 //!   key generation (ADR 0067 §3).
 //! - **Import and export** of PKCS#8 (RFC 5958 §2), SubjectPublicKeyInfo
 //!   (RFC 5280 §4.1.2.7) and SEC1 ECPrivateKey (RFC 5915 §3) for EC keys,

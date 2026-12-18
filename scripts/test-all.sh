@@ -375,7 +375,10 @@ run_platform() {
       # legacy-feature build, and the run fails anyway.
       if have cargo; then run rust-ed25519-legacy cargo test -p polyjose --lib --test conformance --locked --features ed25519-dalek/legacy_compatibility -- jws::eddsa conformance_vectors
       else record rust-ed25519-legacy "SKIPPED (cargo missing)"; fi
-      if have cargo; then run rust bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'
+      # Last, ML-DSA on small thread stacks, whose bound holds for release builds only: ML-DSA-87
+      # generate, sign and verify, and a JWK Set with a forged private ML-DSA-87 member, each on a
+      # 512 KiB thread (crates/polyjose/tests/mldsa_stack.rs).
+      if have cargo; then run rust bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --release --locked -p polyjose --test mldsa_stack'
       else record rust "SKIPPED (cargo missing)"; fi
       # The workspace run above uses default features; this one also covers polyjose's
       # off-by-default features, the test-vector source (ADR 0005) and JWE `deflate` (ADR 0017),

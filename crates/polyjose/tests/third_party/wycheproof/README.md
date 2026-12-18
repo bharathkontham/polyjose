@@ -6,7 +6,7 @@
   (25 for JWS in feature 0002, 17 for JWE in feature 0003), 2026-11-10 (7 for RSA signing and
   RSA-OAEP-256 decryption in feature 0020), 2026-11-15 (3 ASN.1 DER ECDSA files for the
   platform-key DER → R‖S converter in feature 0025) and 2026-12-18 (6 ML-DSA files for
-  RFC 9964 in feature 0036: `mldsa_{44,65,87}_sign_seed_test.json` and
+  RFC 9964: `mldsa_{44,65,87}_sign_seed_test.json` and
   `mldsa_{44,65,87}_verify_test.json`; the `sign_noseed` files are not vendored, because their
   private keys are FIPS 204 expanded keys, which no AKP JWK can carry: RFC 9964 §4 makes the
   32-octet seed the only private key form),

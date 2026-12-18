@@ -14,8 +14,9 @@
 //! by it.
 //!
 //! Properties (each proptest block ≤ 1,000 cases, pipeline rule 8,
-//! ADR 0009; the deterministic generator-reach tests, which check coverage
-//! rather than a property, draw [`REACH_DRAWS`] = 2,000 cases each):
+//! ADR 0009; the four deterministic `generators_reach_*` tests, which check
+//! coverage rather than a property, draw [`REACH_DRAWS`] = 2,000 cases
+//! each):
 //!
 //! 1. **Soundness:** every `(i, k)` from `matching` satisfies the oracle,
 //!    and `k` is `keys()[i]`.
@@ -1096,8 +1097,8 @@ fn oracle_follows_the_adr_0054_examples() {
 }
 
 /// How many cases each generator-reach test draws from the deterministic
-/// stream: 2,000 since the pool holds the three AKP keys of RFC 9964
-/// (feature 0036), whose single algorithm each makes the `oct` and JWE
+/// stream: 2,000 since the pool holds the three AKP keys of RFC 9964,
+/// whose single algorithm each makes the `oct` and JWE
 /// rules rarer per draw; every rule must still be reached.
 const REACH_DRAWS: usize = 2000;
 

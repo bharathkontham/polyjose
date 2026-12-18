@@ -84,7 +84,9 @@ pub(crate) fn sign_with_rng(
 ///   (RFC 9964 §3; JWK import refuses such a key first).
 /// - [`Error::InvalidSignature`] if the signature is not the parameter
 ///   set's length, does not decode (FIPS 204 Algorithm 27 sigDecode: a
-///   malformed hint, or ‖z‖∞ ≥ γ1 − β), or does not validate.
+///   malformed hint, Algorithm 21), fails the ‖z‖∞ < γ1 − β check of
+///   verification (Algorithm 8; the `ml-dsa` crate makes it when
+///   it decodes the signature), or does not validate.
 /// - [`Error::KeyAlgorithmMismatch`] only if key binding was bypassed
 ///   (`alg.rs` contract).
 pub(crate) fn verify(
