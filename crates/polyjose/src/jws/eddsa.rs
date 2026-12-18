@@ -17,6 +17,12 @@
 //!   §5.1.7 step 1), and a small-order public key, which this module also
 //!   rejects first with [`Error::InvalidKey`] as defence in depth (JWK
 //!   import already refuses one, ADR 0041 §4).
+//! - **s < L is checked here** (RFC 8032 §5.1.7 step 1), with
+//!   curve25519-dalek's `Scalar::from_canonical_bytes`, before the
+//!   signature reaches ed25519-dalek. ed25519-dalek's own check depends on
+//!   its features: with `legacy_compatibility`, which another crate in an
+//!   application can turn on for polyjose too (Cargo unifies features), it
+//!   accepts s + L, a second encoding of a valid signature.
 //! - **Mixed-order public keys** (a torsion component, but not of small
 //!   order) are [`Error::InvalidKey`] too (ADR 0043 §1), although
 //!   `verify_strict` and RFC 8032 §5.1.7 accept them: implementations
@@ -35,6 +41,7 @@
 //!   §5.1.3 step 1), small order and torsion. The two cannot drift apart,
 //!   and a refused key gets the same [`Error::InvalidKey`] either way.
 
+use curve25519_dalek::Scalar;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, Signature, Signer as _, VerifyingKey};
 use subtle::ConstantTimeEq as _;
 
@@ -106,9 +113,9 @@ pub(crate) fn sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<
 ///   of small order (ADR 0026 §6), or has a torsion component
 ///   (ADR 0043 §1): JWK import's own check (ADR 0041 §4).
 /// - [`Error::InvalidSignature`] if the signature is not 64 octets
-///   (RFC 8032 §5.1.6 step 6), has a small-order or non-canonical R, or
-///   s ≥ L (RFC 8032 §5.1.7 step 1), or does not validate (RFC 8032 §5.1.7
-///   step 3).
+///   (RFC 8032 §5.1.6 step 6), has s ≥ L (RFC 8032 §5.1.7 step 1, checked
+///   by polyjose itself, see [`verify_ed25519`]), has a small-order or
+///   non-canonical R, or does not validate (RFC 8032 §5.1.7 step 3).
 /// - [`Error::KeyAlgorithmMismatch`] only if key binding was bypassed:
 ///   `alg` or `key` is not this family's (`alg.rs` contract).
 pub(crate) fn verify(
@@ -121,10 +128,28 @@ pub(crate) fn verify(
 }
 
 /// [`verify`] on the raw public key `x`, after the family check.
+///
+/// In order: the key (ADR 0026 §2 step 8), the length of the signature,
+/// then s < L, then `verify_strict` (step 9).
+///
+/// **Who checks s < L, and why here.** RFC 8032 §5.1.7 step 1: "If ...
+/// S ... is not in the range 0 <= s < L, the signature is invalid", so a
+/// valid signature has exactly one encoding. polyjose checks it itself,
+/// with curve25519-dalek's `Scalar::from_canonical_bytes`, which accepts
+/// only a fully reduced scalar in every feature set (no comparison against
+/// L is written here). ed25519-dalek checks it too in a default build, but
+/// with its `legacy_compatibility` feature it only checks the top three
+/// bits and accepts s + L. Cargo turns that feature on for polyjose as soon
+/// as any other crate in the application enables it, so polyjose doesn't
+/// rely on it.
 fn verify_ed25519(x: &[u8], signing_input: &[u8], signature: &[u8]) -> Result<()> {
     let public = verifying_key(x)?;
     // RFC 8032 §5.1.6 step 6: a signature is exactly 64 octets.
     let signature = Signature::from_slice(signature).map_err(|_| Error::InvalidSignature)?;
+    // RFC 8032 §5.1.7 step 1: s < L. The octets of S are public.
+    if bool::from(Scalar::from_canonical_bytes(*signature.s_bytes()).is_none()) {
+        return Err(Error::InvalidSignature);
+    }
     public
         .verify_strict(signing_input, &signature)
         .map_err(|_| Error::InvalidSignature)
@@ -362,7 +387,10 @@ mod tests {
     fn s_at_or_above_the_group_order_is_an_invalid_signature() {
         // RFC 8032 §5.1.7 step 1: "If ... S ... is not in the range 0 <= s < L,
         // the signature is invalid". s + L is the classic malleated twin of
-        // a valid signature.
+        // a valid signature. polyjose checks s < L itself, so this holds in
+        // every ed25519-dalek feature set: also run it with
+        // `cargo test -p polyjose --lib --features ed25519-dalek/legacy_compatibility -- jws::eddsa`,
+        // where ed25519-dalek alone accepts s + L.
         let good = a4_signature();
         let mut malleated = good.clone();
         let mut carry = 0u16;
@@ -376,6 +404,11 @@ mod tests {
         assert_eq!(
             verify_ed25519(&a1_x(), A4_SIGNING_INPUT, &malleated),
             Err(Error::InvalidSignature)
+        );
+        // ADR 0026 §2 steps 8 and 9: a bad key still wins over s ≥ L.
+        assert_eq!(
+            verify_ed25519(&IDENTITY, A4_SIGNING_INPUT, &malleated),
+            Err(Error::InvalidKey(ED25519_PUBLIC_INVALID))
         );
         // s = L exactly.
         let mut s_is_l = good;

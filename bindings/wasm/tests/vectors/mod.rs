@@ -566,6 +566,7 @@ pub(crate) const VECTORS: &[(&str, &str)] = &[
     ("jws-negative/ec-p256-off-curve-key.json", include_str!("../../../../conformance/vectors/jws-negative/ec-p256-off-curve-key.json")),
     ("jws-negative/ed25519-mixed-order-key.json", include_str!("../../../../conformance/vectors/jws-negative/ed25519-mixed-order-key.json")),
     ("jws-negative/ed25519-sign-mismatched-x-d.json", include_str!("../../../../conformance/vectors/jws-negative/ed25519-sign-mismatched-x-d.json")),
+    ("jws-negative/ed25519-signature-s-plus-l.json", include_str!("../../../../conformance/vectors/jws-negative/ed25519-signature-s-plus-l.json")),
     ("jws-negative/ed25519-small-order-key.json", include_str!("../../../../conformance/vectors/jws-negative/ed25519-small-order-key.json")),
     ("jws-negative/ed25519-small-order-r-forgery.json", include_str!("../../../../conformance/vectors/jws-negative/ed25519-small-order-r-forgery.json")),
     ("jws-negative/es256-signature-63-octets.json", include_str!("../../../../conformance/vectors/jws-negative/es256-signature-63-octets.json")),

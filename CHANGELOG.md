@@ -10,6 +10,10 @@ All notable changes to polyjose are documented in this file. The format is based
 
 - **EdDSA and ECDSA (ES256, ES384, ES512, ES256K) signing no longer derives the public key a second time.** JWK import already derives it from the private key to check that the key pair matches (ADR 0043 §3); polyjose now keeps the signing key built there and signs with it, instead of rebuilding it for every signature. EdDSA signatures are byte for byte the same, ECDSA signing still uses a hedged nonce and low S, and a mismatched key pair is still refused at import with the same error. No API change.
 
+### Security
+
+- **Hardening (Low, Rust applications only): EdDSA verification checks s < L itself.** RFC 8032 §5.1.7 requires the S half of an Ed25519 signature to be below the group order L, so each valid signature has one encoding. polyjose relied on `ed25519-dalek` for that check, but if another crate in a Rust application enables `ed25519-dalek`'s `legacy_compatibility` feature, Cargo enables it for polyjose too, and `ed25519-dalek` then accepts S + L, a second encoding of a valid signature. That allowed no forgery and no change of content. polyjose now rejects S ≥ L with `InvalidSignature` in every feature set, using `curve25519-dalek` (already in the dependency tree) for the check. The prebuilt npm, Maven and Swift packages never enable that feature and were not affected.
+
 ## [0.5.1] - 2026-12-16
 
 A new Rust project can install polyjose again. RustCrypto yanked `p521` 0.14.0, which polyjose 0.5.0 and earlier pin exactly, so `cargo add polyjose` failed to resolve in a project without a lockfile; 0.5.1 pins `p521` 0.14.1. This release also updates dependencies for five advisories, none of which affects polyjose's prebuilt binaries, and adds `AndroidKeystoreKey.supports` on Android. No existing function, type or signature changed on any platform, and signing, verification, encryption and decryption return the same results as in 0.5.0.

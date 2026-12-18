@@ -529,6 +529,7 @@ dependencies = [
  "aes-gcm",
  "aes-kw",
  "cbc",
+ "curve25519-dalek",
  "ed25519-dalek",
  "getrandom",
  "hmac",
