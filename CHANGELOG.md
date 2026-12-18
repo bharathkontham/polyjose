@@ -16,7 +16,7 @@ All notable changes to polyjose are documented in this file. The format is based
 - **Rust: `SigningAlg::from("ML-DSA-44")` is no longer `SigningAlg::Unknown`.** `"ML-DSA-44"`, `"ML-DSA-65"` and `"ML-DSA-87"` now convert to the new variants, so code that matched them as `Unknown` must match the variants instead.
 - **Rust: a single AKP JWK now imports.** `Jwk::from_json` and `Jwk::from_object` return an AKP key where they returned `UnsupportedAlgorithm` before.
 - **Rust: a non-AKP JWK with `alg` `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` now fails import with `KeyAlgorithmMismatch`**, as any other `alg` its family cannot serve does (RFC 7517 §4.4). An `oct`, `RSA`, `EC` or `OKP` key with such an `alg` used to import, carrying the `alg` as an unknown value.
-- **Stack:** ML-DSA-87 needs about 345 KiB of free thread stack in a release build (key generation, private-key import, including a JWK or JWK Set member with an untrusted `priv`), about 145 KiB to clone a private key and about 185 KiB to sign, and up to about 540 KiB in a debug build, so untrusted JWK input and ML-DSA operations need a thread with at least that much stack; verification needs about 135 KiB and public keys a few KiB.
+- **Stack:** ML-DSA-87 needs about 345 KiB of free thread stack in a release build (key generation, private-key import, including a JWK or JWK Set member with an untrusted `priv`), about 145 KiB to clone a private key and about 185 KiB to sign, and up to about 540 KiB in a debug build, so untrusted JWK input and ML-DSA operations need a thread with at least that much stack; verification needs about 145 KiB and public keys a few KiB.
 
 ### Changed
 
