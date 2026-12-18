@@ -379,11 +379,10 @@ const KNOWN: &[Known] = &[
     known("jweEncryptJson(A128KW + A128CBC-HS256, aad)", "k", r(0, 0, 0), r(1, 1, 0), AES_KEY),
     known("jweEncryptJson(dir + A128CBC-HS256, aad)", "k", r(0, 0, 0), r(0, 1, 0), AES_KEY),
     known("jweEncryptJson(dir + A128GCM, aad)", "k", r(0, 0, 0), r(0, 1, 0), AES_KEY),
-    known("jwkGenerateEc(P-256)", "private key", r(0, 0, 0), r(0, 1, 0), EC_SCALAR),
-    known("jwkGenerateEc(P-384)", "private key", r(0, 0, 0), r(0, 2, 0), EC_SCALAR),
-    known("jwkGenerateEc(P-521)", "private key", r(0, 0, 0), r(0, 1, 0), EC_SCALAR),
-    known("jwkGenerateEc(secp256k1)", "private key", r(0, 0, 0), r(1, 2, 0), EC_SCALAR),
-    known("jwkGenerateForAlg(ES256)", "private key", r(0, 0, 0), r(0, 1, 0), EC_SCALAR),
+    // 0034 B11: EC generation now overwrites the dead stack after `SecretKey::to_bytes`
+    // (`jwk::wipe_dead_stack`), which removes the P-256, P-384, P-521 and ES256 fragments and one
+    // secp256k1 partial; what is left of secp256k1 lies in a live frame the wipe doesn't reach.
+    known("jwkGenerateEc(secp256k1)", "private key", r(0, 0, 0), r(1, 1, 0), EC_SCALAR),
     known("jwkThumbprint(oct, SHA-256)", "k (base64url)", r(0, 0, 0), r(1, 0, 0), HASH_INPUT),
     known("jwkThumbprintUri(oct, SHA-512)", "k (base64url)", r(2, 1, 0), r(2, 0, 0), HASH_INPUT),
     known("jwsSignCompact(EdDSA)", "payload (base64url)", r(1, 4, 0), r(0, 2, 0), HASH_INPUT),

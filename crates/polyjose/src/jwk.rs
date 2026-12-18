@@ -215,7 +215,7 @@ use p256::elliptic_curve::{
     AffinePoint, CurveArithmetic, FieldBytes, FieldBytesSize, ProjectivePoint, PublicKey,
 };
 use subtle::ConstantTimeEq as _;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
 use crate::json::{self, Object, Value};
@@ -798,6 +798,93 @@ pub struct EcKey {
     private: Option<EcPrivate>,
 }
 
+/// A secret-holding key object (a curve crate or ed25519-dalek
+/// `SigningKey`) kept on the heap, so moving the [`Jwk`] that holds it
+/// never copies the secret, and put there or cloned without leaving an
+/// unwiped copy of it on the stack.
+///
+/// Safe Rust has no way to build a value directly inside a `Box`: a
+/// `SigningKey` returned by value, then wrapped in an `Option`, an enum
+/// variant or a `Box`, passes through stack temporaries, and a moved-from
+/// temporary is never dropped, so its `Drop` (which wipes the secret) never
+/// runs there. [`SecretBox::new`] and `clone` therefore build the boxed
+/// value inside one `#[inline(never)]` function ([`boxed`], [`cloned`]),
+/// and as soon as it returns, [`wipe_dead_stack`] overwrites the stack that
+/// function and its callees used, those temporaries included.
+///
+/// # Secrets (best-effort)
+///
+/// The wipe covers [`DEAD_STACK_WIPE`] bytes below the caller's frame,
+/// which holds the temporaries of the moves above with a wide margin; the
+/// WASM memory test (`bindings/wasm/tests/memory.rs`, ADR 0030 §7) checks
+/// that no copy is left in the shipped and dev builds. Rust promises
+/// nothing about stack layout, so this is best-effort, as the wiping of
+/// upstream temporaries is everywhere else in polyjose.
+struct SecretBox<T>(Box<T>);
+
+impl<T> SecretBox<T> {
+    /// Boxes what `build` returns, if anything, then wipes the dead stack
+    /// that building it used (see [`SecretBox`]).
+    fn new(build: impl FnOnce() -> Option<T>) -> Option<SecretBox<T>> {
+        let boxed = boxed(build);
+        wipe_dead_stack();
+        boxed.map(SecretBox)
+    }
+}
+
+impl<T: Clone> Clone for SecretBox<T> {
+    /// A second box with a clone of the key, made like [`SecretBox::new`]:
+    /// the by-value clone's temporaries are wiped.
+    fn clone(&self) -> SecretBox<T> {
+        let boxed = cloned(&*self.0);
+        wipe_dead_stack();
+        SecretBox(boxed)
+    }
+}
+
+impl<T> core::ops::Deref for SecretBox<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// The boxed value wipes its secret on drop (its own `Drop`).
+impl<T: ZeroizeOnDrop> ZeroizeOnDrop for SecretBox<T> {}
+
+/// [`SecretBox::new`]'s building step, in a frame of its own so that every
+/// temporary of the value lies in stack that [`wipe_dead_stack`] then
+/// overwrites.
+#[inline(never)]
+fn boxed<T>(build: impl FnOnce() -> Option<T>) -> Option<Box<T>> {
+    build().map(Box::new)
+}
+
+/// [`SecretBox`]'s `clone` step, in a frame of its own (see [`boxed`]).
+#[inline(never)]
+fn cloned<T: Clone>(value: &T) -> Box<T> {
+    Box::new(value.clone())
+}
+
+/// How much dead stack [`wipe_dead_stack`] overwrites: 16 KiB, many times
+/// the frames of [`boxed`] and [`cloned`] in every build measured.
+const DEAD_STACK_WIPE: usize = 16 * 1024;
+
+/// Overwrites the [`DEAD_STACK_WIPE`] bytes of stack below the caller's
+/// frame, where the function the caller just returned from kept its locals
+/// (the stack grows down on every target polyjose builds for). Called
+/// right after [`boxed`] or [`cloned`] returns, it wipes the by-value
+/// temporaries of a secret key that Rust left there. The same technique as
+/// libsodium's `sodium_stackzero`. The writes are `zeroize`'s volatile
+/// writes, so they are not optimised away; `#[inline(never)]` keeps the
+/// scratch array in a frame of its own, below the caller's.
+#[inline(never)]
+pub(crate) fn wipe_dead_stack() {
+    let mut scratch = [0u64; DEAD_STACK_WIPE / 8];
+    scratch.zeroize();
+}
+
 /// The private part of an [`EcKey`]: `d` and the signing key built from it
 /// at import. Both exist together or not at all, so a private key without
 /// its signing key cannot be represented.
@@ -807,9 +894,8 @@ struct EcPrivate {
     /// ECDH-ES.
     d: Zeroizing<Vec<u8>>,
     /// The ECDSA signing key of `d` on the key's curve, whose public point
-    /// import checked to be (`x`, `y`). Boxed, so moving the [`Jwk`] never
-    /// copies the scalar.
-    signing_key: Box<EcSigningKey>,
+    /// import checked to be (`x`, `y`), on the heap ([`SecretBox`]).
+    signing_key: SecretBox<EcSigningKey>,
 }
 
 /// The curve crate's ECDSA signing key of a private [`EcKey`]
@@ -838,45 +924,49 @@ impl EcSigningKey {
     /// another key, as `from_slice` would), and must be in [1, n − 1]
     /// (SEC 1 v2 §3.2.1), which `SigningKey::from_bytes` checks
     /// (`SecretKey::from_bytes` rejects 0 and every value ≥ n). The key is
-    /// then kept in a `Box`, so the [`Jwk`] that holds it can move without
-    /// copying the scalar.
+    /// kept in a [`SecretBox`], so the [`Jwk`] that holds it can move
+    /// without copying the scalar.
     ///
     /// # Secrets (best-effort)
     ///
     /// `d` is borrowed, so polyjose makes no copy of it. The `SigningKey`
-    /// is built by value and then moved into its `Box`; Rust does not
-    /// promise to build it in place, so one copy of it may remain on the
-    /// stack and is **not** wiped (the boxed key wipes its scalar on drop,
-    /// `ecdsa` 0.17.1 `impl Drop for SigningKey`). Inside the curve crate,
-    /// `SigningKey::from_bytes` goes through a `SecretKey` (wiped on drop)
-    /// and `SecretKey::to_nonzero_scalar`, whose by-value `NonZeroScalar`
-    /// has no `Drop`; those temporaries are out of polyjose's reach.
+    /// is built by value and passes through `Option`, the enum variant and
+    /// the `Box` on its way to the heap, which leaves one or more copies of
+    /// its scalar in stack temporaries; [`SecretBox::new`] wipes the stack
+    /// they lie in as soon as the key is boxed. The boxed key wipes its
+    /// scalar on drop (`ecdsa` 0.17.1 `impl Drop for SigningKey`). Inside
+    /// the curve crate, `SigningKey::from_bytes` goes through, among
+    /// others, a `SecretKey` (wiped on drop) and
+    /// `SecretKey::to_nonzero_scalar`, whose by-value `NonZeroScalar` has
+    /// no `Drop`; the wipe covers their frames too, but that is not
+    /// something polyjose relies on.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidKey`]`(EC_SCALAR_INVALID)` if `d` is not in
     /// [1, n − 1] (the caller has checked its length; a wrong one is
     /// refused here too).
-    fn new(crv: EcCurve, d: &[u8]) -> Result<Box<EcSigningKey>> {
+    fn new(crv: EcCurve, d: &[u8]) -> Result<SecretBox<EcSigningKey>> {
         // The curve crates expose their ECDSA types only as concrete aliases
         // (`pXXX::ecdsa::SigningKey`), so the one constructor is spelled out
         // per curve.
         macro_rules! signing_key {
             ($krate:ident, $variant:ident) => {
                 EcSigningKey::$variant(
-                    <&$krate::FieldBytes>::try_from(d)
-                        .ok()
-                        .and_then(|d| $krate::ecdsa::SigningKey::from_bytes(d).ok())
-                        .ok_or(Error::InvalidKey(EC_SCALAR_INVALID))?,
+                    $krate::ecdsa::SigningKey::from_bytes(<&$krate::FieldBytes>::try_from(d).ok()?)
+                        .ok()?,
                 )
             };
         }
-        Ok(Box::new(match crv {
-            EcCurve::P256 => signing_key!(p256, P256),
-            EcCurve::P384 => signing_key!(p384, P384),
-            EcCurve::P521 => signing_key!(p521, P521),
-            EcCurve::Secp256k1 => signing_key!(k256, Secp256k1),
-        }))
+        SecretBox::new(|| {
+            Some(match crv {
+                EcCurve::P256 => signing_key!(p256, P256),
+                EcCurve::P384 => signing_key!(p384, P384),
+                EcCurve::P521 => signing_key!(p521, P521),
+                EcCurve::Secp256k1 => signing_key!(k256, Secp256k1),
+            })
+        })
+        .ok_or(Error::InvalidKey(EC_SCALAR_INVALID))
     }
 
     /// Whether the public point this key derived when it was built is
@@ -994,10 +1084,9 @@ pub struct OkpKey {
 #[derive(Clone)]
 enum OkpSecret {
     /// `Ed25519` (RFC 8037 §2): the signing key built from the seed `d` at
-    /// import (RFC 8032 §5.1.5), whose public key is `x`. Boxed, so moving
-    /// the [`Jwk`] never copies the seed; ed25519-dalek's `zeroize` feature
-    /// wipes it on drop.
-    Ed25519(Option<Box<ed25519_dalek::SigningKey>>),
+    /// import (RFC 8032 §5.1.5), whose public key is `x`, on the heap
+    /// ([`SecretBox`]); ed25519-dalek's `zeroize` feature wipes it on drop.
+    Ed25519(Option<SecretBox<ed25519_dalek::SigningKey>>),
     /// `X25519` (RFC 8037 §2, RFC 7748 §6.1): the private key `d`.
     X25519(Option<Zeroizing<Vec<u8>>>),
 }
@@ -1729,7 +1818,8 @@ impl Jwk {
             OkpCurve::Ed25519 => OkpSecret::Ed25519(d.map(|d| {
                 let seed = <&ed25519_dalek::SecretKey>::try_from(d)
                     .expect("okp_unchecked: an Ed25519 d is a 32-octet seed");
-                Box::new(ed25519_dalek::SigningKey::from_bytes(seed))
+                SecretBox::new(|| Some(ed25519_dalek::SigningKey::from_bytes(seed)))
+                    .expect("a SigningKey is always built")
             })),
             OkpCurve::X25519 => OkpSecret::X25519(d.map(|d| Zeroizing::new(d.to_vec()))),
         };
@@ -2219,23 +2309,25 @@ pub(crate) fn ed25519_public_is_valid(x: &[u8]) -> bool {
 /// On a match the key is returned, so the caller keeps it and EdDSA signs
 /// with it (RFC 8032 §5.1.6) instead of deriving A a second time. Every safe
 /// `SigningKey` constructor derives A from the seed, so the key's A is
-/// always the one derived from its own seed. The key is then kept in a
-/// `Box`, so the [`Jwk`] that holds it can move without copying the seed;
-/// its `zeroize` feature wipes the boxed key on drop, also when it is
+/// always the one derived from its own seed. The key is kept in a
+/// [`SecretBox`], so the [`Jwk`] that holds it can move without copying the
+/// seed; its `zeroize` feature wipes the boxed key on drop, also when it is
 /// refused here. `d` is borrowed from its wiped-on-drop buffer.
 ///
 /// # Secrets (best-effort)
 ///
 /// `SigningKey::from_bytes` borrows `d`, so polyjose makes no copy of it.
-/// The `SigningKey` is built by value and then moved into its `Box`; Rust
-/// does not promise to build it in place, so one copy of it may remain on
-/// the stack and is **not** wiped. Inside ed25519-dalek 3.0.0, the
-/// `ExpandedSecretKey` wipes itself on drop, but the SHA-512 output and
-/// the `scalar_bytes` passed by value to `clamp_integer` are not wiped and
-/// are out of polyjose's reach (as `keys::okp::ed25519_public` documents).
-fn ed25519_signing_key(x: &[u8], d: &[u8]) -> Option<Box<ed25519_dalek::SigningKey>> {
+/// The `SigningKey` is built by value and moved into its `Box`, which
+/// leaves one or more copies of the seed in stack temporaries;
+/// [`SecretBox::new`] wipes the stack they lie in as soon as the key is
+/// boxed. Inside ed25519-dalek 3.0.0, the `ExpandedSecretKey` wipes itself
+/// on drop, but, among others, the SHA-512 output and the `scalar_bytes`
+/// passed by value to `clamp_integer` are not wiped by ed25519-dalek (as
+/// `keys::okp::ed25519_public` documents); the wipe covers their frames
+/// too, but that is not something polyjose relies on.
+fn ed25519_signing_key(x: &[u8], d: &[u8]) -> Option<SecretBox<ed25519_dalek::SigningKey>> {
     let seed = <&ed25519_dalek::SecretKey>::try_from(d).ok()?;
-    let signing_key = Box::new(ed25519_dalek::SigningKey::from_bytes(seed));
+    let signing_key = SecretBox::new(|| Some(ed25519_dalek::SigningKey::from_bytes(seed)))?;
     bool::from(signing_key.verifying_key().as_bytes()[..].ct_eq(x)).then_some(signing_key)
 }
 
@@ -2608,6 +2700,8 @@ mod tests {
         assert_zeroize_on_drop::<p384::ecdsa::SigningKey>();
         assert_zeroize_on_drop::<p521::ecdsa::SigningKey>();
         assert_zeroize_on_drop::<k256::ecdsa::SigningKey>();
+        assert_zeroize_on_drop::<SecretBox<ed25519_dalek::SigningKey>>();
+        assert_zeroize_on_drop::<SecretBox<p256::ecdsa::SigningKey>>();
         // The secret fields are `Zeroizing` buffers (checked by type), and
         // they hold the decoded octets.
         let oct = parse(&oct_json());
