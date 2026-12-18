@@ -23,6 +23,11 @@
 //!   keep their member order (ADR 0027 §1; README implementer note 4);
 //! - the clock is the vector's `now`, always (ADR 0028 §4); the runner never reads a clock.
 //!
+//! Each vector that passes, and whose operation has a key-object form, then runs again with key
+//! objects (`key_from_jwk`, `key_set_from_jwks` and the `…_with_key` operations; ADR 0075 §2),
+//! and its outcome must equal the JWK-text one (conformance/README.md "Key mode"). That second
+//! run is compared here and writes nothing to the results file.
+//!
 //! Only the binding configuration (default features) writes `rust-surface.json`: a build in which
 //! the core has `deflate` (`cargo test --workspace --all-features`) still runs and checks every
 //! vector, but writes no results file, because it is not what the bindings ship (ADR 0034 §3) and
@@ -34,9 +39,10 @@ use std::path::{Path, PathBuf};
 
 // The harness's JSON parser and writer (README "Binding runners": "the harness's JSON parsing").
 use polyjose::json::{self, Number, Object, Value};
+use polyjose_surface::key_object::{Key, KeySet, key_from_jwk, key_set_from_jwks};
 use polyjose_surface::records::{
-    JweDecryptOptions, JweEncryptOptions, JweRecipient, JwkSelector, JwsSignOptions, JwsSigner,
-    JwsVerifyOptions, JwtSignOptions, JwtVerified, JwtVerifyOptions,
+    JweDecryptOptions, JweEncryptOptions, JweEncryptWithKeyOptions, JweRecipient, JwkSelector,
+    JwsSignOptions, JwsSigner, JwsVerifyOptions, JwtSignOptions, JwtVerified, JwtVerifyOptions,
 };
 use polyjose_surface::{SecretString, SurfaceError, jwe, jwk, jws, jwt, keys, util};
 // The vector-set digest's SHA-256 (ADR 0060 §5): the `sha2` crate called directly as a test
@@ -361,6 +367,9 @@ struct Trace {
     op: Option<String>,
     /// Set once the operation's calls returned (README "The results file", `actual`).
     actual: Option<Result<(), &'static str>>,
+    /// The whole outcome of a vector that passed, for the key mode to compare with (never
+    /// written to the results file).
+    passed: Option<Outcome>,
 }
 
 fn is_text(s: &str) -> bool {
@@ -434,9 +443,65 @@ fn run_vector(
     };
     trace.actual = Some(outcome.as_ref().map(|_| ()).map_err(|code| *code));
     match compare(value.get("expect").expect("validated"), &outcome) {
-        Ok(()) => Status::Pass,
+        Ok(()) => {
+            trace.passed = Some(outcome);
+            Status::Pass
+        }
         Err(message) => fail(message),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The key mode (ADR 0075 §2; conformance/README.md "Key mode")
+// ---------------------------------------------------------------------------------------------
+
+/// Which way the runner passes keys to the surface: JWK text to the 0.1.0 operations, or key
+/// objects built with `key_from_jwk` / `key_set_from_jwks` to the `…_with_key` operations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Text,
+    Key,
+}
+
+/// The key mode of one vector that passed in text mode: `None` when the vector has no key-object
+/// form (README "Key mode"), else whether its key-object outcome is exactly `passed`, the
+/// text-mode outcome (outputs, or the code).
+fn key_mode(vector: &Value, passed: &Outcome) -> Option<Result<(), String>> {
+    let outcome = match catch_unwind(AssertUnwindSafe(|| execute_in(vector, Mode::Key))) {
+        Err(_) => return Some(Err("panicked while running".to_owned())),
+        Ok(Err(message)) => return Some(Err(message)),
+        Ok(Ok(None)) => return None,
+        Ok(Ok(Some(outcome))) => outcome,
+    };
+    let render = |outcome: &Outcome| match outcome {
+        Ok(out) => format!("ok {}", out.to_json()),
+        Err(code) => format!("error {code}"),
+    };
+    Some(if outcome == *passed {
+        Ok(())
+    } else {
+        Err(format!(
+            "key objects give {}, JWK text gives {}",
+            render(&outcome),
+            render(passed)
+        ))
+    })
+}
+
+/// A key object from JWK text, as the key mode builds it (unbound: the vectors bind by their
+/// JWK `alg`, as the text path does). A refusal is the vector's outcome.
+fn key(jwk: &str) -> Step<Key> {
+    Ok(key_from_jwk(jwk, None)?)
+}
+
+/// A key set object from JWK Set text. A refusal is the vector's outcome.
+fn key_set(jwks: &str) -> Step<KeySet> {
+    Ok(key_set_from_jwks(jwks)?)
+}
+
+/// A key object inside a runner check (a round trip): a refusal fails the vector.
+fn checked_key(what: &str, jwk: &str) -> Step<Key> {
+    checked(what, key_from_jwk(jwk, None))
 }
 
 /// The rules tying members together that the schema can't state, as the reference runner's
@@ -634,6 +699,12 @@ fn parse_output(text: &str, what: &str) -> Step<Value> {
 /// Runs the vector's operation through the surface: its outputs, or the library's code; a
 /// broken vector or a failed runner check is the `Err` message.
 fn execute(vector: &Value) -> Result<Outcome, String> {
+    Ok(execute_in(vector, Mode::Text)?.expect("every operation has a text form"))
+}
+
+/// Runs the vector's operation through the surface in `mode`: `Ok(None)` when the operation has
+/// no key-object form in key mode (README "Key mode"), else as [`execute`].
+fn execute_in(vector: &Value, mode: Mode) -> Result<Option<Outcome>, String> {
     let operation = vector
         .get("operation")
         .and_then(Value::as_str)
@@ -647,13 +718,20 @@ fn execute(vector: &Value) -> Result<Outcome, String> {
         .and_then(Value::as_object)
         .expect("validated");
     let mut out = Object::new();
+    let keyed = matches!(
+        operation,
+        "jwk.thumbprint" | "jws.sign" | "jws.verify" | "jwe.encrypt" | "jwe.decrypt"
+    ) || operation.starts_with("jwt.");
+    if mode == Mode::Key && (!keyed || !has_key_form(operation, input)) {
+        return Ok(None);
+    }
     let step = match operation {
         "b64url.encode" => b64url_encode(input, &mut out),
         "b64url.decode" => b64url_decode(input, &mut out),
-        "jwk.thumbprint" => jwk_thumbprint(input, &mut out),
+        "jwk.thumbprint" => jwk_thumbprint(input, &mut out, mode),
         "jwks.select" => jwks_select(input, &mut out),
-        "jws.sign" => jws_sign(input, expect, &mut out),
-        "jws.verify" => jws_verify(input, &mut out),
+        "jws.sign" => jws_sign(input, expect, &mut out, mode),
+        "jws.verify" => jws_verify(input, &mut out, mode),
         "keys.import_pem" => keys_import_pem(input, &mut out),
         "keys.import_der" => keys_import_der(input, &mut out),
         "keys.export_pem" => keys_export_pem(input, &mut out),
@@ -662,10 +740,10 @@ fn execute(vector: &Value) -> Result<Outcome, String> {
         "keys.generate_oct" | "keys.generate_ec" | "keys.generate_okp" => {
             keys_generate(operation, input, expect, &mut out)
         }
-        "jwe.encrypt" => jwe_encrypt(input, expect, &mut out),
-        "jwe.decrypt" => jwe_decrypt(input, &mut out),
-        "jwt.validate" => jwt_validate(input, &mut out),
-        "jwt.issue" => jwt_issue(input, expect, &mut out),
+        "jwe.encrypt" => jwe_encrypt(input, expect, &mut out, mode),
+        "jwe.decrypt" => jwe_decrypt(input, &mut out, mode),
+        "jwt.validate" => jwt_validate(input, &mut out, mode),
+        "jwt.issue" => jwt_issue(input, expect, &mut out, mode),
         "util.decode_protected_header" => util_decode_protected_header(input, &mut out),
         "util.decode_jws" => util_decode_jws(input, &mut out),
         "util.decode_jwt" => util_decode_jwt(input, &mut out),
@@ -677,9 +755,27 @@ fn execute(vector: &Value) -> Result<Outcome, String> {
         }
     };
     match step {
-        Ok(()) => Ok(Ok(out)),
-        Err(Stop::Library(code)) => Ok(Err(code)),
+        Ok(()) => Ok(Some(Ok(out))),
+        Err(Stop::Library(code)) => Ok(Some(Err(code))),
         Err(Stop::Harness(message)) => Err(message),
+    }
+}
+
+/// Whether a key-taking vector has a key-object form (ADR 0075 §2): a compact JWS signature,
+/// and a compact JWE for one recipient; multi-signer JWS and JSON or multi-recipient JWE keep JWK
+/// text. Every verify, decrypt, thumbprint and JWT vector has one.
+fn has_key_form(operation: &str, input: &Object) -> bool {
+    let compact = input.get("serialization").and_then(Value::as_str) == Some("compact");
+    match operation {
+        "jws.sign" => compact,
+        "jwe.encrypt" => {
+            compact
+                && input
+                    .get("recipients")
+                    .and_then(Value::as_array)
+                    .is_some_and(|r| r.len() == 1)
+        }
+        _ => true,
     }
 }
 
@@ -707,11 +803,18 @@ fn b64url_decode(input: &Object, out: &mut Object) -> Step<()> {
 /// The vector's `hash` is passed unchanged, and an absent one as `None`, the core default
 /// (ADR 0054 §9). The core parses the name (`ThumbprintHash::from_name`, ADR 0054 §8.2), so the
 /// runner keeps no name table and a name the core rejects is the vector's outcome.
-fn jwk_thumbprint(input: &Object, out: &mut Object) -> Step<()> {
+///
+/// Key mode: the key object is built from `jwk` and gives the thumbprint; a key object has no
+/// thumbprint URI member (ADR 0075 §1), so `thumbprint_uri` still comes from the JWK text.
+fn jwk_thumbprint(input: &Object, out: &mut Object, mode: Mode) -> Step<()> {
     let hash = input.get("hash").and_then(Value::as_str);
-    let key = json_text(input, "jwk");
-    out.insert("thumbprint", jwk::jwk_thumbprint(&key, hash)?);
-    out.insert("thumbprint_uri", jwk::jwk_thumbprint_uri(&key, hash)?);
+    let key_text = json_text(input, "jwk");
+    let thumbprint = match mode {
+        Mode::Text => jwk::jwk_thumbprint(&key_text, hash)?,
+        Mode::Key => key(&key_text)?.thumbprint(hash)?,
+    };
+    out.insert("thumbprint", thumbprint);
+    out.insert("thumbprint_uri", jwk::jwk_thumbprint_uri(&key_text, hash)?);
     Ok(())
 }
 
@@ -746,7 +849,7 @@ fn jwks_select(input: &Object, out: &mut Object) -> Step<()> {
 /// `jws.sign` → `jws_sign_compact` / `jws_sign_flattened` / `jws_sign_general` (RFC 7515 §5.1,
 /// §7); the header always goes as `protected_b64u`, a signer may have only `header` (ADR 0045
 /// §1, README implementer note 11).
-fn jws_sign(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
+fn jws_sign(input: &Object, expect: &Object, out: &mut Object, mode: Mode) -> Step<()> {
     let serialization = str_of(input, "serialization");
     let payload = bytes(input, "payload_b64u")?;
     let detached = input.get("detached").and_then(Value::as_bool) == Some(true);
@@ -778,7 +881,11 @@ fn jws_sign(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
                 detached,
                 ..JwsSignOptions::default()
             };
-            jws::jws_sign_compact(&payload, &json_text(first, "key"), &options)?
+            let key_text = json_text(first, "key");
+            match mode {
+                Mode::Text => jws::jws_sign_compact(&payload, &key_text, &options)?,
+                Mode::Key => jws::jws_sign_compact_with_key(&payload, &key(&key_text)?, &options)?,
+            }
         }
         "flattened" => jws::jws_sign_flattened(&payload, &signers[0], detached)?,
         _ => jws::jws_sign_general(&payload, &signers, detached)?,
@@ -812,13 +919,16 @@ fn jws_sign(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
     if detached {
         options.detached_payload = Some(payload.clone().into());
     }
-    let key = json_text(verify_with, "key");
+    let key_text = json_text(verify_with, "key");
+    let what = "round trip: the signed JWS does not verify with verify_with";
     let verified = checked(
-        "round trip: the signed JWS does not verify with verify_with",
-        if serialization == "compact" {
-            jws::jws_verify_compact(&signed, &key, &options)
-        } else {
-            jws::jws_verify_json(&signed, &key, &options)
+        what,
+        match (mode, serialization == "compact") {
+            (Mode::Text, true) => jws::jws_verify_compact(&signed, &key_text, &options),
+            (Mode::Text, false) => jws::jws_verify_json(&signed, &key_text, &options),
+            (Mode::Key, _) => {
+                jws::jws_verify_compact_with_key(&signed, &checked_key(what, &key_text)?, &options)
+            }
         },
     )?;
     if verified.payload.as_bytes() != payload.as_slice() {
@@ -830,8 +940,8 @@ fn jws_sign(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
 
 /// `jws.verify` → `jws_verify_compact` (a string) / `jws_verify_json` (an object, as its JSON
 /// text) (RFC 7515 §5.2; ADR 0026).
-fn jws_verify(input: &Object, out: &mut Object) -> Step<()> {
-    let key = json_text(input, "key");
+fn jws_verify(input: &Object, out: &mut Object, mode: Mode) -> Step<()> {
+    let key_text = json_text(input, "key");
     let mut options = JwsVerifyOptions::new(strings(input, "allowed_algs"));
     if input.contains("detached_payload_b64u") {
         options.detached_payload = Some(bytes(input, "detached_payload_b64u")?.into());
@@ -839,9 +949,15 @@ fn jws_verify(input: &Object, out: &mut Object) -> Step<()> {
     options.max_input_len = count(input, "max_input_len");
     options.max_signatures = count(input, "max_signatures");
     let jws_in = input.get("jws").expect("validated");
-    let verified = match jws_in.as_str() {
-        Some(compact) => jws::jws_verify_compact(compact, &key, &options)?,
-        None => jws::jws_verify_json(&jws_in.to_json(), &key, &options)?,
+    let verified = match (mode, jws_in.as_str()) {
+        (Mode::Text, Some(compact)) => jws::jws_verify_compact(compact, &key_text, &options)?,
+        (Mode::Text, None) => jws::jws_verify_json(&jws_in.to_json(), &key_text, &options)?,
+        (Mode::Key, Some(compact)) => {
+            jws::jws_verify_compact_with_key(compact, &key(&key_text)?, &options)?
+        }
+        (Mode::Key, None) => {
+            jws::jws_verify_json_with_key(&jws_in.to_json(), &key(&key_text)?, &options)?
+        }
     };
     out.insert(
         "payload_b64u",
@@ -1138,7 +1254,7 @@ fn check_use_with(generated: &SecretString, use_with: &Object) -> Step<()> {
 
 /// `jwe.encrypt` → `jwe_encrypt_compact` / `jwe_encrypt_json(serialization)` (RFC 7516 §5.1,
 /// §7), with the `JweEncryptOptions` mapping of the README.
-fn jwe_encrypt(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
+fn jwe_encrypt(input: &Object, expect: &Object, out: &mut Object, mode: Mode) -> Step<()> {
     if input.contains("rng_b64u") || input.contains("protected_b64u") {
         // Only in `fixed-rng` vectors, which this runner always skips (ADR 0005).
         return harness(
@@ -1174,10 +1290,10 @@ fn jwe_encrypt(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
         options.aad = Some(bytes(input, "aad_b64u")?.into());
     }
     options.compress = input.get("compress").and_then(Value::as_bool) == Some(true);
-    let encrypted = if serialization == "compact" {
-        jwe::jwe_encrypt_compact(&plaintext, &options)?
-    } else {
-        jwe::jwe_encrypt_json(&plaintext, &options, serialization)?
+    let encrypted = match mode {
+        Mode::Text if serialization == "compact" => jwe::jwe_encrypt_compact(&plaintext, &options)?,
+        Mode::Text => jwe::jwe_encrypt_json(&plaintext, &options, serialization)?,
+        Mode::Key => encrypt_with_key(&plaintext, options)?,
     };
     let jwe_out = if serialization == "compact" {
         Value::from(encrypted.as_str())
@@ -1202,17 +1318,22 @@ fn jwe_encrypt(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
             "round trip: the output is not a {serialization} JWE with {recipient_count} recipient(s)"
         ));
     }
-    let key = json_text(decrypt_with, "key");
+    let key_text = json_text(decrypt_with, "key");
     let policy = JweDecryptOptions::new(
         strings(decrypt_with, "allowed_algs"),
         strings(decrypt_with, "allowed_enc"),
     );
+    let what = "round trip: the encrypted JWE does not decrypt with decrypt_with";
     let decrypted = checked(
-        "round trip: the encrypted JWE does not decrypt with decrypt_with",
-        if serialization == "compact" {
-            jwe::jwe_decrypt_compact(&encrypted, &key, &policy)
-        } else {
-            jwe::jwe_decrypt_json(&encrypted, &key, &policy)
+        what,
+        match (mode, serialization == "compact") {
+            (Mode::Text, true) => jwe::jwe_decrypt_compact(&encrypted, &key_text, &policy),
+            (Mode::Text, false) => jwe::jwe_decrypt_json(&encrypted, &key_text, &policy),
+            (Mode::Key, _) => jwe::jwe_decrypt_compact_with_key(
+                &encrypted,
+                &checked_key(what, &key_text)?,
+                &policy,
+            ),
         },
     )?;
     if decrypted.plaintext.as_bytes() != plaintext.as_slice() {
@@ -1220,6 +1341,49 @@ fn jwe_encrypt(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
     }
     out.insert("decrypt_with", Value::from(decrypt_with.clone()));
     Ok(())
+}
+
+/// The key mode of a compact `jwe.encrypt` for one recipient (README "Key mode"):
+/// `jwe_encrypt_compact_with_key` with the recipient's key as a key object, its `alg` as the
+/// argument, and every other member of `options` and of the recipient moved, unchanged, into a
+/// `JweEncryptWithKeyOptions`.
+fn encrypt_with_key(plaintext: &[u8], options: JweEncryptOptions) -> Step<String> {
+    let JweEncryptOptions {
+        enc,
+        recipients,
+        protected_header,
+        shared_unprotected_header,
+        aad,
+        compress,
+    } = options;
+    let Some(recipient) = recipients.into_iter().next() else {
+        return harness("the key mode encrypts to exactly one recipient");
+    };
+    let JweRecipient {
+        alg,
+        key: key_text,
+        header,
+        apu,
+        apv,
+        p2c,
+        p2s_len,
+    } = recipient;
+    let key = key(key_text.as_str())?;
+    let options = JweEncryptWithKeyOptions {
+        enc,
+        protected_header,
+        shared_unprotected_header,
+        aad,
+        compress,
+        header,
+        apu,
+        apv,
+        p2c,
+        p2s_len,
+    };
+    Ok(jwe::jwe_encrypt_compact_with_key(
+        plaintext, &key, &alg, &options,
+    )?)
 }
 
 /// The `JweDecryptOptions` of `jwe.decrypt` and of a nested JWT's `decrypt`, member by member;
@@ -1241,13 +1405,19 @@ fn jwe_decrypt_options(object: &Object) -> JweDecryptOptions {
 
 /// `jwe.decrypt` → `jwe_decrypt_compact` (a string) / `jwe_decrypt_json` (an object, as its
 /// JSON text) (RFC 7516 §5.2).
-fn jwe_decrypt(input: &Object, out: &mut Object) -> Step<()> {
-    let key = json_text(input, "key");
+fn jwe_decrypt(input: &Object, out: &mut Object, mode: Mode) -> Step<()> {
+    let key_text = json_text(input, "key");
     let options = jwe_decrypt_options(input);
     let jwe_in = input.get("jwe").expect("validated");
-    let decrypted = match jwe_in.as_str() {
-        Some(compact) => jwe::jwe_decrypt_compact(compact, &key, &options)?,
-        None => jwe::jwe_decrypt_json(&jwe_in.to_json(), &key, &options)?,
+    let decrypted = match (mode, jwe_in.as_str()) {
+        (Mode::Text, Some(compact)) => jwe::jwe_decrypt_compact(compact, &key_text, &options)?,
+        (Mode::Text, None) => jwe::jwe_decrypt_json(&jwe_in.to_json(), &key_text, &options)?,
+        (Mode::Key, Some(compact)) => {
+            jwe::jwe_decrypt_compact_with_key(compact, &key(&key_text)?, &options)?
+        }
+        (Mode::Key, None) => {
+            jwe::jwe_decrypt_json_with_key(&jwe_in.to_json(), &key(&key_text)?, &options)?
+        }
     };
     out.insert(
         "plaintext_b64u",
@@ -1320,7 +1490,14 @@ fn jwt_verify_options(object: &Object) -> Step<JwtVerifyOptions> {
 
 /// Validates `token` with a `jwt.validate` input or a `jwt.issue` `validate` object: one of the
 /// four surface forms, chosen by `decrypt` and by `key` or `jwks` (README "Operation mapping").
-fn jwt_validated(object: &Object, token: &str) -> Step<JwtVerified> {
+///
+/// Key mode: the same four forms with key objects (`jwt_verify_with_key`,
+/// `jwt_verify_with_key_set`, `jwt_decrypt_nested_with_key`, `jwt_decrypt_nested_with_key_set`),
+/// each key built where the text form parses it.
+fn jwt_validated(object: &Object, token: &str, mode: Mode) -> Step<JwtVerified> {
+    if mode == Mode::Key {
+        return jwt_validated_with_keys(object, token);
+    }
     let options = jwt_verify_options(object)?;
     let keys = object
         .get("jwks")
@@ -1350,10 +1527,50 @@ fn jwt_validated(object: &Object, token: &str) -> Step<JwtVerified> {
     })
 }
 
+/// The key mode of [`jwt_validated`]: the decrypt key first, then the verify key or set, as the
+/// text forms import them.
+fn jwt_validated_with_keys(object: &Object, token: &str) -> Step<JwtVerified> {
+    let options = jwt_verify_options(object)?;
+    let keys = object
+        .get("jwks")
+        .or_else(|| object.get("key"))
+        .expect("validated")
+        .to_json();
+    let with_jwks = object.contains("jwks");
+    Ok(match object.get("decrypt").and_then(Value::as_object) {
+        Some(decrypt) => {
+            let decrypt_key = key(&json_text(decrypt, "key"))?;
+            let decrypt_options = jwe_decrypt_options(decrypt);
+            let nested = if with_jwks {
+                let set = key_set(&keys)?;
+                jwt::jwt_decrypt_nested_with_key_set(
+                    token,
+                    &decrypt_key,
+                    &decrypt_options,
+                    &set,
+                    &options,
+                )?
+            } else {
+                let verify_key = key(&keys)?;
+                jwt::jwt_decrypt_nested_with_key(
+                    token,
+                    &decrypt_key,
+                    &decrypt_options,
+                    &verify_key,
+                    &options,
+                )?
+            };
+            nested.inner
+        }
+        None if with_jwks => jwt::jwt_verify_with_key_set(token, &key_set(&keys)?, &options)?,
+        None => jwt::jwt_verify_with_key(token, &key(&keys)?, &options)?,
+    })
+}
+
 /// `jwt.validate` (RFC 7519 §7.2): `claims` as a JSON value, `alg`, and `key_index` exactly
 /// when the surface reports one (ADR 0029 §4; README implementer note 2).
-fn jwt_validate(input: &Object, out: &mut Object) -> Step<()> {
-    let verified = jwt_validated(input, str_of(input, "token"))?;
+fn jwt_validate(input: &Object, out: &mut Object, mode: Mode) -> Step<()> {
+    let verified = jwt_validated(input, str_of(input, "token"), mode)?;
     out.insert(
         "claims",
         parse_output(&verified.claims, "the validated claims")?,
@@ -1368,7 +1585,10 @@ fn jwt_validate(input: &Object, out: &mut Object) -> Step<()> {
 /// `jwt.issue` → `jwt_sign`, then `jwt_encrypt_nested` with `encrypt` (RFC 7519 §7.1, §11.2;
 /// ADR 0027 §7–§8). `typ`: absent sets nothing, a string sets it, `null` sets `omit_typ`
 /// (README implementer note 3).
-fn jwt_issue(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
+///
+/// Key mode: `jwt_sign_with_key`, and the `validate` round trip with key objects; the nested
+/// encryption keeps JWK text, as multi-party records do (ADR 0075 §2).
+fn jwt_issue(input: &Object, expect: &Object, out: &mut Object, mode: Mode) -> Step<()> {
     let alg = str_of(input, "alg");
     let mut options = JwtSignOptions::new(alg.to_owned());
     match input.get("typ") {
@@ -1377,7 +1597,11 @@ fn jwt_issue(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
         None => {}
     }
     let claims = input.get("claims").expect("validated");
-    let mut token = jwt::jwt_sign(&claims.to_json(), &json_text(input, "key"), &options)?;
+    let key_text = json_text(input, "key");
+    let mut token = match mode {
+        Mode::Text => jwt::jwt_sign(&claims.to_json(), &key_text, &options)?,
+        Mode::Key => jwt::jwt_sign_with_key(&claims.to_json(), &key(&key_text)?, &options)?,
+    };
     let mut parts = 3;
     if let Some(encrypt) = input.get("encrypt").and_then(Value::as_object) {
         let recipient = JweRecipient::new(
@@ -1394,7 +1618,7 @@ fn jwt_issue(input: &Object, expect: &Object, out: &mut Object) -> Step<()> {
     }
     if let Some(validate) = input.get("validate").and_then(Value::as_object) {
         // The round trip (README implementer note 10): validates, with the issued alg and claims.
-        let verified = match jwt_validated(validate, &token) {
+        let verified = match jwt_validated(validate, &token, mode) {
             Ok(verified) => verified,
             Err(Stop::Library(code)) => {
                 return harness(format!(
@@ -1546,6 +1770,10 @@ struct Report {
     /// Whether the walk saw every vector file (no unreadable directory, no symbolic link, not
     /// empty); only a complete run writes a results file.
     complete: bool,
+    /// The passing vectors whose key mode gave the text-mode outcome (README "Key mode").
+    key_mode_equal: usize,
+    /// The key-mode differences, one message per vector.
+    key_mode_failures: Vec<String>,
 }
 
 impl Report {
@@ -1600,7 +1828,17 @@ fn run_dir(dir: &Path, schema: &Value, enabled: &[&str]) -> Report {
         let status = match std::fs::read(&path) {
             Ok(bytes) => {
                 report.digest_lines.push(digest_line(&id, &bytes));
-                run_vector(&name, &bytes, schema, enabled, &mut trace)
+                let status = run_vector(&name, &bytes, schema, enabled, &mut trace);
+                if let (Some(passed), Ok(vector)) = (&trace.passed, parse_file(&bytes)) {
+                    match key_mode(&vector, passed) {
+                        None => {}
+                        Some(Ok(())) => report.key_mode_equal += 1,
+                        Some(Err(message)) => report
+                            .key_mode_failures
+                            .push(format!("{name}: key mode: {message}")),
+                    }
+                }
+                status
             }
             Err(e) => Status::Fail(format!("{name}: cannot read: {e}")),
         };
@@ -1713,6 +1951,22 @@ fn conformance_vectors() {
         eprintln!("  {line}");
     }
     assert_eq!(report.passed + report.skipped.len(), report.files);
+    // The key mode (README "Key mode"; ADR 0075 §2): every passing vector with a key-object form
+    // gives the same outcome through key objects. It writes nothing to the results file.
+    assert!(
+        report.key_mode_failures.is_empty(),
+        "key mode: {} vector(s) differ from JWK text:\n  {}",
+        report.key_mode_failures.len(),
+        report.key_mode_failures.join("\n  ")
+    );
+    assert!(
+        report.key_mode_equal > 0,
+        "key mode: no vector has a key-object form"
+    );
+    eprintln!(
+        "conformance (rust-surface): key mode: {} vectors, all equal",
+        report.key_mode_equal
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1817,6 +2071,51 @@ fn valid_vectors_pass_and_record_the_outcome() {
     let (status, trace) = status_of(&wrong, &[]);
     assert!(matches!(status, Status::Fail(m) if m.contains("got error AlgorithmNotAllowed")));
     assert_eq!(trace.actual, Some(Err("AlgorithmNotAllowed")));
+}
+
+/// The key mode (README "Key mode") runs only vectors with a key-object form, and a difference
+/// from the text-mode outcome is reported with both outcomes.
+#[test]
+fn the_key_mode_compares_with_the_text_outcome() {
+    let verify = vector(
+        "jws.verify",
+        &format!(r#"{{"jws":"{A1_JWS}","key":{A1_KEY},"allowed_algs":["HS256"]}}"#),
+        r#"{"ok":true,"payload_b64u":"x","alg":"HS256","signature_index":0}"#,
+        "",
+    );
+    let value = parse_file(verify.as_bytes()).unwrap();
+    let text = execute(&value).unwrap();
+    assert!(text.is_ok());
+    assert_eq!(key_mode(&value, &text), Some(Ok(())));
+    let message = key_mode(&value, &Err("InvalidKey")).unwrap().unwrap_err();
+    assert!(
+        message.contains("JWK text gives error InvalidKey"),
+        "{message}"
+    );
+    assert!(message.contains("key objects give ok"), "{message}");
+    // A key refused at construction is the outcome, as the text path refuses it.
+    let bad_key = verify.replace(A1_KEY, r#"{"kty":"oct"}"#);
+    let value = parse_file(bad_key.as_bytes()).unwrap();
+    assert_eq!(key_mode(&value, &Err("InvalidKey")), Some(Ok(())));
+    // No key-object form: no key mode.
+    let decode = vector(
+        "b64url.decode",
+        r#"{"b64u":"AQI"}"#,
+        r#"{"ok":true,"bytes_hex":"0102"}"#,
+        "",
+    );
+    let value = parse_file(decode.as_bytes()).unwrap();
+    assert_eq!(key_mode(&value, &execute(&value).unwrap()), None);
+    let flattened = vector(
+        "jws.sign",
+        &format!(
+            r#"{{"serialization":"flattened","payload_b64u":"eA","signers":[{{"key":{A1_KEY},"header":{{"alg":"HS256"}}}}]}}"#
+        ),
+        r#"{"ok":true}"#,
+        "",
+    );
+    let value = parse_file(flattened.as_bytes()).unwrap();
+    assert_eq!(key_mode(&value, &Ok(Object::new())), None);
 }
 
 /// Schema-invalid and broken vectors fail, never pass or skip (README "Rules for every runner").

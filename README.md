@@ -25,6 +25,21 @@ Each platform name links to its get-started page on [polyjose.dev](https://polyj
 - **Misuse-resistant.** Verify and decrypt require an explicit algorithm allow-list, `none` is never accepted, and secrets are zeroized. Reading a token without verifying it is possible only through the `_unverified` decode utilities, which return their own result types, never a verified one.
 - **One behaviour everywhere.** Every binding runs the same conformance vectors ([conformance/](https://github.com/bharathkontham/polyjose/tree/main/conformance)), ML-DSA and `AKP` keys included.
 
+## Reuse a key
+A key used more than once can be built once: the JWK is parsed and checked a single time, and the secret stays in one place in Rust memory, wiped when the key is released and the last operation using it has finished. The binding API defines it once, in the surface crate that every binding wraps:
+```rust
+use polyjose_surface::jws::jws_verify_compact_with_key;
+use polyjose_surface::key_object::{KeyHandle, key_from_jwk};
+use polyjose_surface::records::JwsVerifyOptions;
+
+let handle = KeyHandle::new(key_from_jwk(jwk, Some("ES256"))?); // bound to ES256
+let options = JwsVerifyOptions::new(vec!["ES256".to_owned()]); // the allow-list is still required
+let key = handle.get()?; // this operation's own reference
+let verified = jws_verify_compact_with_key(token, &key, &options)?;
+handle.release(); // later uses fail with InvalidKey
+```
+In the Rust crate, keep the parsed `polyjose::jwk::Jwk` and pass it to each call.
+
 ## Built on
 polyjose writes no cryptographic primitives of its own. It composes pure-Rust primitives into JOSE, with no OpenSSL, `ring` or `aws-lc`:
 - **[RustCrypto](https://github.com/RustCrypto):** `sha2`, `hmac`, `aes`, `aes-gcm`, `aes-kw`, `cbc`, `pbkdf2`, `p256`, `p384`, `p521`, `k256`, `rsa`, `ml-dsa` and `zeroize`

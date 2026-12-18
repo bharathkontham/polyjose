@@ -28,10 +28,16 @@
 #                          (Kotlin `<Name>` with Error replaced by Exception, as UniFFI names it); the
 #                          case lines below belong to it
 #   case <Case>            one of its cases (UpperCamel, as Rust, Swift and Kotlin spell them)
+#   object <Name>          an opaque object the binding owns and host code holds and releases (ADR 0075
+#                          §1: a Rust struct with no public field in the surface, a Kotlin or Swift
+#                          class, a JS class); the member lines below belong to it
+#   member <name>          a public member of that object: a method, a static factory or a property
 #   code <Code>            an error code (ADR 0030 §5)
-# An op, record, interface or enum line may end in `only <mode>...`: the entry, with its fields,
-# methods or cases, exists only in those modes' bindings (scripts/check-binding-api.d/<mode>.sh), and
-# every other mode must not have it. Codes are on every binding.
+# An op, record, interface, enum or object line may end in `only <mode>...`: the entry, with its
+# fields, methods, cases or members, exists only in those modes' bindings
+# (scripts/check-binding-api.d/<mode>.sh), and every other mode must not have it. A member line may
+# end in `only <mode>...` too, naming some of its object's modes: the member exists only in those.
+# Codes are on every binding.
 
 ## Utilities (ADR 0030 §4; RFC 4648 §5)
 op version
@@ -111,6 +117,63 @@ enum PlatformKeyError only surface kotlin swift
   case UserAuthenticationRequired
   case Failed
 
+## Reusable key objects (ADR 0075, ADR 0076). A Key is built once from a JWK, a KeySet
+## once from a JWK Set, and either is passed to the operations instead of JWK text; the host releases
+## it explicitly (ADR 0076 §3). Additive to the 0.1.0 API (ADR 0030 §8).
+##
+## Rust surface: keyFromJwk(jwk, alg?) and keySetFromJwks(jwks) build them (alg is optional: Rust
+## Option<&str>), the eleven operations below take them, and KeyHandle is the release primitive the
+## adapters hold (surface only: hosts see it as the release member of their Key and KeySet).
+##
+## A binding adds its mode to these markers in the change that ships it, so every mode matches its
+## binding at every commit:
+##   - node and wasm: on keyFromJwk, keySetFromJwks and the eleven operations (the adapters'
+##     exports, which the packages do not re-export: the node mode checks the package's exports
+##     against the js mode's names), and node on JweEncryptWithKeyOptions;
+##   - js: on Key and KeySet, with `member fromJwk only js` (static fromJwk(jwk, alg?): Promise<Key>),
+##     `member fromJwks only js` (static fromJwks(jwks): Promise<KeySet>) and `member dispose only js`
+##     on both ([Symbol.dispose]() is host idiom, not listed);
+##   - kotlin and swift: on the eleven operations and JweEncryptWithKeyOptions, and on Key and KeySet
+##     with fromJwk / fromJwks (alg = null / nil) and close.
+## The JS facade adds no function: these existing arguments also accept a Key, or a KeySet where
+## marked (this format lists no parameters, so the widening is recorded here): key of jwsSignCompact,
+## jwsVerifyCompact, jwsVerifyJson, jweDecryptCompact, jweDecryptJson, jwtSign and jwtVerify;
+## decryptKey and verifyKey of jwtDecryptNested; decryptKey, and jwks (a KeySet) of
+## jwtDecryptNestedWithJwks; jwks (a KeySet) of jwtVerifyWithJwks; and the key of the only recipient
+## of jweEncryptCompact, when recipients holds exactly one entry.
+op keyFromJwk only surface
+op keySetFromJwks only surface
+op jwsSignCompactWithKey only surface
+op jwsVerifyCompactWithKey only surface
+op jwsVerifyJsonWithKey only surface
+op jweEncryptCompactWithKey only surface
+op jweDecryptCompactWithKey only surface
+op jweDecryptJsonWithKey only surface
+op jwtSignWithKey only surface
+op jwtVerifyWithKey only surface
+op jwtVerifyWithKeySet only surface
+op jwtDecryptNestedWithKey only surface
+op jwtDecryptNestedWithKeySet only surface
+
+# Members return public data only: the bound alg (or none), kty, crv, kid, whether it holds secret
+# material, the public JWK (JSON text; JS: an object) and the RFC 7638 thumbprint (hash optional, as
+# for jwkThumbprint). No member returns private key material (ADR 0076 §5).
+object Key only surface
+  member alg
+  member kty
+  member crv
+  member kid
+  member isPrivate
+  member publicJwk
+  member thumbprint
+
+object KeySet only surface
+
+object KeyHandle only surface
+  member new
+  member get
+  member release
+
 ## Records (ADR 0030 §3, §4)
 record JwkSelector
   field kid?
@@ -152,6 +215,20 @@ record JweEncryptOptions
 record JweRecipient
   field alg
   field key
+  field header?
+  field apu?
+  field apv?
+  field p2c?
+  field p2sLen?
+
+# The options of jweEncryptCompactWithKey (ADR 0075 §2): JweEncryptOptions for exactly one recipient,
+# whose key and alg are arguments, with that recipient's other JweRecipient members.
+record JweEncryptWithKeyOptions only surface
+  field enc
+  field protectedHeader?
+  field sharedUnprotectedHeader?
+  field aad?
+  field compress = false
   field header?
   field apu?
   field apv?

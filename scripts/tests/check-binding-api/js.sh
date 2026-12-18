@@ -98,6 +98,84 @@ check_diffs "a renamed operation fails as missing and extra" \
   'missing from js (in the inventory): op jwtVerifyWithJwks' \
   'extra in js (not in the inventory): op jwtVerifyJwks'
 
+# --- Classes: the key objects (ADR 0075 §1) --------------------------------------------
+
+# A facade class with a private field, a private constructor, a static factory, a method, a
+# property and a symbol-keyed accessor: the private parts and the symbol member are host idiom.
+probe_class='
+/** A test class. */
+export class Probe {
+  #inner = 0;
+  readonly label: string = "probe";
+  private constructor() {}
+  static async make(): Promise<Probe> {
+    return new Probe();
+  }
+  peek(): number {
+    return this.#inner;
+  }
+  get [Symbol.toStringTag](): string {
+    return "Probe";
+  }
+}'
+
+new_case extra-class
+use_js_modules
+append $api "$probe_class"
+run_check js
+check_diffs "an extra facade class fails as an object with its public members" \
+  'extra in js (not in the inventory): object Probe' \
+  'extra in js (not in the inventory): member Probe.label' \
+  'extra in js (not in the inventory): member Probe.make' \
+  'extra in js (not in the inventory): member Probe.peek'
+
+new_case listed-class
+use_js_modules
+append $api "$probe_class"
+append bindings/api-inventory.txt '
+object Probe only js
+  member make
+  member label
+  member peek'
+run_check js
+check "a class listed for js, with exactly its public members, passes" 0 \
+  '^check-binding-api: js: PASS \(.*, 1 objects, 3 members\)$'
+
+new_case listed-class-missing-member
+use_js_modules
+append $api "$probe_class"
+append bindings/api-inventory.txt '
+object Probe only js
+  member make
+  member label
+  member peek
+  member dispose'
+run_check js
+check_diffs "a listed member the class lacks fails" 'missing from js (in the inventory): member Probe.dispose'
+
+new_case api-member-class
+use_js_modules
+append $api "$probe_class"
+append bindings/api-inventory.txt '
+object Probe only js
+  member make
+  member label
+  member peek'
+edit $api '  jwkToDer(jwk: Jwk, format: KeyFormat): Promise<Uint8Array>;' \
+  '  jwkToDer(jwk: Jwk, format: KeyFormat): Promise<Uint8Array>;
+  Probe?: typeof Probe;'
+run_check js
+check "a PolyjoseApi member named as a declared class is its export, not an operation" 0 '^check-binding-api: js: PASS '
+
+new_case api-member-upper-not-class
+use_js_modules
+edit $api '  jwkToDer(jwk: Jwk, format: KeyFormat): Promise<Uint8Array>;' \
+  '  jwkToDer(jwk: Jwk, format: KeyFormat): Promise<Uint8Array>;
+  Peek?: string;'
+run_check js
+check "an UpperCamel PolyjoseApi member that is no class fails" 1 \
+  'PolyjoseApi member Peek is neither an operation \(camelCase\) nor a declared class' '^check-binding-api: js: FAIL$'
+
 # --- Records and fields ------------------------------------------------------------------------------
 
 new_case renamed-field

@@ -18,6 +18,7 @@ use polyjose::jwk::Jwk;
 use polyjose::jws::{ProtectedHeader, SignOptions, Signer, Verified, VerifyOptions};
 
 use crate::error::SurfaceResult;
+use crate::key_object::Key;
 use crate::platform_key::{CoreKey, PlatformKey};
 use crate::records::{
     JwsSignOptions, JwsSigner, JwsVerified, JwsVerifyOptions, algs, apply, apply_flag, to_usize,
@@ -54,17 +55,36 @@ pub fn jws_sign_compact(
     options: &JwsSignOptions,
 ) -> SurfaceResult<String> {
     let key = parse_key(key)?;
+    Ok(sign_compact(payload, &key, options)?)
+}
+
+/// Signs `payload` with the reusable `key` into a JWS Compact Serialization (ADR 0075 §2;
+/// RFC 7515 §5.1, §7.1): [`jws_sign_compact`] with the key parsed once by
+/// [`key_from_jwk`](crate::key_object::key_from_jwk).
+///
+/// The same `options`, defaults and core call as [`jws_sign_compact`]; a key bound to one `alg`
+/// (ADR 0075 §3) refuses any other with `KeyAlgorithmMismatch`.
+///
+/// # Errors
+///
+/// Those of [`jws_sign_compact`] after the key import, in the same order.
+pub fn jws_sign_compact_with_key(
+    payload: &[u8],
+    key: &Key,
+    options: &JwsSignOptions,
+) -> SurfaceResult<String> {
+    Ok(sign_compact(payload, key.jwk(), options)?)
+}
+
+/// The steps of [`jws_sign_compact`] after the key import: the header form (ADR 0030 §4), then
+/// the core's `sign_compact` (RFC 7515 §5.1, §7.1). Both key paths run exactly this.
+fn sign_compact(payload: &[u8], key: &Jwk, options: &JwsSignOptions) -> polyjose::Result<String> {
     let protected = protected_header(
         options.protected_header.as_deref(),
         options.protected_b64u.as_deref(),
     )?
     .ok_or(Error::InvalidHeader(NO_PROTECTED_HEADER))?;
-    Ok(polyjose::jws::sign_compact(
-        &protected,
-        payload,
-        &key,
-        &sign_options(options.detached),
-    )?)
+    polyjose::jws::sign_compact(&protected, payload, key, &sign_options(options.detached))
 }
 
 /// Signs `payload` with the platform-held `key` into a JWS Compact Serialization (ADR 0071 §5;
@@ -190,9 +210,38 @@ pub fn jws_verify_compact(
     options: &JwsVerifyOptions,
 ) -> SurfaceResult<JwsVerified> {
     let key = parse_key(key)?;
+    Ok(verify_compact(token, &key, options)?)
+}
+
+/// Verifies the JWS Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+/// RFC 7515 §5.2, §7.1): [`jws_verify_compact`] with the key parsed once.
+///
+/// `options.allowed_algs` is required and is the only thing that decides which algorithms are
+/// accepted, exactly as on the JWK-text path: the key adds none, and `none` is never accepted
+/// (RFC 8725 §3.1, ADR 0007, ADR 0075 §3). A key bound to one `alg` refuses a JWS of another
+/// with `KeyAlgorithmMismatch`.
+///
+/// # Errors
+///
+/// Those of [`jws_verify_compact`] after the key import, in the same order.
+pub fn jws_verify_compact_with_key(
+    token: &str,
+    key: &Key,
+    options: &JwsVerifyOptions,
+) -> SurfaceResult<JwsVerified> {
+    Ok(verify_compact(token, key.jwk(), options)?)
+}
+
+/// The steps of [`jws_verify_compact`] after the key import: the allow-list and limits, then the
+/// core's `verify_compact` (ADR 0026 §2). Both key paths run exactly this.
+fn verify_compact(
+    token: &str,
+    key: &Jwk,
+    options: &JwsVerifyOptions,
+) -> polyjose::Result<JwsVerified> {
     let allowed: Vec<SigningAlg> = algs(&options.allowed_algs);
-    let verified = polyjose::jws::verify_compact(token, &key, &verify_options(&allowed, options)?)?;
-    Ok(verified_from_core(verified)?)
+    let verified = polyjose::jws::verify_compact(token, key, &verify_options(&allowed, options)?)?;
+    verified_from_core(verified)
 }
 
 /// Verifies the flattened or general JWS JSON Serialization `jws` with `key` (ADR 0030 §4;
@@ -218,9 +267,32 @@ pub fn jws_verify_json(
     options: &JwsVerifyOptions,
 ) -> SurfaceResult<JwsVerified> {
     let key = parse_key(key)?;
+    Ok(verify_json(jws, &key, options)?)
+}
+
+/// Verifies the flattened or general JWS JSON Serialization `jws` with the reusable `key`
+/// (ADR 0075 §2; RFC 7515 §5.2, §7.2): [`jws_verify_json`] with the key parsed once.
+///
+/// The allow-list rules of [`jws_verify_compact_with_key`] apply. **The unprotected header is
+/// not integrity-protected**, as for [`jws_verify_json`] (ADR 0049 §2).
+///
+/// # Errors
+///
+/// Those of [`jws_verify_json`] after the key import, in the same order.
+pub fn jws_verify_json_with_key(
+    jws: &str,
+    key: &Key,
+    options: &JwsVerifyOptions,
+) -> SurfaceResult<JwsVerified> {
+    Ok(verify_json(jws, key.jwk(), options)?)
+}
+
+/// The steps of [`jws_verify_json`] after the key import (ADR 0026 §3). Both key paths run
+/// exactly this.
+fn verify_json(jws: &str, key: &Jwk, options: &JwsVerifyOptions) -> polyjose::Result<JwsVerified> {
     let allowed: Vec<SigningAlg> = algs(&options.allowed_algs);
-    let verified = polyjose::jws::verify_json(jws, &key, &verify_options(&allowed, options)?)?;
-    Ok(verified_from_core(verified)?)
+    let verified = polyjose::jws::verify_json(jws, key, &verify_options(&allowed, options)?)?;
+    verified_from_core(verified)
 }
 
 // ------------------------------------------------------------------------------------------------

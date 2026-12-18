@@ -12,10 +12,10 @@ order, from lib.sh's core_codes), in the layout the build writes:
     (`export interface <Name> {`, two-space-indented members, `name?:` optional) sorted by name
     without regard to case, each with a doc comment, and doc comments inside the records. napi-rs
     writes a flag (inventory `= false`, Rust Option<bool>) as `name?: boolean`;
-  - index.d.ts, as tsc writes src/index.ts: one `export declare const` list of the operations (in
-    inventory order, with parameter lists whose commas, parentheses, generics, `=>` and import()
-    strings the mode must split around) and PolyjoseError, then the ERROR_CODES re-export and
-    `export type * from "./facade/api.js";`;
+  - index.d.ts, as tsc writes src/index.ts: one `export declare const` list of the facade's
+    operations and objects, those that exist in mode js (in inventory order, with parameter lists
+    whose commas, parentheses, generics, `=>` and import() strings the mode must split around), and
+    PolyjoseError, then the ERROR_CODES re-export and `export type * from "./facade/api.js";`;
   - facade/error-codes.d.ts: the ERROR_CODES tuple in the core's order (ADR 0030 §5);
   - facade/api.d.ts: present only, as the mode requires it (its names are the js mode's).
 Names come only from the inputs, so the fixture grows with the API and cannot drift from it; that
@@ -34,9 +34,11 @@ def die(message):
 def read_inventory(path):
     """The inventory's ops (in order) and records that exist in node, each a (name, [(field,
     kind)]) pair, where kind is "required", "optional" or "flag" (the format in the inventory's
-    header). An entry marked `only <mode>...` without node, with its fields, is left out, and so are
-    the interfaces and enums, which no JS binding has (ADR 0071 §5)."""
-    ops, records = [], []
+    header), and the names the package re-exports from the facade: the ops and objects that exist
+    in mode js, in order. An entry marked `only <mode>...` without node, with its fields, is left
+    out of the first two, and so are the interfaces and enums, which no JS binding has (ADR 0071
+    §5), and the objects, whose adapter classes the mode does not read."""
+    ops, records, exported = [], [], []
     skipping = False
     with open(path, encoding="utf-8") as f:
         for number, raw in enumerate(f, 1):
@@ -48,9 +50,11 @@ def read_inventory(path):
             if only is not None:
                 words = words[:words.index("only")]
             kind, rest = words[0], " ".join(words[1:])
-            if kind in ("op", "record", "interface", "enum"):
-                skipping = kind in ("interface", "enum") or (only is not None and "node" not in only)
-            if kind in ("method", "case") or skipping:
+            if kind in ("op", "object") and (only is None or "js" in only):
+                exported.append(rest)
+            if kind in ("op", "record", "interface", "enum", "object"):
+                skipping = kind in ("interface", "enum", "object") or (only is not None and "node" not in only)
+            if kind in ("method", "case", "member") or skipping:
                 continue
             if kind == "op":
                 ops.append(rest)
@@ -69,7 +73,7 @@ def read_inventory(path):
                 die("%s:%d: unknown entry %r" % (path, number, kind))
     if not ops or not records:
         die("%s: no operations or no records" % path)
-    return ops, records
+    return ops, records, exported
 
 
 def binding_dts(ops, records):
@@ -112,10 +116,11 @@ def binding_dts(ops, records):
     return "\n".join(out) + "\n"
 
 
-def index_dts(ops):
+def index_dts(exported):
     types = 'import("./facade/types.js")'
-    decls = ["%s: (input: %s.Jwk, options?: %s.Options) => Promise<%s.Result<string, number>>"
-             % (name, types, types, types) for name in ops]
+    decls = [("%s: typeof import(\"./facade/api.js\").%s" % (name, name)) if name[0].isupper() else
+             ("%s: (input: %s.Jwk, options?: %s.Options) => Promise<%s.Result<string, number>>"
+              % (name, types, types, types)) for name in exported]
     decls.append('PolyjoseError: typeof import("./facade/api.js").PolyjoseError')
     return "\n".join([
         "/**",
@@ -158,7 +163,7 @@ def main():
     if len(sys.argv) != 4:
         die("usage: declarations.py <api-inventory.txt> <codes file> <package dir>")
     inventory, codes_file, pkg = sys.argv[1:]
-    ops, records = read_inventory(inventory)
+    ops, records, exported = read_inventory(inventory)
     with open(codes_file, encoding="utf-8") as f:
         codes = [line.strip() for line in f if line.strip()]
     if not codes:
@@ -167,7 +172,7 @@ def main():
     write(os.path.join(pkg, "binding.d.ts"), binding_dts(ops, records))
     write(os.path.join(pkg, "facade", "api.d.ts"), API_DTS)
     write(os.path.join(pkg, "facade", "error-codes.d.ts"), error_codes_dts(codes))
-    write(os.path.join(pkg, "index.d.ts"), index_dts(ops))
+    write(os.path.join(pkg, "index.d.ts"), index_dts(exported))
 
 
 main()
