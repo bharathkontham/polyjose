@@ -311,6 +311,105 @@ check(hs512Mac.length === 64, "an HS512 MAC is 64 octets (RFC 7518 §3.2)");
 const HS512_JWS = `${HS512_PROTECTED}.${HS512_PAYLOAD}.${b64u(hs512Mac)}`;
 
 // ---------------------------------------------------------------------------
+// ML-DSA-44/65/87 (RFC 9964 §5): pure ML-DSA with the empty context. The keys
+// are read from committed vectors, never generated: the RFC 9964 A.1 public
+// keys of jws-rfc9964/ with the all-zeros seed as priv (A.1, Figures 3-5),
+// and the RFC 7515 A.3 P-256 private key as the ES256 co-signer. node:crypto
+// signs ML-DSA hedged (FIPS 204 Algorithm 2 with a fresh rnd), so the
+// node-signed verify entries change on every run; the sign entries are
+// checked by round trip and are reproduced byte for byte.
+// ---------------------------------------------------------------------------
+
+const ML_DSA_SIG_BYTES = { "ML-DSA-44": 2420, "ML-DSA-65": 3309, "ML-DSA-87": 4627 }; // FIPS 204 Table 2
+const ZERO_SEED = b64u(Buffer.alloc(32));
+
+const P256_PRIVATE = committed("jws-rfc7515/a3-es256-compact-sign-roundtrip.json").input.signers[0].key;
+check(
+  P256_PRIVATE.crv === "P-256" && P256_PRIVATE.x === P256_PUBLIC.x && P256_PRIVATE.y === P256_PUBLIC.y && P256_PRIVATE.d,
+  "the RFC 7515 A.3 private key is A.3's public key plus d",
+);
+const p256Key = createPrivateKey({ key: P256_PRIVATE, format: "jwk" });
+const p256Pub = createPublicKey({ key: P256_PUBLIC, format: "jwk" });
+
+const ML_DSA = ["44", "65", "87"].map((set) => {
+  const alg = `ML-DSA-${set}`;
+  const a1 = committed(`jws-rfc9964/a1-ml-dsa-${set}-verify.json`);
+  const pub = a1.input.key;
+  check(pub.kty === "AKP" && pub.alg === alg && !("priv" in pub), `the RFC 9964 A.1 ${alg} public key`);
+  const priv = { ...pub, priv: ZERO_SEED };
+  const key = createPrivateKey({ key: priv, format: "jwk" });
+  const pubKey = createPublicKey({ key: pub, format: "jwk" });
+  check(createPublicKey(key).export({ format: "jwk" }).pub === pub.pub, `the all-zeros seed does not derive the A.1 ${alg} pub`);
+  // The oracle must first verify the RFC 9964 A.1 JWS.
+  const [h, p, s] = a1.input.jws.split(".");
+  check(verify(null, signingInput(h, p), pubKey, Buffer.from(s, "base64url")), `node:crypto does not verify the RFC 9964 A.1 ${alg} JWS`);
+
+  const protectedB64u = b64u(utf8(`{"alg":"${alg}"}`));
+  const payload = b64u(utf8(`Example of ${alg} signing`));
+  const input = signingInput(protectedB64u, payload);
+  const sig = sign(null, input, key);
+  check(sig.length === ML_DSA_SIG_BYTES[alg], `an ${alg} signature is ${ML_DSA_SIG_BYTES[alg]} octets (FIPS 204 Table 2)`);
+  check(verify(null, input, pubKey, sig), `the ${alg} JWS does not verify`);
+  check(!verify(null, input, pubKey, tampered(sig)), `the tampered ${alg} signature verifies`);
+  return { set, alg, pub, priv, key, pubKey, protectedB64u, payload, sig };
+});
+
+// The general JWS of ML-DSA-65 with the RFC 7515 A.3 key as a second, ES256 signer.
+const ML_DSA_65 = ML_DSA[1];
+const ES256_PROTECTED = b64u(utf8('{"alg":"ES256"}'));
+const coSig = sign("sha256", signingInput(ES256_PROTECTED, ML_DSA_65.payload), { key: p256Key, ...p1363 });
+check(coSig.length === 64, "an ES256 signature is 64 octets (RFC 7518 §3.4)");
+check(
+  verify("sha256", signingInput(ES256_PROTECTED, ML_DSA_65.payload), { key: p256Pub, ...p1363 }, coSig),
+  "the ES256 co-signature does not verify",
+);
+const ML_DSA_65_GENERAL = {
+  payload: ML_DSA_65.payload,
+  signatures: [
+    { protected: ML_DSA_65.protectedB64u, signature: b64u(ML_DSA_65.sig) },
+    { protected: ES256_PROTECTED, signature: b64u(coSig) },
+  ],
+};
+
+function mlDsaEntries({ set, alg, pub, priv, protectedB64u, payload, sig }) {
+  const name = `ml-dsa-${set}`;
+  const signer = { protected_b64u: protectedB64u, key: priv };
+  const hedged = `${alg} signing is hedged (FIPS 204 Algorithm 2, RFC 9964 §5), so the output is checked by round trip, not bytes`;
+  const key = `the RFC 9964 A.1 ${alg} private key (all-zeros seed)`;
+  return {
+    [`${name}-compact-sign-roundtrip.json`]: vector(
+      `${alg} (RFC 9964 §5) compact sign with ${key} over header {"alg":"${alg}"}, then verify with its A.1 public key: ${hedged}`,
+      "jws.sign",
+      { serialization: "compact", payload_b64u: payload, detached: false, signers: [signer] },
+      { ok: true, verify_with: { key: pub, allowed_algs: [alg] } },
+    ),
+    [`${name}-flattened-sign-roundtrip.json`]: vector(
+      `${alg} (RFC 9964 §5) flattened JSON sign (RFC 7515 §7.2.2) with ${key}, then verify with its A.1 public key: ${hedged}`,
+      "jws.sign",
+      { serialization: "flattened", payload_b64u: payload, detached: false, signers: [signer] },
+      { ok: true, verify_with: { key: pub, allowed_algs: [alg] } },
+    ),
+    [`${name}-es256-general-sign-roundtrip.json`]: vector(
+      `General JSON sign (RFC 7515 §7.2.1) with two signers, ${key} under {"alg":"${alg}"} and the RFC 7515 A.3 P-256 private key under {"alg":"ES256"}, then verify with the A.1 ${alg} public key, which verifies the first signature (ADR 0026 §3): ${alg} and ECDSA are both randomized, so the output is checked by round trip, not bytes`,
+      "jws.sign",
+      {
+        serialization: "general",
+        payload_b64u: payload,
+        detached: false,
+        signers: [signer, { protected_b64u: ES256_PROTECTED, key: P256_PRIVATE }],
+      },
+      { ok: true, verify_with: { key: pub, allowed_algs: [alg, "ES256"] } },
+    ),
+    [`${name}-flattened-verify.json`]: vector(
+      `${alg} (RFC 9964 §5) flattened JSON verify (RFC 7515 §7.2.2) of a node:crypto signature by ${key}, with its A.1 public key and allow-list ["${alg}"]`,
+      "jws.verify",
+      { jws: { payload, protected: protectedB64u, signature: b64u(sig) }, key: pub, allowed_algs: [alg] },
+      verified(payload, alg),
+    ),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The vectors, one per file (conformance/README.md).
 // ---------------------------------------------------------------------------
 
@@ -410,6 +509,19 @@ const vectors = {
     "jws.verify",
     { jws: `${HS512_PROTECTED}.${HS512_PAYLOAD}.${b64u(tampered(hs512Mac))}`, key: HS512_KEY, allowed_algs: ["HS512"] },
     { ok: false, error: "InvalidSignature" },
+  ),
+  ...Object.assign({}, ...ML_DSA.map(mlDsaEntries)),
+  "ml-dsa-65-es256-general-verify-ml-dsa-key.json": vector(
+    'General JSON verify (RFC 7515 §7.2.1) of a node:crypto JWS with two signatures, ML-DSA-65 by the RFC 9964 A.1 ML-DSA-65 private key, then ES256 by the RFC 7515 A.3 P-256 key, with the A.1 ML-DSA-65 public key and allow-list ["ML-DSA-65", "ES256"]: the first signature verifies, index 0 (ADR 0026 §3)',
+    "jws.verify",
+    { jws: ML_DSA_65_GENERAL, key: ML_DSA_65.pub, allowed_algs: ["ML-DSA-65", "ES256"] },
+    { ok: true, payload_b64u: ML_DSA_65.payload, alg: "ML-DSA-65", signature_index: 0 },
+  ),
+  "ml-dsa-65-es256-general-verify-es256-key.json": vector(
+    'The general JWS of ml-dsa-65-es256-general-verify-ml-dsa-key.json verified with the RFC 7515 A.3 P-256 public key and allow-list ["ML-DSA-65", "ES256"]: the P-256 key does not serve the ML-DSA-65 signature (RFC 9964 §5), and the ES256 one verifies, index 1 (ADR 0026 §3)',
+    "jws.verify",
+    { jws: ML_DSA_65_GENERAL, key: P256_PUBLIC, allowed_algs: ["ML-DSA-65", "ES256"] },
+    { ok: true, payload_b64u: ML_DSA_65.payload, alg: "ES256", signature_index: 1 },
   ),
 };
 

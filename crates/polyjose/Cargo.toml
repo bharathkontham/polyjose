@@ -68,3 +68,8 @@ pkcs8.workspace = true
 sec1.workspace = true
 pkcs1.workspace = true
 pem-rfc7468.workspace = true
+# Differential oracle for ML-DSA (ADR 0077 §5, ADR 0016 §5): an independent FIPS 204
+# implementation checks polyjose's keys and signatures seed for seed (tests/mldsa_differential.rs).
+# Dev-only and exact (ADR 0079 §6 keeps dev-dependency pins); never shipped, so check-deps.sh
+# never sees it. Default features off; only the three parameter sets.
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }

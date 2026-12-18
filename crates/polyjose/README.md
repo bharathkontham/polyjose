@@ -1,7 +1,8 @@
 # polyjose
 
 JSON Object Signing and Encryption in pure Rust: JWS, JWE, JWK, JWA and JWT (RFC 7515 to 7519),
-built from RustCrypto and dalek primitives, with no OpenSSL, `ring` or `aws-lc`. Verify and decrypt
+with ML-DSA post-quantum signatures (RFC 9964), built from RustCrypto and dalek primitives, with no
+OpenSSL, `ring` or `aws-lc`. Verify and decrypt
 always take an explicit algorithm allow-list, `none` is never accepted, and secrets are zeroized
 when dropped (RFC 8725).
 

@@ -21,13 +21,13 @@ Each platform name links to its get-started page on [polyjose.dev](https://polyj
 
 ## Principles
 - **Pure Rust crypto.** No OpenSSL, `ring` or `aws-lc`; `cargo deny` enforces it ([deny.toml](https://github.com/bharathkontham/polyjose/blob/main/deny.toml)). With a platform-held key (`PlatformKey` on Kotlin and Swift, such as a Secure Enclave or Android Keystore key), the operating system's key service performs the one private-key operation, and polyjose checks its result and does every other step in pure Rust.
-- **RFC-compliant.** Covers RFCs 7515–7520, 7638, 7797, 8037, 8725, 8812 and 9864, tested against the RFCs' own test vectors.
+- **RFC-compliant.** Covers RFCs 7515–7520, 7638, 7797, 8037, 8725, 8812, 9864 and 9964 (ML-DSA-44, ML-DSA-65 and ML-DSA-87 post-quantum signatures with `AKP` keys), tested against the RFCs' own test vectors, and against Wycheproof and NIST ACVP vectors where they exist.
 - **Misuse-resistant.** Verify and decrypt require an explicit algorithm allow-list, `none` is never accepted, and secrets are zeroized. Reading a token without verifying it is possible only through the `_unverified` decode utilities, which return their own result types, never a verified one.
-- **One behaviour everywhere.** Every binding runs the same conformance vectors ([conformance/](https://github.com/bharathkontham/polyjose/tree/main/conformance)).
+- **One behaviour everywhere.** Every binding runs the same conformance vectors ([conformance/](https://github.com/bharathkontham/polyjose/tree/main/conformance)), ML-DSA and `AKP` keys included.
 
 ## Built on
 polyjose writes no cryptographic primitives of its own. It composes pure-Rust primitives into JOSE, with no OpenSSL, `ring` or `aws-lc`:
-- **[RustCrypto](https://github.com/RustCrypto):** `sha2`, `hmac`, `aes`, `aes-gcm`, `aes-kw`, `cbc`, `pbkdf2`, `p256`, `p384`, `p521`, `k256`, `rsa` and `zeroize`
+- **[RustCrypto](https://github.com/RustCrypto):** `sha2`, `hmac`, `aes`, `aes-gcm`, `aes-kw`, `cbc`, `pbkdf2`, `p256`, `p384`, `p521`, `k256`, `rsa`, `ml-dsa` and `zeroize`
 - **[dalek-cryptography](https://github.com/dalek-cryptography):** `ed25519-dalek`, `x25519-dalek` and `subtle`
 - **[rust-random](https://github.com/rust-random):** `getrandom`, the operating system's random number generator
 

@@ -2456,6 +2456,44 @@
         "ok": false,
         "error": "KeyAlgorithmMismatch"
       }
+    },
+    {
+      "file": "keyset-ml-dsa-65-not-in-allow-list",
+      "source": "RFC 8725 §3.1; ADR 0026 §2; ADR 0078 §1",
+      "description": "An ML-DSA-65 token verified against a mixed set of P-256, ML-DSA-44 and ML-DSA-65 public keys (RFC 7517 §5) with allow-list [ES256]: the ML-DSA algorithms verify only when the allow-list names them, and the header alg alone is never trusted: AlgorithmNotAllowed",
+      "operation": "jwt.validate",
+      "input": {
+        "token": "$token",
+        "now": 1700000000,
+        "allowed_algs": [
+          "ES256"
+        ],
+        "jwks": {
+          "keys": [
+            {
+              "$public": "p256"
+            },
+            {
+              "$public": "ml-dsa-44"
+            },
+            {
+              "$public": "ml-dsa-65"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "ok": false,
+        "error": "AlgorithmNotAllowed"
+      },
+      "jws": {
+        "header": {
+          "alg": "ML-DSA-65",
+          "typ": "JWT"
+        },
+        "payload": "{\"iss\":\"https://issuer.example\",\"exp\":1700000600}",
+        "key": "ml-dsa-65"
+      }
     }
   ]
 }

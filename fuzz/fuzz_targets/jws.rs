@@ -40,6 +40,9 @@ const ALLOWED: &[S] = &[
     S::ES256K,
     S::EdDSA,
     S::Ed25519,
+    S::MlDsa44,
+    S::MlDsa65,
+    S::MlDsa87,
 ];
 
 /// The signers of mode 2: an algorithm and the private key for it.
@@ -52,6 +55,7 @@ const SIGNERS: &[(S, &str)] = &[
     (S::ES256K, fx::K256),
     (S::EdDSA, fx::ED25519),
     (S::Ed25519, fx::ED25519),
+    (S::MlDsa44, fx::AKP44_A1),
 ];
 
 fn check(r: polyjose::Result<Verified>, allowed: &[S]) -> Option<Verified> {

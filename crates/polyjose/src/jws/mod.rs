@@ -137,6 +137,8 @@ mod eddsa;
 mod hmac;
 mod json;
 mod mldsa;
+#[cfg(test)]
+mod mldsa_wycheproof;
 mod process;
 mod rsa;
 #[cfg(test)]

@@ -13,7 +13,9 @@
 //! core's tables would therefore show up as a disagreement, not be hidden
 //! by it.
 //!
-//! Properties (each ≤ 1,000 cases, pipeline rule 8, ADR 0009):
+//! Properties (each proptest block ≤ 1,000 cases, pipeline rule 8,
+//! ADR 0009; the deterministic generator-reach tests, which check coverage
+//! rather than a property, draw [`REACH_DRAWS`] = 2,000 cases each):
 //!
 //! 1. **Soundness:** every `(i, k)` from `matching` satisfies the oracle,
 //!    and `k` is `keys()[i]`.
