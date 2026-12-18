@@ -1326,6 +1326,35 @@ fn ml_dsa() {
     r.finish();
 }
 
+/// Positive control for [`ml_dsa`] (0036 T03): its scan must see each form it looks for. A copy of
+/// the seed (raw and base64url) and, in Node, of rho' and K, is deliberately kept on the heap
+/// inside a measured call, and the scan must report every one of them as a new copy. If the forms
+/// or the derivation of rho' and K were wrong, [`ml_dsa`] would pass without looking.
+#[wasm_bindgen_test]
+fn ml_dsa_scan_sees_a_retained_copy() {
+    let _report = Report::new();
+    for alg in ML_DSA_ALGS {
+        let key = MlDsaKey::new(alg);
+        let secrets = key.with(&[]);
+        let (m, ()) = measure(|| {
+            for secret in &secrets {
+                let kept: &'static mut [u8] = Box::leak(secret.bytes.to_vec().into_boxed_slice());
+                core::hint::black_box(&kept);
+            }
+        });
+        for secret in &secrets {
+            let before = find(&m.before, secret);
+            let after = find(&m.after, secret);
+            let added = after.full.difference(&before.full).count();
+            assert!(
+                added >= 1,
+                "{alg}: the scan did not see a retained copy of {}",
+                secret.name
+            );
+        }
+    }
+}
+
 /// The unverified JWS decode (ADR 0069 §5): the payload is secret like every JWS payload, so the
 /// token (which embeds it as base64url) and the decoded octets leave no copy, and the result's
 /// `Uint8Array` is copied from the surface's wiping buffer (ADR 0030 §7.2). The signing call is
