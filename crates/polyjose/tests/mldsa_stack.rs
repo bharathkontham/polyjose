@@ -8,14 +8,17 @@
 //! it with
 //! `cargo test --release --locked -p polyjose --test mldsa_stack -- --nocapture`.
 //!
-//! **How much stack.** In a release build ML-DSA-87 needs about 310 KiB:
-//! key generation and private-key import reach 306–310 KiB below the
-//! caller, measured by painting the stack. The smallest passing thread
-//! size this test prints, 292 KiB for ML-DSA-87, is the size requested
-//! from the OS, which rounds it up (macOS) and puts the thread's own
-//! frames above it, so it is lower than the real depth. Debug builds keep
-//! the operations' locals unoptimized and wipe more stack after each
-//! secret-handling step: ML-DSA-87 reaches just over 500 KiB, so a debug
+//! **How much stack.** In a release build ML-DSA-87 needs about 345 KiB:
+//! key generation and private-key import reach 337–341 KiB below the
+//! caller, measured by painting the stack (2026-12-18; aarch64-apple-darwin
+//! with LTO and wasm32 at opt-level `z`), most of it the wipe after the key
+//! is built. The smallest passing thread size this test prints, 324 KiB for
+//! ML-DSA-87 (164 and 228 KiB for ML-DSA-44 and ML-DSA-65), is the size
+//! requested from the OS, which rounds it up (macOS) and puts the thread's
+//! own frames above it, so it is lower than the real depth. Debug builds
+//! keep the operations' locals unoptimized and wipe more stack after each
+//! secret-handling step: ML-DSA-87 reaches about 540 KiB (smallest passing
+//! thread 532 KiB; 308 and 404 KiB for ML-DSA-44 and ML-DSA-65), so a debug
 //! build needs a larger thread than 512 KiB. Debug runs print their minima
 //! and must pass on Rust's default 2 MiB test-thread stack. The per
 //! operation figures are on `jwk::AkpKey`.
