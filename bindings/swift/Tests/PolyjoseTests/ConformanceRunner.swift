@@ -310,12 +310,19 @@ private func at(_ text: JSONText, _ path: [PathStep]) throws -> String {
 // MARK: - Operations
 
 /// The members a generated private key has (RFC 7518 §6.2.1-§6.2.2, RFC 8037 §2, RFC 7518
-/// §6.4.1), plus `alg`.
+/// §6.4.1), plus `alg`; for AKP, `kty`, `alg`, `pub` and `priv` (RFC 9964 §3-§4). Sorted.
 private let generatedMembers: [String: [String]] = [
     "EC": ["alg", "crv", "d", "kty", "x", "y"],
     "OKP": ["alg", "crv", "d", "kty", "x"],
     "oct": ["alg", "k", "kty"],
+    "AKP": ["alg", "kty", "priv", "pub"],
 ]
+
+/// The octet length of an AKP `pub` per parameter set (FIPS 204 Table 2; RFC 9964 §3).
+private let akpPubOctets: [String: Int] = ["ML-DSA-44": 1312, "ML-DSA-65": 1952, "ML-DSA-87": 2592]
+
+/// The octet length of an AKP `priv`, the ML-DSA seed (RFC 9964 §4).
+private let akpPrivOctets = 32
 
 /// ``generatedMembers`` of a key bound to no algorithm (`jwkGenerateOct`, `Ec`, `Okp`): no `alg`.
 private let unboundMembers: [String: [String]] = [
@@ -658,11 +665,18 @@ extension ConformanceRunner {
     private func generatedShape(_ jwkText: String, _ members: [String: [String]]) throws -> JSONValue {
         let jwk = try parseOutput(jwkText, "the generated JWK")
         let kty = jwk["kty"]?.stringValue ?? ""
-        guard kty == "oct" || jwk.has("d") else { throw HarnessError("generate_for returned a public key") }
+        let isPrivate: Bool
+        switch kty {
+        case "oct": isPrivate = true
+        case "AKP": isPrivate = jwk.has("priv")
+        default: isPrivate = jwk.has("d")
+        }
+        guard isPrivate else { throw HarnessError("generate_for returned a public key") }
         let names = (jwk.objectMembers ?? []).map(\.0).sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
         guard let expected = members[kty], names == expected else {
             throw HarnessError("generate_for returned a JWK with members \(names)")
         }
+        if kty == "AKP" { try checkAkpLengths(jwk) }
         let again = try check("the generated JWK does not import") { try jwkParse(jwk: jwkText) }
         guard JSONValue.equal(try parseOutput(again, "the re-imported JWK"), jwk) else {
             throw HarnessError("the generated JWK imports as a different key")
@@ -675,6 +689,19 @@ extension ConformanceRunner {
             shape.append(("k_octets", .number(Double(try decode(jwk["k"], "the generated k").count))))
         }
         return .object(shape)
+    }
+
+    /// Rust `check_akp_lengths`: what an AKP shape cannot say, the octet lengths of `pub` for the
+    /// key's `alg` (FIPS 204 Table 2; RFC 9964 §3) and of `priv`, the seed (RFC 9964 §4).
+    private func checkAkpLengths(_ jwk: JSONValue) throws {
+        guard let alg = jwk["alg"]?.stringValue, let pubOctets = akpPubOctets[alg] else {
+            throw HarnessError("generate_for returned an AKP key with an unexpected alg")
+        }
+        guard try decode(jwk["pub"], "the generated pub").count == pubOctets,
+            try decode(jwk["priv"], "the generated priv").count == akpPrivOctets
+        else {
+            throw HarnessError("generate_for returned an AKP key with a wrong pub or priv length")
+        }
     }
 
     /// Runs the expectation's `use_with` round trip on the generated key, if it has one, and
