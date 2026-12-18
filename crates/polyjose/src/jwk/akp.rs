@@ -164,6 +164,12 @@ pub(crate) const SEED_LEN: usize = 32;
 /// `debug_assertions`) run unoptimized code and take larger wipes, so they
 /// need more than the 512 KiB default of Apple's secondary threads.
 ///
+/// The wipe sizes are measured for the prebuilt packages' build profile
+/// (release with LTO and one codegen unit, opt-level `z` for wasm32): a
+/// build from source with Cargo's default release profile has smaller
+/// margins, and one at `opt-level = 1` is not covered (see the `wipe`
+/// module's source).
+///
 /// **Untrusted input.** A JWK, or a JWK Set member, that carries `priv`
 /// is expanded, and the stack wiped, before its derived public key is
 /// compared with `pub` (RFC 9964 §7.4), so a forged or mismatched private
@@ -344,9 +350,25 @@ struct AkpPrivate {
 /// assertions on takes the large unoptimized wipes, and a build at
 /// opt-level 0 with debug assertions off takes the optimized ones, which
 /// do not cover its deeper frames, so it may leave secret temporaries on
-/// the stack. Each wipe reaches a third or more deeper than the step it
-/// follows, so the free stack each operation needs, listed on [`AkpKey`],
+/// the stack. The free stack each operation needs, listed on [`AkpKey`],
 /// is set by the wipes.
+///
+/// **Which builds the margins hold for.** The margins are measured for the
+/// prebuilt packages' build profile: release with `lto = true` and
+/// `codegen-units = 1` (the workspace `Cargo.toml`), and opt-level `z` for
+/// the `.wasm`. An independent re-measurement of that profile (2026-12-18)
+/// found every wipe at least 31% deeper than its step in the six native
+/// libraries, from the static worst-case depth of each step's call tree in
+/// their disassembly, and at least 51% in the `.wasm`, from the static
+/// worst-case shadow-stack depth of the optimized module. Other profiles
+/// leave less: Cargo's default release profile (no LTO, 16 codegen units)
+/// leaves 21–33% on aarch64-apple-darwin (painted, as above), and about 8%
+/// for ML-DSA-65 key building on x86_64 (static worst case); a build at
+/// `opt-level = 1` is not covered, as key building there reaches 3–6 KiB
+/// below its wipe. No secret was found on the stack after any operation in
+/// any of these profiles. `scripts/check-mldsa-stack-depth.sh` fails a
+/// release when a step's static depth in a shipped native library exceeds
+/// 75% of its wipe.
 mod wipe {
     /// KiB to words.
     const fn words(kib: usize) -> usize {
