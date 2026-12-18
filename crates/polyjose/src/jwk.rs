@@ -842,21 +842,26 @@ pub struct EcKey {
 ///
 /// # Secrets (best-effort)
 ///
-/// The wipe covers `WIPE_WORDS` 8-octet words below the caller's frame:
-/// by default [`DEAD_STACK_WIPE`] bytes, which hold the temporaries of an
-/// EC or Ed25519 key's moves above with a wide margin. An ML-DSA expanded
-/// key is built from far deeper frames, so its boxes name a larger wipe
-/// (`akp::wipe`). The WASM memory test (`bindings/wasm/tests/memory.rs`,
+/// The wipe covers `WIPE_WORDS` 8-octet words below the caller's frame
+/// after building, and `CLONE_WORDS` after cloning: by default
+/// [`DEAD_STACK_WIPE`] bytes each, which hold the temporaries of an EC or
+/// Ed25519 key's moves above with a wide margin. An ML-DSA expanded key is
+/// built from far deeper frames, and its clone copies 24–47 KB, so its
+/// boxes name larger wipes, each measured for its own step (`akp::wipe`). The WASM memory test (`bindings/wasm/tests/memory.rs`,
 /// ADR 0030 §7) checks that no copy is left in its dev profile and at the
 /// shipped opt-level, before wasm-opt. Rust promises
 /// nothing about stack layout, so this is best-effort, as the wiping of
 /// upstream temporaries is everywhere else in polyjose.
-struct SecretBox<T, const WIPE_WORDS: usize = { DEAD_STACK_WIPE / 8 }>(Box<T>);
+struct SecretBox<
+    T,
+    const WIPE_WORDS: usize = { DEAD_STACK_WIPE / 8 },
+    const CLONE_WORDS: usize = { DEAD_STACK_WIPE / 8 },
+>(Box<T>);
 
-impl<T, const WIPE_WORDS: usize> SecretBox<T, WIPE_WORDS> {
+impl<T, const WIPE_WORDS: usize, const CLONE_WORDS: usize> SecretBox<T, WIPE_WORDS, CLONE_WORDS> {
     /// Boxes what `build` returns, if anything, then wipes the dead stack
     /// that building it used (see [`SecretBox`]).
-    fn new(build: impl FnOnce() -> Option<T>) -> Option<SecretBox<T, WIPE_WORDS>> {
+    fn new(build: impl FnOnce() -> Option<T>) -> Option<Self> {
         let boxed = boxed(build);
         wipe_stack::<WIPE_WORDS>();
         boxed.map(SecretBox)
@@ -866,24 +871,29 @@ impl<T, const WIPE_WORDS: usize> SecretBox<T, WIPE_WORDS> {
     /// (an ML-DSA expanded key, 24–47 KB): `build` boxes it as soon as the
     /// primitive returns it, so no `Option<T>` or `Box::new` argument adds
     /// a further stack copy, then the dead stack is wiped as by `new`.
-    fn new_boxed(build: impl FnOnce() -> Option<Box<T>>) -> Option<SecretBox<T, WIPE_WORDS>> {
+    fn new_boxed(build: impl FnOnce() -> Option<Box<T>>) -> Option<Self> {
         let boxed = in_own_frame(build);
         wipe_stack::<WIPE_WORDS>();
         boxed.map(SecretBox)
     }
 }
 
-impl<T: Clone, const WIPE_WORDS: usize> Clone for SecretBox<T, WIPE_WORDS> {
+impl<T: Clone, const WIPE_WORDS: usize, const CLONE_WORDS: usize> Clone
+    for SecretBox<T, WIPE_WORDS, CLONE_WORDS>
+{
     /// A second box with a clone of the key, made like [`SecretBox::new`]:
-    /// the by-value clone's temporaries are wiped.
-    fn clone(&self) -> SecretBox<T, WIPE_WORDS> {
+    /// the by-value clone's temporaries are wiped, `CLONE_WORDS` words of
+    /// them.
+    fn clone(&self) -> Self {
         let boxed = cloned(&*self.0);
-        wipe_stack::<WIPE_WORDS>();
+        wipe_stack::<CLONE_WORDS>();
         SecretBox(boxed)
     }
 }
 
-impl<T, const WIPE_WORDS: usize> core::ops::Deref for SecretBox<T, WIPE_WORDS> {
+impl<T, const WIPE_WORDS: usize, const CLONE_WORDS: usize> core::ops::Deref
+    for SecretBox<T, WIPE_WORDS, CLONE_WORDS>
+{
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -892,7 +902,10 @@ impl<T, const WIPE_WORDS: usize> core::ops::Deref for SecretBox<T, WIPE_WORDS> {
 }
 
 /// The boxed value wipes its secret on drop (its own `Drop`).
-impl<T: ZeroizeOnDrop, const WIPE_WORDS: usize> ZeroizeOnDrop for SecretBox<T, WIPE_WORDS> {}
+impl<T: ZeroizeOnDrop, const WIPE_WORDS: usize, const CLONE_WORDS: usize> ZeroizeOnDrop
+    for SecretBox<T, WIPE_WORDS, CLONE_WORDS>
+{
+}
 
 /// Every variant's curve crate `SigningKey` wipes its scalar on drop
 /// (`ecdsa` 0.17.1 `impl Drop for SigningKey`).

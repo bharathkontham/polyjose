@@ -135,7 +135,7 @@ fn rfc9964_a1_jws_verify_with_the_printed_public_keys() {
     }
 }
 
-/// PRD 0011 acceptance 1: outside the allow-list the A.1 JWS is
+/// RFC 8725 §3.1: outside the allow-list the A.1 JWS is
 /// `AlgorithmNotAllowed`; with one signature bit flipped it is
 /// `InvalidSignature`.
 #[test]
@@ -186,7 +186,7 @@ fn rfc9964_a1_jws_need_the_allow_list_and_an_intact_signature() {
     }
 }
 
-/// RFC 9964 Appendix A.1, PRD 0011 acceptance 2: with a fixed RNG of 32
+/// RFC 9964 Appendix A.1: with a fixed RNG of 32
 /// zero octets (the FIPS 204 deterministic variant, through the hedged code
 /// path; ADR 0078 §5), signing each A.1 signing input with the all-zeros
 /// seed reproduces the printed signature, and so the JWS, byte for byte.
@@ -441,8 +441,8 @@ fn claims() -> Claims {
     c
 }
 
-/// RFC 7519 §7.1–§7.2 with ML-DSA (PRD 0011 R2): one key, and a mixed JWK
-/// Set (RFC 7517 §5; owner decision 2026-12-18) whose AKP member is found
+/// RFC 7519 §7.1–§7.2 with ML-DSA (RFC 9964 §5): one key, and a mixed JWK
+/// Set (RFC 7517 §5) whose AKP member is found
 /// by `alg` and reported by `key_index` (ADR 0029 §4).
 #[test]
 fn jwt_signs_and_verifies_with_one_key_and_with_a_mixed_set() {

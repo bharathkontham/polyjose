@@ -2,9 +2,9 @@ import Foundation
 import Polyjose
 import XCTest
 
-/// ML-DSA (RFC 9964) through the generated Swift (feature 0036 T04; PRD 0011 R9, R13; ADR 0078
-/// §8): the existing algorithm-agnostic operations carry `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87`
-/// with AKP keys, with no binding change. Runs on macOS (`swift test`) and on the iOS Simulator
+/// ML-DSA (RFC 9964) through the generated Swift (ADR 0078 §8): the existing algorithm-agnostic
+/// operations carry `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` with AKP keys, with no binding
+/// change. Runs on macOS (`swift test`) and on the iOS Simulator
 /// (bindings/swift/scripts/test-simulators.sh), both against the XCFramework's release-built
 /// static library. The redaction cases are in ``SecurityTests`` and ``RedactionTests``.
 final class MlDsaTests: XCTestCase {
@@ -79,7 +79,7 @@ final class MlDsaTests: XCTestCase {
         }
     }
 
-    /// PRD 0011 R13: ML-DSA-87, the largest parameter set, generates, signs and verifies on a
+    /// ML-DSA-87, the largest parameter set, generates, signs and verifies on a
     /// `Thread` whose `stackSize` is 512 KiB, the default of Apple's secondary threads. A crash here
     /// is a blocking finding, never a skip.
     func testMlDsa87OnA512KiBThread() throws {
@@ -100,7 +100,7 @@ final class MlDsaTests: XCTestCase {
         XCTAssertNil(outcome.failure)
     }
 
-    /// PRD 0011 R13: the same inside a Swift `Task`, on the cooperative pool's threads.
+    /// The same inside a Swift `Task`, on the cooperative pool's threads.
     func testMlDsa87InASwiftTask() async throws {
         let stack = try await Task.detached { () throws -> Int in
             let stack = pthread_get_stacksize_np(pthread_self())
@@ -133,7 +133,7 @@ private let mlDsaPubOctets = ["ML-DSA-44": 1312, "ML-DSA-65": 1952, "ML-DSA-87":
 private let mlDsaPayload = Data("polyjose ML-DSA".utf8)
 private let mlDsaClaims = #"{"sub":"mldsa","exp":4000000000}"#
 private let mlDsaNow: Int64 = 2_000_000_000
-/// The default stack of Apple's secondary threads (PRD 0011 R13).
+/// The default stack of Apple's secondary threads.
 private let mlDsaSmallStack = 512 * 1024
 /// `pthread_get_stacksize_np` reports a little more than the requested size (536,576 bytes for a
 /// 512 KiB `Thread` and for the cooperative pool on macOS 27, measured): one 16 KiB page of slack.

@@ -92,7 +92,7 @@ final class SecurityTests: XCTestCase {
         }
     }
 
-    /// ADR 0030 §5, ADR 0065, ADR 0078 §6 (feature 0036 T04): an AKP private key's `priv` (RFC
+    /// ADR 0030 §5, ADR 0065, ADR 0078 §6: an AKP private key's `priv` (RFC
     /// 9964 §4) never shows in an error's string forms, its `description`, its `Mirror` or `dump`.
     /// - A marked `priv` (43 base64url characters, 32 octets) that does not derive the key's `pub`
     ///   (`InvalidKey`) through every operation that takes a key.

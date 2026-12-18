@@ -1,5 +1,5 @@
 /**
- * The package's ML-DSA checks (RFC 9964; feature 0036 T03, PRD 0011 R9), shared by every runtime
+ * The package's ML-DSA checks (RFC 9964), shared by every runtime
  * under test like `security-checks.ts`: `ml-dsa.test.ts` runs them in Node (wasm-pkg-node), and
  * {@link securityReport} adds them to the report of the Chrome page (wasm-pkg-chrome) and the
  * worker (wasm-pkg-workerd). No Node imports: it runs in browsers and workerd, on the default

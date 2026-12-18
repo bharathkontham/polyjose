@@ -187,7 +187,7 @@ final class RedactionTests: XCTestCase {
         XCTAssertTrue(dumped.contains("- recipientIndex: 2\n"), dumped)
     }
 
-    /// A `JwsSigner` holding a private AKP JWK (RFC 9964 §4; ADR 0078 §6, feature 0036 T04) whose
+    /// A `JwsSigner` holding a private AKP JWK (RFC 9964 §4; ADR 0078 §6) whose
     /// `priv` is the marker: no printing path and no `Mirror` child shows it.
     func testJwsSignerWithAkpKeyIsRedacted() {
         let akp = #"{"kty":"AKP","alg":"ML-DSA-44","pub":"AAAA","priv":"\#(Self.marker)"}"#

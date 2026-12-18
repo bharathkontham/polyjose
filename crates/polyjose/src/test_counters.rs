@@ -259,6 +259,31 @@ pub(crate) mod jws_family_signs {
     }
 }
 
+/// ML-DSA seed expansions (FIPS 204 Algorithm 6, ML-DSA.KeyGen_internal)
+/// that build the expanded signing key of a private AKP key, in
+/// `jwk/akp.rs`: ticked once per expansion, so a test can show that import
+/// expands the seed once and that signing and cloning never expand it
+/// again (ADR 0078 §6).
+pub(crate) mod ml_dsa_expansions {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn tick() {
+        COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    /// Runs `f` and returns its result with the number of ticks on this
+    /// thread while it ran.
+    pub(crate) fn count<R>(f: impl FnOnce() -> R) -> (R, u64) {
+        let before = COUNT.with(Cell::get);
+        let result = f();
+        (result, COUNT.with(Cell::get) - before)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,29 +317,5 @@ mod tests {
         assert_eq!(ecdh_agreements::count(ecdh_agreements::tick).1, 1);
         assert_eq!(inflate_calls::count(inflate_calls::tick).1, 1);
         assert_eq!(inflate_calls::count(ecdh_agreements::tick).1, 0);
-    }
-}
-
-/// ML-DSA seed expansions (FIPS 204 Algorithm 6) that build a private AKP
-/// key's signing key (`jwk/akp.rs`, feature 0036): ticked once per
-/// expansion, so a test can show that import expands once and signing never
-/// again (ADR 0078 §6).
-pub(crate) mod ml_dsa_expansions {
-    use core::cell::Cell;
-
-    std::thread_local! {
-        static COUNT: Cell<u64> = const { Cell::new(0) };
-    }
-
-    pub(crate) fn tick() {
-        COUNT.with(|c| c.set(c.get().saturating_add(1)));
-    }
-
-    /// Runs `f` and returns its result with the number of ticks on this
-    /// thread while it ran.
-    pub(crate) fn count<R>(f: impl FnOnce() -> R) -> (R, u64) {
-        let before = COUNT.with(Cell::get);
-        let result = f();
-        (result, COUNT.with(Cell::get) - before)
     }
 }

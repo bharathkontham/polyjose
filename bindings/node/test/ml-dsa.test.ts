@@ -1,4 +1,4 @@
-// ML-DSA through @polyjose/node (RFC 9964; feature 0036 T03, PRD 0011 R9), run with `node --test`
+// ML-DSA through @polyjose/node (RFC 9964), run with `node --test`
 // against the compiled package (ADR 0047). The surface is algorithm-agnostic (ADR 0078 §8), so these
 // are the existing exports with the three new `alg` names:
 //   - for each of ML-DSA-44/65/87: jwkGenerateForAlg -> jwsSignCompact -> jwsVerifyCompact with the

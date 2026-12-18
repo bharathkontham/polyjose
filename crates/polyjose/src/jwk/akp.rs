@@ -108,6 +108,38 @@ pub(crate) const SEED_LEN: usize = 32;
 /// The seed is held in a buffer that is wiped on drop, the expanded key is
 /// wiped on drop by the crate's `zeroize` feature (ADR 0077 §1), and
 /// `Debug` prints `"<redacted>"` instead of either.
+///
+/// # Stack
+///
+/// The `ml-dsa` crate builds the expanded key and signs with stack
+/// temporaries of up to tens of kilobytes, and polyjose overwrites the
+/// stack each such step used as soon as it returns, so that no copy of the
+/// secret is left there (best-effort; see the `wipe` sizes in this
+/// module's source). These steps need this much free stack below the
+/// caller, measured on aarch64-apple-darwin (the real depth reached, not a
+/// requested thread size; wasm32 needs about the same), for ML-DSA-44 /
+/// ML-DSA-65 / ML-DSA-87:
+///
+/// | Operation | Release build | Debug build |
+/// |---|---|---|
+/// | Private-key import (a JWK, or a JWK Set member, with `priv`) | 165 / 230 / 310 KiB | 285 / 395 / 510 KiB |
+/// | Key generation (`keys::generate_for`) | 165 / 230 / 310 KiB | 285 / 395 / 510 KiB |
+/// | Cloning a private key (`Clone` of [`Jwk`](super::Jwk), [`KeyMaterial`](super::KeyMaterial) or `AkpKey`) | 65 / 100 / 130 KiB | 115 / 145 / 195 KiB |
+/// | Signing (JWS, JWT) | 130 / 140 / 185 KiB | 220 / 300 / 380 KiB |
+/// | Verification | 100 / 115 / 135 KiB | 110 / 145 / 185 KiB |
+///
+/// Verification and public keys hold no secret, so they wipe nothing:
+/// importing a public key needs a few KiB, and verification only what the
+/// crate's own computation uses. Debug builds (with `debug_assertions`)
+/// run unoptimized code and take larger wipes, so they need more than the
+/// 512 KiB default of Apple's secondary threads.
+///
+/// **Untrusted input.** A JWK, or a JWK Set member, that carries `priv`
+/// is expanded, and the stack wiped, before its derived public key is
+/// compared with `pub` (RFC 9964 §7.4), so a forged or mismatched private
+/// key costs the full private-key import above before it is rejected (or
+/// skipped in a set). Do not parse JWK or JWK Set input from an untrusted
+/// source on a thread with less free stack than that.
 #[derive(Clone)]
 pub struct AkpKey {
     alg: AkpAlg,
@@ -129,30 +161,43 @@ struct AkpPrivate {
 }
 
 /// How much dead stack is wiped after an ML-DSA expanded signing key is
-/// built (at import and for a generated key's `pub`) or cloned, and after
-/// it signs, per parameter set, in 8-octet words (see [`SecretBox`] and
-/// `jwk::wipe_stack`).
+/// built (at import and for a generated key's `pub`), after it is cloned,
+/// and after it signs, per parameter set, in 8-octet words (see
+/// [`SecretBox`] and `jwk::wipe_stack`).
 ///
 /// FIPS 204 key generation (Algorithm 6) keeps its secret polynomial
 /// vectors (s1, s2, t0 and their NTT forms: 24–47 KB for the three
 /// parameter sets) and the expanded key it returns by value in stack frames
 /// below the caller, far more than the 16 KiB that covers an EC or Ed25519
 /// key; signing (Algorithm 7) keeps the mask y, c·s1, c·s2 and the rejected
-/// candidates there. Each size covers the stack that step was measured to
-/// use below polyjose's frame, with a margin of about 15% (key building)
-/// or 30% (signing): stack painting on aarch64-apple-darwin, `ml-dsa`
-/// 0.1.3, through polyjose's own import, generation, clone and signing
-/// (feature 0036 T01; the figures are in the task log). Key building used
-/// at most 128 / 190 / 254 KiB optimized (release with LTO, and
-/// opt-level `z`) and 231 / 327 / 423 KiB unoptimized; signing in the
-/// crate 73 / 99 / 131 KiB optimized and 166 / 224 / 291 KiB unoptimized.
-/// After each step neither the seed nor the expanded key's secret `K` was
-/// found below the frame. Builds without optimization use far more stack,
-/// so they get their own figures (selected by `debug_assertions`, which
-/// the dev and test profiles turn on). A wipe reaches about as deep as the
-/// step it follows, so it adds little to the peak stack use: ML-DSA-87
-/// fits on a 512 KiB thread in release builds (research §3.4, PRD 0011
-/// R13).
+/// candidates there; a clone passes one by-value copy of the expanded key
+/// through the stack on its way into the new box. Each size covers the
+/// stack that step was measured to use below polyjose's frame, with a
+/// margin of about 15% (key building), 30% (signing) or 20–30% (cloning).
+///
+/// The measurements: stack painting through polyjose's own import,
+/// generation, clone and signing with `ml-dsa` 0.1.3, on
+/// aarch64-apple-darwin (release with LTO, opt-level `z`, and the dev
+/// profile) and, for cloning, also on wasm32 (opt-level `z` and dev).
+/// Key building used at most 128 / 190 / 254 KiB optimized and
+/// 231 / 327 / 423 KiB unoptimized; signing in the crate 73 / 99 / 131 KiB
+/// optimized and 166 / 224 / 291 KiB unoptimized; cloning, with no wipe
+/// after it, 53 / 74 / 100 KiB optimized (aarch64 release; opt-level `z`
+/// 35 / 47 / 63, wasm32 34 / 52 / 70) and 88 / 114 / 151 KiB unoptimized
+/// (wasm32 84 / 111 / 149). After each step with its wipe, neither the
+/// seed nor the expanded key's secret `K` was found below the frame. On
+/// wasm32 the WASM memory test (`bindings/wasm/tests/memory.rs`) checks
+/// the same in the dev profile and at the shipped opt-level.
+///
+/// Builds without optimization use far more stack, so they get their own
+/// figures, selected by `debug_assertions` (on in the dev and test
+/// profiles), not by the optimization level: a release build with debug
+/// assertions on takes the large unoptimized wipes, and a build at
+/// opt-level 0 with debug assertions off takes the optimized ones, which
+/// do not cover its deeper frames, so it may leave secret temporaries on
+/// the stack. A wipe reaches about as deep as the step it follows, so it
+/// adds little to the peak stack use; the free stack each operation needs
+/// is listed on [`AkpKey`].
 mod wipe {
     /// KiB to words.
     const fn words(kib: usize) -> usize {
@@ -169,17 +214,28 @@ mod wipe {
         }
     }
 
-    /// Building or cloning an ML-DSA-44 key.
+    /// Building an ML-DSA-44 key (measured 128 KiB optimized, 231 KiB
+    /// unoptimized).
     pub(super) const ML_DSA_44: usize = pick(272, 160);
-    /// Building or cloning an ML-DSA-65 key.
+    /// Building an ML-DSA-65 key (measured 190 KiB, 327 KiB).
     pub(super) const ML_DSA_65: usize = pick(384, 224);
-    /// Building or cloning an ML-DSA-87 key.
+    /// Building an ML-DSA-87 key (measured 254 KiB, 423 KiB).
     pub(super) const ML_DSA_87: usize = pick(496, 304);
-    /// Signing with an ML-DSA-44 key.
+    /// Cloning an ML-DSA-44 key (measured 53 KiB optimized, 88 KiB
+    /// unoptimized: the deepest write of `jwk::cloned` and the key clone
+    /// around it, with no wipe after it, the most of aarch64-apple-darwin
+    /// and wasm32).
+    pub(super) const CLONE_ML_DSA_44: usize = pick(112, 64);
+    /// Cloning an ML-DSA-65 key (measured 74 KiB, 114 KiB).
+    pub(super) const CLONE_ML_DSA_65: usize = pick(144, 96);
+    /// Cloning an ML-DSA-87 key (measured 100 KiB, 151 KiB).
+    pub(super) const CLONE_ML_DSA_87: usize = pick(192, 128);
+    /// Signing with an ML-DSA-44 key (measured 73 KiB optimized, 166 KiB
+    /// unoptimized).
     pub(super) const SIGN_ML_DSA_44: usize = pick(208, 96);
-    /// Signing with an ML-DSA-65 key.
+    /// Signing with an ML-DSA-65 key (measured 99 KiB, 224 KiB).
     pub(super) const SIGN_ML_DSA_65: usize = pick(288, 128);
-    /// Signing with an ML-DSA-87 key.
+    /// Signing with an ML-DSA-87 key (measured 131 KiB, 291 KiB).
     pub(super) const SIGN_ML_DSA_87: usize = pick(368, 176);
 }
 
@@ -190,11 +246,11 @@ mod wipe {
 #[derive(Clone)]
 enum MlDsaSigningKey {
     /// ML-DSA-44.
-    MlDsa44(SecretBox<ExpandedSigningKey<MlDsa44>, { wipe::ML_DSA_44 }>),
+    MlDsa44(SecretBox<ExpandedSigningKey<MlDsa44>, { wipe::ML_DSA_44 }, { wipe::CLONE_ML_DSA_44 }>),
     /// ML-DSA-65.
-    MlDsa65(SecretBox<ExpandedSigningKey<MlDsa65>, { wipe::ML_DSA_65 }>),
+    MlDsa65(SecretBox<ExpandedSigningKey<MlDsa65>, { wipe::ML_DSA_65 }, { wipe::CLONE_ML_DSA_65 }>),
     /// ML-DSA-87.
-    MlDsa87(SecretBox<ExpandedSigningKey<MlDsa87>, { wipe::ML_DSA_87 }>),
+    MlDsa87(SecretBox<ExpandedSigningKey<MlDsa87>, { wipe::ML_DSA_87 }, { wipe::CLONE_ML_DSA_87 }>),
 }
 
 /// Every variant's `ExpandedSigningKey` wipes its secret on drop (`ml-dsa`
@@ -487,7 +543,7 @@ fn derive_public(alg: AkpAlg, seed: &Seed) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// ADR 0078 §6, PRD 0011 acceptance 7: the type that holds the expanded
+    /// ADR 0078 §6: the type that holds the expanded
     /// key wipes it on drop. A compile-time check: it does not build if
     /// `ml-dsa`'s `zeroize` feature is off (ADR 0077 §1).
     #[test]

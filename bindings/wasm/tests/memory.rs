@@ -374,7 +374,7 @@ const KNOWN: &[Known] = &[
     known("jwtDecryptNested", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     known("jwtDecryptNestedWithJwks", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     known("jwtSign(HS512)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
-    // 0036 T03: the same claims copy as jwtSign(HS512); the key's seed, rho' and K leave none.
+    // The same claims copy as jwtSign(HS512); the key's seed, rho' and K leave none.
     known("jwtSign(ML-DSA-44)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
     known("jwtSign(ML-DSA-65)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
     known("jwtSign(ML-DSA-87)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
@@ -460,10 +460,10 @@ const KNOWN: &[Known] = &[
 static DATA_ANCHOR: [u8; 8] = *b"F03-data";
 
 /// How much shadow stack below the test's frame [`scrub_stack`] zeroes: more than [`PAD_BYTES`]
-/// plus the deepest write of any measured call. That is ML-DSA-87 (feature 0036 T03, measured by
-/// painting the stack): 502 KiB in the dev profile and 309 KiB at opt-level z for
+/// plus the deepest write of any measured call. That is ML-DSA-87 (measured by painting the
+/// stack): 502 KiB in the dev profile and 309 KiB at opt-level z for
 /// `jwsSignCompact`, `jwtSign`, `jwkParse` and `jwkGenerateForAlg`, most of it the core's own
-/// dead-stack wipe after the key is built (`crates/polyjose/src/jwk.rs`, `wipe`). [`measure`]
+/// dead-stack wipe after the key is built (`crates/polyjose/src/jwk/akp.rs`, `wipe`). [`measure`]
 /// fails if a call writes below the scrubbed region.
 const SCRUB_BYTES: usize = 576 * 1024;
 
@@ -1326,10 +1326,12 @@ fn ml_dsa() {
     r.finish();
 }
 
-/// Positive control for [`ml_dsa`] (0036 T03): its scan must see each form it looks for. A copy of
-/// the seed (raw and base64url) and, in Node, of rho' and K, is deliberately kept on the heap
-/// inside a measured call, and the scan must report every one of them as a new copy. If the forms
-/// or the derivation of rho' and K were wrong, [`ml_dsa`] would pass without looking.
+/// Positive control for [`ml_dsa`]: its scan must see each form it looks for. A copy of the seed
+/// (raw and base64url) and, in Node, of rho' and K, is deliberately kept on the heap inside a
+/// measured call, and the scan must report every one of them as a new copy, so a scan that could
+/// not see a retained copy fails here. This proves the scanner, not the forms: rho' and K are
+/// SHAKE256(seed || k || l) octets 32..96 and 96..128 (FIPS 204 Algorithm 6), computed by Node's
+/// crypto in `akpFromSeed`, and this test does not check them against the key's expansion.
 #[wasm_bindgen_test]
 fn ml_dsa_scan_sees_a_retained_copy() {
     let _report = Report::new();

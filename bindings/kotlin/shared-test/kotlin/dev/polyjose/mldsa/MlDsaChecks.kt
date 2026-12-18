@@ -23,7 +23,7 @@ import dev.polyjose.jwtVerifyWithJwks
 import org.json.JSONObject
 
 /**
- * ML-DSA (RFC 9964) through the generated Kotlin (feature 0036 T04; PRD 0011 R9, R13; ADR 0078 §8):
+ * ML-DSA (RFC 9964) through the generated Kotlin (ADR 0078 §8):
  * the existing algorithm-agnostic operations carry `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` with
  * AKP keys, with no binding change. Shared by `:polyjose-jvm`'s `MlDsaTest` (JUnit 5, host JVM)
  * and `:polyjose`'s `MlDsaInstrumentedTest` (the emulator), both against the release-built native
@@ -34,7 +34,7 @@ object MlDsaChecks {
     /** The three ML-DSA parameter sets of RFC 9964 §2 (FIPS 204 Table 1), as JOSE `alg` names. */
     val ALGS = listOf("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
 
-    /** The smallest thread stack the platforms hand out by default (Apple secondary threads; PRD 0011 R13). */
+    /** The smallest thread stack the platforms hand out by default (Apple secondary threads). */
     const val SMALL_STACK_BYTES = 512L * 1024
 
     /**
@@ -145,7 +145,7 @@ object MlDsaChecks {
     }
 
     /**
-     * PRD 0011 R13: ML-DSA-87, the largest parameter set, generates, signs and verifies on a thread
+     * ML-DSA-87, the largest parameter set, generates, signs and verifies on a thread
      * with a 512 KiB stack (`Thread(null, r, "mldsa", 512 * 1024)`); the native call runs on that
      * thread's stack. A crash here is a blocking finding, never a skip.
      */

@@ -6,10 +6,9 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /**
- * ML-DSA (RFC 9964) on the device against the AAR's release-built `libpolyjose_ffi.so` (feature
- * 0036 T04; PRD 0011 R9, R13): every check of the shared [MlDsaChecks], the 512 KiB thread
- * included, the RFC 9964 A.1 keys read from the test APK's `conformance/vectors/` assets. A failure
- * names each check that failed.
+ * ML-DSA (RFC 9964) on the device against the AAR's release-built `libpolyjose_ffi.so`: every
+ * check of the shared [MlDsaChecks], the 512 KiB thread included, the RFC 9964 A.1 keys read from
+ * the test APK's `conformance/vectors/` assets. A failure names each check that failed.
  */
 class MlDsaInstrumentedTest {
     @Test

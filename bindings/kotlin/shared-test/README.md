@@ -37,7 +37,7 @@ The run throws, and the host must write no file, when no vector file was read (A
 
 ## ML-DSA checks (`dev.polyjose.mldsa`)
 
-`MlDsaChecks.all(vectorText)` (feature 0036 T04; PRD 0011 R9, R13): ML-DSA-44/65/87 generate, sign
+`MlDsaChecks.all(vectorText)` (RFC 9964; ADR 0078 §8): ML-DSA-44/65/87 generate, sign
 and verify, a JWT verified with a mixed JWK Set (EC, AKP, OKP), a wrong-length `priv`, the RFC 9964
 A.1 thumbprints, ML-DSA-87 on a 512 KiB thread, and a marked `priv` absent from errors and printed
 records. `vectorText` reads a file under `conformance/vectors/` by its `/`-separated path. Hosts:

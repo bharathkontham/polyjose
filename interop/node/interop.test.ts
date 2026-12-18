@@ -20,7 +20,7 @@
 // - RSA-OAEP (SHA-1), RSA-OAEP-384/512: jose 6 supports them; polyjose does not (ADR 0022, ADR 0067
 //   §3: RSA-OAEP-256 only). RSA1_5 (RFC 7518 §4.2): neither (RFC 8725 §3.2 advice; jose 6 has none).
 // - ML-DSA-44/65/87 (RFC 9964) JWS JSON serializations and JWK Sets: covered by the compact JWS and
-//   JWT cases below (both ways); the other forms are polyjose's own vectors (feature 0036).
+//   JWT cases below (both ways); the other forms are polyjose's own vectors.
 // - Ed448, X448 (RFC 8037): neither library.
 // - zip: "DEF" (RFC 7516 §4.1.3): the bindings build without polyjose's `deflate` feature.
 // - Unencoded payloads, b64: false (RFC 7797): jose rejects them in the compact form (research.md
@@ -121,7 +121,7 @@ for (const alg of [...BOTH_WAYS_JWS, ...RSA_JWS]) {
   });
 }
 
-// --- ML-DSA (RFC 9964 §2-§4; feature 0036, ADR 0078) -----------------------------------------------
+// --- ML-DSA (RFC 9964 §2-§4; ADR 0078) ------------------------------------------------------------
 
 const ML_DSA = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
 

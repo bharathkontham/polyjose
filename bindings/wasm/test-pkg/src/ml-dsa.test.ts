@@ -1,6 +1,5 @@
 /**
- * [WASM-pkg-node] ML-DSA through the installed `@polyjose/wasm` (RFC 9964; feature 0036 T03,
- * PRD 0011 R9):
+ * [WASM-pkg-node] ML-DSA through the installed `@polyjose/wasm` (RFC 9964):
  * - the engine-independent checks of `ml-dsa-checks.ts` (generate, sign, verify, allow-list,
  *   mixed JWK Set `keyIndex`, wrong-length `priv`), which the Chrome page and the worker also run;
  * - the RFC 7638 thumbprints of the RFC 9964 Appendix A.1 keys equal their printed `kid`
