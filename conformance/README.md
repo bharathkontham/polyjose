@@ -138,7 +138,7 @@ Expect one of:
 
 RSA signing needs an RSA private JWK with all of `d`, `p`, `q`, `dp`, `dq` and `qi` (RFC 7518 §6.3.2; ADR 0067). An `RS*`/`PS*` header with an RSA public key fails at sign with `KeyAlgorithmMismatch`; a multi-prime key (`oth`) fails at JWK import with `UnsupportedAlgorithm`, and one without its CRT members, or inconsistent, with `InvalidKey`.
 
-An EC or OKP private JWK whose `d` is not the private key of its public part (`x`, or `x` and `y`) fails with `InvalidKey` when the key is read, before any signing (RFC 8037 §2, ADR 0043 §3): `jws-negative/ed25519-sign-mismatched-x-d.json`, with RFC 8037 A.1's `x` and another seed's `d`. The library signs with the key it derived and checked at import, never with a public key it did not derive.
+An EC or OKP private JWK whose `d` is not the private key of its public part (`x`, or `x` and `y`) fails with `InvalidKey` when the key is read, before any signing (EC: RFC 7518 §6.2.2.1; OKP: RFC 8037 §2; ADR 0043 §3): `jws-negative/ed25519-sign-mismatched-x-d.json`, with RFC 8037 A.1's `x` and another seed's `d`. The library signs with the key it derived and checked at import, never with a public key it did not derive.
 
 ## `jws.verify`
 

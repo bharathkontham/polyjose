@@ -847,7 +847,9 @@ mod tests {
                 "EC private key d is out of range"
             );
         }
-        // Every curve: 0 and all-ones (at least n) are out of range.
+        // Every curve: a d one octet short (the key's own d without its
+        // first octet, never zero-padded back) or one octet long is the
+        // wrong length; 0 and all-ones (at least n) are out of range.
         for alg in &ALL {
             let key = private_key(alg);
             let KeyMaterial::Ec(ec) = key.material() else {
@@ -855,6 +857,16 @@ mod tests {
             };
             let (crv, x, y) = (ec.crv().as_str(), e(ec.x()), e(ec.y()));
             let len = ec.crv().coordinate_len();
+            let d = ec.d().expect("a private key");
+            assert_eq!(d.len(), len, "{alg}");
+            for bad in [d[1..].to_vec(), [&[0][..], d].concat()] {
+                assert_eq!(
+                    detail(crv, &x, &y, &bad),
+                    "d has the wrong length for crv",
+                    "{alg} {} octets",
+                    bad.len()
+                );
+            }
             for bad in [vec![0; len], vec![0xff; len]] {
                 assert_eq!(
                     detail(crv, &x, &y, &bad),

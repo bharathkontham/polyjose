@@ -838,8 +838,19 @@ impl EcSigningKey {
     /// another key, as `from_slice` would), and must be in [1, n − 1]
     /// (SEC 1 v2 §3.2.1), which `SigningKey::from_bytes` checks
     /// (`SecretKey::from_bytes` rejects 0 and every value ≥ n). The key is
-    /// boxed as soon as it is built, so the [`Jwk`] that keeps it can move
-    /// without copying the scalar.
+    /// then kept in a `Box`, so the [`Jwk`] that holds it can move without
+    /// copying the scalar.
+    ///
+    /// # Secrets (best-effort)
+    ///
+    /// `d` is borrowed, so polyjose makes no copy of it. The `SigningKey`
+    /// is built by value and then moved into its `Box`; Rust does not
+    /// promise to build it in place, so one copy of it may remain on the
+    /// stack and is **not** wiped (the boxed key wipes its scalar on drop,
+    /// `ecdsa` 0.17.1 `impl Drop for SigningKey`). Inside the curve crate,
+    /// `SigningKey::from_bytes` goes through a `SecretKey` (wiped on drop)
+    /// and `SecretKey::to_nonzero_scalar`, whose by-value `NonZeroScalar`
+    /// has no `Drop`; those temporaries are out of polyjose's reach.
     ///
     /// # Errors
     ///
@@ -2208,10 +2219,20 @@ pub(crate) fn ed25519_public_is_valid(x: &[u8]) -> bool {
 /// On a match the key is returned, so the caller keeps it and EdDSA signs
 /// with it (RFC 8032 §5.1.6) instead of deriving A a second time. Every safe
 /// `SigningKey` constructor derives A from the seed, so the key's A is
-/// always the one derived from its own seed. It is boxed as soon as it is
-/// built, so the [`Jwk`] that keeps it can move without copying the seed;
-/// its `zeroize` feature wipes it on drop, also when it is refused here.
-/// `d` is borrowed from its wiped-on-drop buffer.
+/// always the one derived from its own seed. The key is then kept in a
+/// `Box`, so the [`Jwk`] that holds it can move without copying the seed;
+/// its `zeroize` feature wipes the boxed key on drop, also when it is
+/// refused here. `d` is borrowed from its wiped-on-drop buffer.
+///
+/// # Secrets (best-effort)
+///
+/// `SigningKey::from_bytes` borrows `d`, so polyjose makes no copy of it.
+/// The `SigningKey` is built by value and then moved into its `Box`; Rust
+/// does not promise to build it in place, so one copy of it may remain on
+/// the stack and is **not** wiped. Inside ed25519-dalek 3.0.0, the
+/// `ExpandedSecretKey` wipes itself on drop, but the SHA-512 output and
+/// the `scalar_bytes` passed by value to `clamp_integer` are not wiped and
+/// are out of polyjose's reach (as `keys::okp::ed25519_public` documents).
 fn ed25519_signing_key(x: &[u8], d: &[u8]) -> Option<Box<ed25519_dalek::SigningKey>> {
     let seed = <&ed25519_dalek::SecretKey>::try_from(d).ok()?;
     let signing_key = Box::new(ed25519_dalek::SigningKey::from_bytes(seed));
@@ -2561,6 +2582,17 @@ mod tests {
     }
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    /// Holding the signing keys built at import keeps a [`Jwk`] shareable
+    /// across threads and unwind boundaries, as the bindings need: checked
+    /// at compile time.
+    const _: fn() = || {
+        fn assert_shareable<
+            T: Send + Sync + core::panic::UnwindSafe + core::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_shareable::<Jwk>();
+    };
 
     #[test]
     fn secrets_live_in_zeroizing_buffers() {
