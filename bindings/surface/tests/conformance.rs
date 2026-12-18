@@ -931,14 +931,39 @@ fn keys_export_der(input: &Object, out: &mut Object) -> Step<()> {
 }
 
 /// The members a generated private key has (RFC 7518 §6.2.1–§6.2.2, RFC 8037 §2, RFC 7518
-/// §6.4.1), plus `alg` (RFC 7517 §4.4). Sorted.
+/// §6.4.1), plus `alg` (RFC 7517 §4.4); for AKP, `kty`, `alg`, `pub` and `priv` (RFC 9964
+/// §3–§4). Sorted.
 fn generated_members(kty: &str) -> Option<&'static [&'static str]> {
     match kty {
         "EC" => Some(&["alg", "crv", "d", "kty", "x", "y"]),
         "OKP" => Some(&["alg", "crv", "d", "kty", "x"]),
         "oct" => Some(&["alg", "k", "kty"]),
+        "AKP" => Some(&["alg", "kty", "priv", "pub"]),
         _ => None,
     }
+}
+
+/// Rust core `check_akp_lengths`: what an AKP shape cannot say, the octet lengths of `pub` for
+/// the key's `alg` (FIPS 204 Table 2; RFC 9964 §3) and of `priv`, the seed (RFC 9964 §4).
+fn check_akp_lengths(jwk: &Object) -> Step<()> {
+    let octets = |name: &str, what: &str| -> Step<Option<usize>> {
+        jwk.get(name)
+            .and_then(Value::as_str)
+            .map(|v| checked(what, util::base64url_decode(v)).map(|b| b.len()))
+            .transpose()
+    };
+    let pub_len = match jwk.get("alg").and_then(Value::as_str) {
+        Some("ML-DSA-44") => 1312,
+        Some("ML-DSA-65") => 1952,
+        Some("ML-DSA-87") => 2592,
+        _ => return harness("generate_for returned an AKP key with an unexpected alg"),
+    };
+    if octets("pub", "the generated pub is not canonical base64url")? != Some(pub_len)
+        || octets("priv", "the generated priv is not canonical base64url")? != Some(32)
+    {
+        return harness("generate_for returned an AKP key with a wrong pub or priv length");
+    }
+    Ok(())
 }
 
 /// [`generated_members`] for a key bound to no algorithm (`jwk_generate_oct`, `_ec`, `_okp`):
@@ -966,7 +991,14 @@ fn generated_shape(
         .get("kty")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if kty != "oct" && !object.contains("d") {
+    // RFC 7518 §6.4.1 (`oct` is always secret), §6.2.2.1 and RFC 8037 §2 (`d`), RFC 9964 §4
+    // (`priv`).
+    let is_private = match kty {
+        "oct" => true,
+        "AKP" => object.contains("priv"),
+        _ => object.contains("d"),
+    };
+    if !is_private {
         return harness("generate_for returned a public key");
     }
     let mut names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
@@ -975,6 +1007,9 @@ fn generated_shape(
         return harness(format!(
             "generate_for returned a JWK with members {names:?}"
         ));
+    }
+    if kty == "AKP" {
+        check_akp_lengths(object)?;
     }
     let again = checked(
         "the generated JWK does not import",
