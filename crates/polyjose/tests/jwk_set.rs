@@ -32,6 +32,24 @@ fn m(prefix: &str, extra: &str) -> String {
 /// (RFC 7518 §6.3.2), without braces.
 const RSA_A2_PRIVATE: &str = r#""d":"X4cTteJY_gn4FYPsXB8rdXix5vwsg1FLN5E3EaG6RJoVH-HLLKD9M7dx5oo7GURknchnrRweUkC7hT5fJLM0WbFAKNLWY2vv7B6NqXSzUvxT0_YSfqijwp3RTzlBaCxWp4doFk5N2o8Gy_nHNKroADIkJ46pRUohsXywbReAdYaMwFs9tv8d_cPVY3i07a3t8MN6TNwm0dSawm9v47UiCl3Sk5ZiG7xojPLu4sbg1U2jx4IBTNBznbJSzFHK66jT8bgkuqsk0GjskDJk19Z4qwjwbsnn4j2WBii3RL-Us2lGVkY8fkFzme1z0HbIkfz0Y6mqnOYtqc0X4jfcKoAC8Q","p":"83i-7IvMGXoMXCskv73TKr8637FiO7Z27zv8oj6pbWUQyLPQBQxtPVnwD20R-60eTDmD2ujnMt5PoqMrm8RfmNhVWDtjjMmCMjOpSXicFHj7XOuVIYQyqVWlWEh6dN36GVZYk93N8Bc9vY41xy8B9RzzOGVQzXvNEvn7O0nVbfs","q":"3dfOR9cuYq-0S-mkFLzgItgMEfFzB2q3hWehMuG0oCuqnb3vobLyumqjVZQO1dIrdwgTnCdpYzBcOfW5r370AFXjiWft_NGEiovonizhKpo9VVS78TzFgxkIdrecRezsZ-1kYd_s1qDbxtkDEgfAITAG9LUnADun4vIcb6yelxk","dp":"G4sPXkc6Ya9y8oJW9_ILj4xuppu0lzi_H7VTkS8xj5SdX3coE0oimYwxIi2emTAue0UOa5dpgFGyBJ4c8tQ2VF402XRugKDTP8akYhFo5tAA77Qe_NmtuYZc3C3m3I24G2GvR5sSDxUyAN2zq8Lfn9EUms6rY3Ob8YeiKkTiBj0","dq":"s9lAH9fggBsoFR8Oac2R_E2gw282rT2kGOAhvIllETE1efrA6huUUvMfBcMpn8lqeW6vzznYY5SSQF7pMdC_agI3nG8Ibp1BUb0JUiraRNqUfLhcQb_d9GF4Dh7e74WbRsobRonujTYN1xCaP6TO61jvWrX-L18txXw494Q_cgk","qi":"GyM_p6JrXySiz1toFgKbWV-JdI3jQ4ypu9rbMWx3rQJBfmt0FoYzgUIZEVFEcOqwemRN81zoDAaa-Bk0KWNGDjJHZDdDmFhW3AN7lI-puxk_mHZGJ11rxyR8O55XLSe3SPmRfKwZI6yU24ZxvQKFYItdldUKGzO6Ia6zTKhAVRU""#;
 
+/// The public AKP key of RFC 9964 Appendix A.1 (`input.key` of the
+/// conformance verify vector for `level`: 44, 65 or 87), as an open object
+/// prefix for [`m`].
+fn akp(level: u16) -> String {
+    let vector = match level {
+        44 => include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-44-verify.json"),
+        65 => include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-65-verify.json"),
+        _ => include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-87-verify.json"),
+    };
+    let vector = polyjose::json::parse(vector.as_bytes()).unwrap();
+    let key = vector
+        .get("input")
+        .and_then(|i| i.get("key"))
+        .unwrap()
+        .to_json();
+    key.strip_suffix('}').unwrap().to_owned()
+}
+
 fn rsa(extra: &str) -> String {
     m(&format!(r#"{{"kty":"RSA","n":"{RSA_N}","e":"AQAB""#), extra)
 }
@@ -69,17 +87,20 @@ fn every_alg_selects_exactly_its_family() {
     let p521 = ec("P-521");
     let k256 = ec("secp256k1");
     let members = [
-        k(OCT),     // 0
-        rsa(""),    // 1
-        k(EC_P256), // 2
-        p384,       // 3
-        p521,       // 4
-        k256,       // 5
-        k(ED),      // 6
-        k(X25519),  // 7
+        k(OCT),      // 0
+        rsa(""),     // 1
+        k(EC_P256),  // 2
+        p384,        // 3
+        p521,        // 4
+        k256,        // 5
+        k(ED),       // 6
+        k(X25519),   // 7
+        k(&akp(44)), // 8
+        k(&akp(65)), // 9
+        k(&akp(87)), // 10
     ];
     let s = parse(&members).unwrap();
-    assert_eq!(s.len(), 8, "all eight keys import");
+    assert_eq!(s.len(), 11, "all eleven keys import");
     let expect: &[(&str, &[usize])] = &[
         ("HS256", &[0]),
         ("HS384", &[0]),
@@ -96,6 +117,10 @@ fn every_alg_selects_exactly_its_family() {
         ("ES256K", &[5]),
         ("EdDSA", &[6]),
         ("Ed25519", &[6]),
+        // RFC 9964 §3, ADR 0078 §3: only the AKP key of that `alg`.
+        ("ML-DSA-44", &[8]),
+        ("ML-DSA-65", &[9]),
+        ("ML-DSA-87", &[10]),
         ("none", &[]),
         ("HS257", &[]),
         ("hs256", &[]),

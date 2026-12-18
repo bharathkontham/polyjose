@@ -163,6 +163,17 @@ alg_enum! {
         EdDSA => "EdDSA",
         /// `Ed25519`: EdDSA using the Ed25519 parameter set (RFC 9864 §2.2).
         Ed25519 => "Ed25519",
+        /// `ML-DSA-44`: ML-DSA (FIPS 204) with the ML-DSA-44 parameter set
+        /// and the empty context string (RFC 9964 §5). Fully specified: the
+        /// name fixes the parameter set, and only an `AKP` key whose `alg`
+        /// is `ML-DSA-44` serves it (RFC 9964 §3; ADR 0078 §1, §3).
+        MlDsa44 => "ML-DSA-44",
+        /// `ML-DSA-65`: ML-DSA (FIPS 204) with the ML-DSA-65 parameter set
+        /// and the empty context string (RFC 9964 §5; ADR 0078 §1).
+        MlDsa65 => "ML-DSA-65",
+        /// `ML-DSA-87`: ML-DSA (FIPS 204) with the ML-DSA-87 parameter set
+        /// and the empty context string (RFC 9964 §5; ADR 0078 §1).
+        MlDsa87 => "ML-DSA-87",
         /// `none`: Unsecured JWS, no signature or MAC (RFC 7518 §3.6).
         ///
         /// Parsed for diagnostics only. It is never verifiable and is
@@ -238,8 +249,25 @@ mod tests {
     /// Algorithms" registry (ADR 0006 as amended by ADRs 0021/0022), copied
     /// from the registry CSV.
     const JWS_NAMES: &[&str] = &[
-        "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "ES256K",
-        "PS256", "PS384", "PS512", "EdDSA", "Ed25519", "none",
+        "HS256",
+        "HS384",
+        "HS512",
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "ES256K",
+        "PS256",
+        "PS384",
+        "PS512",
+        "EdDSA",
+        "Ed25519",
+        "ML-DSA-44",
+        "ML-DSA-65",
+        "ML-DSA-87",
+        "none",
     ];
     const JWE_ALG_NAMES: &[&str] = &[
         "RSA-OAEP-256",
@@ -312,6 +340,9 @@ mod tests {
         assert_eq!(SigningAlg::from("ES256K"), SigningAlg::ES256K);
         assert_eq!(SigningAlg::from("Ed25519"), SigningAlg::Ed25519);
         assert_eq!(SigningAlg::from("none"), SigningAlg::None);
+        assert_eq!(SigningAlg::from("ML-DSA-44"), SigningAlg::MlDsa44);
+        assert_eq!(SigningAlg::from("ML-DSA-65"), SigningAlg::MlDsa65);
+        assert_eq!(SigningAlg::from("ML-DSA-87"), SigningAlg::MlDsa87);
         assert_eq!(KeyMgmtAlg::from("A192GCMKW"), KeyMgmtAlg::A192GCMKW);
         assert_eq!(
             KeyMgmtAlg::from("PBES2-HS512+A256KW"),
@@ -338,8 +369,10 @@ mod tests {
     }
 
     /// Values that are not shipped: wrong case, registered but out of scope
-    /// (Ed448, RSA-OAEP, RSA1_5, RSA-OAEP-384, HPKE-0, ML-DSA-44), the other
-    /// family's names, whitespace, NUL, full-width forms and empty strings.
+    /// (Ed448, RSA-OAEP, RSA1_5, RSA-OAEP-384, HPKE-0, HashML-DSA and
+    /// SLH-DSA names), the other family's names, whitespace, NUL, full-width
+    /// forms and empty strings. The ML-DSA names are exact (RFC 9964 §5,
+    /// IANA): another case, a space or the HashML-DSA name stays unknown.
     const NOT_JWS: &[&str] = &[
         "hs256",
         "Hs256",
@@ -348,7 +381,14 @@ mod tests {
         "eddsa",
         "ED25519",
         "Ed448",
-        "ML-DSA-44",
+        "ml-dsa-44",
+        "ML-DSA-44 ",
+        " ML-DSA-65",
+        "Ml-Dsa-87",
+        "ML-DSA-128",
+        "MLDSA44",
+        "HashML-DSA-44",
+        "SLH-DSA-SHA2-128s",
         "ES256k",
         " HS256",
         "HS256 ",

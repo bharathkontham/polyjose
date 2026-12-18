@@ -608,6 +608,90 @@
       },
       "selector": { "kid": "3p" },
       "expect": { "error": "NoMatchingKey" }
+    },
+    {
+      "id": "select-ml-dsa-65-mixed-families",
+      "source": "ADR 0054 §2.1; RFC 9964 §3, §5, RFC 7517 §5",
+      "description": "ML-DSA-65 on a mixed set of a P-256, an ML-DSA-44, an ML-DSA-65, an Ed25519 and an RSA key returns the ML-DSA-65 key",
+      "rule": "decided by ADR 0054 §2.1 (family, with the AKP rows of ADR 0078 §3): ML-DSA-65 is served only by an AKP key whose alg is ML-DSA-65 (RFC 9964 §3, §5), so the EC, OKP and RSA members are out, and so is the ML-DSA-44 member (its alg names another parameter set, also §2.2); member 2 has no use (U = sig) or key_ops, and the selector has no kid",
+      "jwks": { "keys": [
+        { "$public": "p256" },
+        { "$public": "ml-dsa-44" },
+        { "$public": "ml-dsa-65" },
+        { "$public": "ed25519" },
+        { "$public": "rsa-2048-rfc7515-a2" }
+      ] },
+      "selector": { "alg": "ML-DSA-65" },
+      "expect": { "member": 2 }
+    },
+    {
+      "id": "select-kid-akp-mixed-families",
+      "source": "ADR 0054 §1.2, §2.5; RFC 7517 §4.5, §5",
+      "description": "kid alone, on a set of an EC, two AKP, an OKP and an RSA key, returns the ML-DSA-87 member with that kid",
+      "rule": "decided by ADR 0054 §2.5 (kid, exact equality, §1.2): only member 2 has kid akp-87; with no alg there is no family (§2.1) or JWK alg (§2.2) check, and with neither alg nor key_use there is no effective use, so use (§2.3) and key_ops (§2.4) are not checked; a selector without alg may match any family (§7), AKP included",
+      "jwks": { "keys": [
+        { "$public": "p256", "with": { "kid": "ec-1" } },
+        { "$public": "ml-dsa-44", "with": { "kid": "akp-44" } },
+        { "$public": "ml-dsa-87", "with": { "kid": "akp-87" } },
+        { "$public": "ed25519", "with": { "kid": "okp-1" } },
+        { "$public": "rsa-2048-rfc7515-a2", "with": { "kid": "rsa-1" } }
+      ] },
+      "selector": { "kid": "akp-87" },
+      "expect": { "member": 2 }
+    },
+    {
+      "id": "select-akp-private-member-keeps-priv",
+      "source": "ADR 0054 §2.1, §3; RFC 9964 §4",
+      "description": "ML-DSA-87 on a set holding the ML-DSA-87 private key and a P-256 public key returns the AKP key with its private member priv",
+      "rule": "decided by ADR 0054 §2.1 (only the AKP member whose alg is ML-DSA-87 serves ML-DSA-87, ADR 0078 §3) and §3: a private AKP member is kept and returned as imported, like EC and OKP (ADR 0078 §3), so the returned key carries priv, the seed (RFC 9964 §4; the caller calls to_public before publishing it)",
+      "jwks": { "keys": [ { "$key": "ml-dsa-87" }, { "$public": "p256" } ] },
+      "selector": { "alg": "ML-DSA-87" },
+      "expect": { "member": 0 }
+    },
+    {
+      "id": "no-match-ml-dsa-44-only-ml-dsa-65-and-ec",
+      "source": "ADR 0054 §2.1, §4; RFC 9964 §3, §5",
+      "description": "ML-DSA-44 on a set of an ML-DSA-65 and a P-256 key fails with NoMatchingKey",
+      "rule": "decided by ADR 0054 §2.1 (family, ADR 0078 §3): ML-DSA-44 is served only by an AKP key whose alg is ML-DSA-44; the AKP member's alg names the ML-DSA-65 parameter set (RFC 9964 §3) and an EC key never serves ML-DSA, so zero members match (§4)",
+      "jwks": { "keys": [ { "$public": "ml-dsa-65" }, { "$public": "p256" } ] },
+      "selector": { "alg": "ML-DSA-44" },
+      "expect": { "error": "NoMatchingKey" }
+    },
+    {
+      "id": "select-ml-dsa-65-skips-malformed-akp",
+      "source": "ADR 0054 §2.1, §3; RFC 7517 §5, RFC 9964 §3, §7.3",
+      "description": "ML-DSA-65 on a set of a P-256 key, an AKP key of alg ML-DSA-65 whose pub has the ML-DSA-44 length, an AKP key with an alg polyjose does not implement and the ML-DSA-65 key returns the ML-DSA-65 key",
+      "rule": "decided by ADR 0054 §3 (ADR 0041 §2, ADR 0078 §3): member 1 is malformed (an ML-DSA-65 pub is exactly 1952 octets, RFC 9964 §7.3, and this is the 1312-octet ML-DSA-44 pub) and member 2's alg names no supported parameter set (RFC 9964 §3), so both are skipped at import (RFC 7517 §5, SHOULD ignore) instead of failing the set; of the members left only member 3 serves ML-DSA-65 (§2.1), and it has no use or key_ops; had member 1 been imported, two members would match",
+      "jwks": { "keys": [
+        { "$public": "p256" },
+        { "$public": "ml-dsa-44", "with": { "alg": "ML-DSA-65" } },
+        { "$public": "ml-dsa-87", "with": { "alg": "SLH-DSA-SHA2-128s" } },
+        { "$public": "ml-dsa-65" }
+      ] },
+      "selector": { "alg": "ML-DSA-65" },
+      "expect": { "member": 3 }
+    },
+    {
+      "id": "select-empty-selector-after-akp-skips",
+      "source": "ADR 0054 §1.3, §3; RFC 7517 §5, RFC 9964 §3",
+      "description": "The empty selector on a set of a malformed AKP key, an AKP key with an alg polyjose does not implement and the ML-DSA-65 key returns the ML-DSA-65 key",
+      "rule": "decided by ADR 0054 §3 (ADR 0041 §2, ADR 0078 §3): member 0 (alg ML-DSA-65 with the 1312-octet ML-DSA-44 pub, RFC 9964 §7.3) is malformed and member 1's alg names no supported parameter set (RFC 9964 §3), so both are skipped at import (RFC 7517 §5, SHOULD ignore), and the empty selector matches every member left (§1.3), of which there is one",
+      "jwks": { "keys": [
+        { "$public": "ml-dsa-44", "with": { "alg": "ML-DSA-65" } },
+        { "$public": "ml-dsa-87", "with": { "alg": "SLH-DSA-SHA2-128s" } },
+        { "$public": "ml-dsa-65" }
+      ] },
+      "selector": {},
+      "expect": { "member": 2 }
+    },
+    {
+      "id": "unsupported-alg-ml-dsa-case-variant",
+      "source": "ADR 0054 §1.1; RFC 7515 §4.1.1, RFC 9964 §5",
+      "description": "Selector alg ml-dsa-65 (lowercase) on a set holding the ML-DSA-65 key fails with UnsupportedAlgorithm",
+      "rule": "decided by ADR 0054 §1.1: alg values are case-sensitive (RFC 7515 §4.1.1), so ml-dsa-65 is an unregistered name and the alg setter refuses it before any set member is read",
+      "jwks": { "keys": [ { "$public": "ml-dsa-65" } ] },
+      "selector": { "alg": "ml-dsa-65" },
+      "expect": { "error": "UnsupportedAlgorithm" }
     }
   ]
 }

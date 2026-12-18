@@ -36,6 +36,7 @@ notes say where that applies. Every other crate in the tree is listed in [CREDIT
 | `getrandom` | 0.4.3 | None known | |
 | `hmac` | 0.13.0 | None known | |
 | `k256` | 0.14.0 | [NCC Group, 2023](https://www.nccgroup.com/media/bq2gfxb3/_ncc_group_entropycryptography_e008526_report_2023-08-25_v10.pdf) (for Entropy) | Two high-severity findings, both fixed. The review covered the 0.13 line (commits 0f27814 and 5c829a4); polyjose uses a later line. |
+| `ml-dsa` | 0.1.3 | None known | No independent audit (its README says so). GHSA-hcp2-x6j4-29j7 / [RUSTSEC-2025-0144](https://rustsec.org/advisories/RUSTSEC-2025-0144.html), GHSA-5x2r-hc65-25f9 and GHSA-h37v-hp6w-2pp8 affected only versions before 0.1.0 (pre-releases and release candidates); none affects 0.1.3. polyjose runs Wycheproof, RFC 9964 and ACVP keyGen vectors and a differential test against `fips204` (ADR 0077). |
 | `p256` | 0.14.0 | None known | |
 | `p384` | 0.14.0 | None known | |
 | `p521` | 0.14.1 | None known | |

@@ -167,6 +167,20 @@ check(
 );
 
 /**
+ * The RFC 9964 A.1 AKP keys of jwt-oracle/keys.json (ml-dsa-44, -65, -87):
+ * the all-zeros seed derives each pub (node:crypto), and each public part is
+ * the one the committed jws-rfc9964 vectors carry.
+ */
+for (const set of ["44", "65", "87"]) {
+  const jwk = JWT_KEYS[`ml-dsa-${set}`]?.jwk;
+  check(jwk?.kty === "AKP" && jwk.alg === `ML-DSA-${set}`, `jwt-oracle keys.json has the ML-DSA-${set} key`);
+  const a1 = readJson(join(REPO, `conformance/vectors/jws-rfc9964/a1-ml-dsa-${set}-verify.json`)).input.key;
+  check(jwk.pub === a1.pub && jwk.alg === a1.alg, `ml-dsa-${set} is the RFC 9964 A.1 key`);
+  const derived = createPublicKey(createPrivateKey({ key: jwk, format: "jwk" })).export({ format: "jwk" });
+  check(derived.pub === jwk.pub, `ml-dsa-${set}: the seed derives pub`);
+}
+
+/**
  * Every named key: the jwt-oracle keys plus the ones above. Referred to as
  * `{ "$key": "<name>" }` (as stored, private members included) or
  * `{ "$public": "<name>" }`, the conventions of jwt-oracle/README.md.
@@ -185,13 +199,13 @@ for (const [name, jwk] of [
 // Spec resolution.
 // ---------------------------------------------------------------------------
 
-/** RFC 7518 §6.3.2 RSA private members; EC and OKP have `d` only (§6.2.2, RFC 8037 §2). */
+/** RFC 7518 §6.3.2 RSA private members; EC and OKP have `d` only (§6.2.2, RFC 8037 §2), AKP `priv` only (RFC 9964 §4). */
 const RSA_PRIVATE = ["d", "p", "q", "dp", "dq", "qi", "oth"];
 
 /** The public part of a key, as jwt-oracle's `$public`. An `oct` key has none. */
 function publicPart(jwk, where) {
   check(jwk.kty !== "oct", `${where}: an oct key has no public part; use $key`);
-  const drop = jwk.kty === "RSA" ? RSA_PRIVATE : ["d"];
+  const drop = jwk.kty === "RSA" ? RSA_PRIVATE : jwk.kty === "AKP" ? ["priv"] : ["d"];
   return Object.fromEntries(Object.entries(jwk).filter(([name]) => !drop.includes(name)));
 }
 

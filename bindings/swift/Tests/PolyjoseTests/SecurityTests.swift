@@ -92,6 +92,75 @@ final class SecurityTests: XCTestCase {
         }
     }
 
+    /// ADR 0030 §5, ADR 0065, ADR 0078 §6: an AKP private key's `priv` (RFC
+    /// 9964 §4) never shows in an error's string forms, its `description`, its `Mirror` or `dump`.
+    /// - A marked `priv` (43 base64url characters, 32 octets) that does not derive the key's `pub`
+    ///   (`InvalidKey`) through every operation that takes a key.
+    /// - A valid generated ML-DSA-44 key, whose real `priv` is the marker, through calls that fail
+    ///   after the import: an `alg` of another parameter set (`KeyAlgorithmMismatch`, ADR 0078 §3),
+    ///   a JWT `alg` of another family, a key with no PEM form.
+    func testAkpPrivNeverInErrors() throws {
+        let valid = try jwkGenerateForAlg(alg: "ML-DSA-44")
+        let parsed = try JSONValue.parse(valid)
+        let pub = try XCTUnwrap(parsed["pub"]?.stringValue)
+        let realPriv = try XCTUnwrap(parsed["priv"]?.stringValue)
+        let marked = #"{"kty":"AKP","alg":"ML-DSA-44","pub":"\#(pub)","priv":"\#(Self.marker)AAA"}"#
+        let sign = JwsSignOptions(protectedHeader: #"{"alg":"ML-DSA-44"}"#)
+        let payload = Data("polyjose".utf8)
+
+        var markedErrors: [Error] = []
+        func recordMarked(_ call: () throws -> Any) {
+            do {
+                _ = try call()
+                XCTFail("the call succeeded; the marker test needs a failing call")
+            } catch { markedErrors.append(error) }
+        }
+        recordMarked { try jwkParse(jwk: marked) }
+        recordMarked { try jwkToPublic(jwk: marked) }
+        recordMarked { try jwkThumbprint(jwk: marked, hash: nil) }
+        recordMarked { try jwsSignCompact(payload: payload, key: marked, options: sign) }
+        recordMarked {
+            try jwsSignFlattened(
+                payload: payload, signer: JwsSigner(key: marked, protectedHeader: #"{"alg":"ML-DSA-44"}"#), detached: false)
+        }
+        recordMarked { try jwtSign(claims: #"{"sub":"x"}"#, key: marked, options: JwtSignOptions(alg: "ML-DSA-44")) }
+        recordMarked { try jwksSelect(jwks: #"{"keys":[\#(marked)]}"#, selector: JwkSelector(alg: "ML-DSA-44")) }
+        XCTAssertEqual(markedErrors.count, 7)
+        XCTAssertEqual((markedErrors.first as? PolyjoseError)?.code(), "InvalidKey")
+        assertNoSecret(Self.marker, in: markedErrors)
+
+        let token = try jwsSignCompact(payload: payload, key: valid, options: sign)
+        var validErrors: [Error] = []
+        func recordValid(_ call: () throws -> Any) {
+            do {
+                _ = try call()
+                XCTFail("the call succeeded; the marker test needs a failing call")
+            } catch { validErrors.append(error) }
+        }
+        recordValid { try jwsSignCompact(payload: payload, key: valid, options: JwsSignOptions(protectedHeader: #"{"alg":"ML-DSA-65"}"#)) }
+        recordValid { try jwsVerifyCompact(token: token, key: valid, options: JwsVerifyOptions(allowedAlgs: ["ML-DSA-65"])) }
+        recordValid { try jwtSign(claims: #"{"sub":"x"}"#, key: valid, options: JwtSignOptions(alg: "ES256")) }
+        recordValid { try jwkToPem(jwk: valid, format: "pkcs8") }
+        XCTAssertEqual(validErrors.count, 4)
+        assertNoSecret(realPriv, in: validErrors)
+    }
+
+    /// No form of any of `errors` (string forms, `description`, each `Mirror` child, `dump`)
+    /// contains `secret`.
+    private func assertNoSecret(_ secret: String, in errors: [Error], file: StaticString = #filePath, line: UInt = #line) {
+        for error in errors {
+            XCTAssertTrue(error is PolyjoseError, "not a PolyjoseError: \(type(of: error))", file: file, line: line)
+            var dumped = ""
+            dump(error, to: &dumped)
+            var forms = [String(describing: error), String(reflecting: error), error.localizedDescription, dumped]
+            forms += Mirror(reflecting: error).children.map { "\($0.label ?? ""): \(String(describing: $0.value))" }
+            if let error = error as? PolyjoseError { forms.append(error.description) }
+            for form in forms {
+                XCTAssertFalse(form.contains(secret), "the priv leaked into an error: \(form)", file: file, line: line)
+            }
+        }
+    }
+
     /// ADR 0030 §5, ADR 0034 §8: `errorCodes()` equals the inventory's codes, in order
     /// (bindings/api-inventory.txt, itself checked against `polyjose::Error::CODES`).
     func testErrorCodesEqualTheInventory() throws {

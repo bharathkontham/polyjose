@@ -9,10 +9,27 @@ use polyjose::jwa::{ContentEncAlg, KeyMgmtAlg, SigningAlg};
 
 /// Independent copy of the IANA "JSON Web Signature and Encryption
 /// Algorithms" registry names that are in scope (ADR 0006 minus RSA-OAEP and
-/// RSA1_5 per ADRs 0021/0022).
+/// RSA1_5 per ADRs 0021/0022, plus the RFC 9964 ML-DSA names, ADR 0078).
 const JWS: &[&str] = &[
-    "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "ES256K",
-    "PS256", "PS384", "PS512", "EdDSA", "Ed25519", "none",
+    "HS256",
+    "HS384",
+    "HS512",
+    "RS256",
+    "RS384",
+    "RS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "ES256K",
+    "PS256",
+    "PS384",
+    "PS512",
+    "EdDSA",
+    "Ed25519",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87",
+    "none",
 ];
 const JWE_ALG: &[&str] = &[
     "RSA-OAEP-256",
@@ -46,6 +63,9 @@ const UNKNOWN: &[&str] = &[
     "RSA-OAEP-384",
     "RSA-OAEP-512",
     "Ed448",
+    "ml-dsa-65",
+    "HashML-DSA-65",
+    "SLH-DSA-SHA2-128s",
     "HS224",
     "ES256k",
     "hs256",

@@ -600,6 +600,62 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
 - **Audit status:** not in the ADR 0019 register; an optional dependency of `curve25519-dalek` and
   `p384`.
 
+## ML-DSA
+
+### `ml-dsa`
+
+- **Upstream:** RustCrypto, [RustCrypto/signatures](https://github.com/RustCrypto/signatures)
+  ([crates.io](https://crates.io/crates/ml-dsa))
+- **License:** Apache-2.0 OR MIT
+- **Version:** 0.1.3
+- **Used for:** ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204) for the JWS algorithms of RFC 9964
+  §5 and the `AKP` keys of RFC 9964 §3–§4: key expansion from the 32-octet seed, hedged signing
+  with randomness from polyjose's OS CSPRNG source (ADR 0005, ADR 0078 §5) and verification, always
+  with the empty context. Built with `alloc`, `zeroize` and `rand_core` only (ADR 0077); its
+  `zeroize` feature wipes the seed and the expanded signing key on drop.
+- **Audit status:** no independent audit (its README says so). GHSA-hcp2-x6j4-29j7 /
+  RUSTSEC-2025-0144, GHSA-5x2r-hc65-25f9 and GHSA-h37v-hp6w-2pp8 affected only versions before
+  0.1.0 (pre-releases and release candidates); none affects 0.1.3. See [AUDITS.md](AUDITS.md).
+
+### `module-lattice`
+
+- **Upstream:** RustCrypto, [RustCrypto/KEMs](https://github.com/RustCrypto/KEMs)
+  ([crates.io](https://crates.io/crates/module-lattice))
+- **License:** Apache-2.0 OR MIT
+- **Version:** 0.2.7
+- **Used for:** not used directly. The module-lattice arithmetic under `ml-dsa`: polynomials,
+  vectors and matrices over Z_q and the number-theoretic transform (FIPS 204 §7.5).
+- **Audit status:** not in the ADR 0019 register; a dependency of `ml-dsa`.
+
+### `shake`
+
+- **Upstream:** RustCrypto, [RustCrypto/XOFs](https://github.com/RustCrypto/XOFs)
+  ([crates.io](https://crates.io/crates/shake))
+- **License:** MIT OR Apache-2.0
+- **Version:** 0.1.0
+- **Used for:** not used directly. SHAKE128 and SHAKE256 (FIPS 202), which `ml-dsa` uses for every
+  expansion and hash of FIPS 204 (§3.7).
+- **Audit status:** not in the ADR 0019 register; a dependency of `ml-dsa`.
+
+### `keccak`
+
+- **Upstream:** RustCrypto, [RustCrypto/sponges](https://github.com/RustCrypto/sponges)
+  ([crates.io](https://crates.io/crates/keccak))
+- **License:** Apache-2.0 OR MIT
+- **Version:** 0.2.2
+- **Used for:** not used directly. The Keccak-f[1600] permutation (FIPS 202 §3) under `shake`. On
+  aarch64 it uses the SHA3 CPU extension when the CPU has it, detected at run time.
+- **Audit status:** not in the ADR 0019 register; a dependency of `shake`.
+
+### `sponge-cursor`
+
+- **Upstream:** RustCrypto, [RustCrypto/utils](https://github.com/RustCrypto/utils)
+  ([crates.io](https://crates.io/crates/sponge-cursor))
+- **License:** MIT OR Apache-2.0
+- **Version:** 0.1.0
+- **Used for:** not used directly. The input and output buffer of the Keccak sponge under `shake`.
+- **Audit status:** not in the ADR 0019 register; a dependency of `shake`.
+
 ## Build time only
 
 These crates run on the builder's machine while polyjose compiles and link nothing into it. Each

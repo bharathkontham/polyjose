@@ -34,3 +34,12 @@ The run throws, and the host must write no file, when no vector file was read (A
   `polyjose.vectors` and its sibling `schema/vectors.schema.json`, and writes `polyjose.conformanceResults`.
 - **Android** (feature 0008 T03): the same runner over the test APK's assets. The bytes hashed must
   be the bundled bytes it parsed, so a bundle that differs from the checkout fails parity.
+
+## ML-DSA checks (`dev.polyjose.mldsa`)
+
+`MlDsaChecks.all(vectorText)` (RFC 9964; ADR 0078 §8): ML-DSA-44/65/87 generate, sign
+and verify, a JWT verified with a mixed JWK Set (EC, AKP, OKP), a wrong-length `priv`, the RFC 9964
+A.1 thumbprints, ML-DSA-87 on a 512 KiB thread, and a marked `priv` absent from errors and printed
+records. `vectorText` reads a file under `conformance/vectors/` by its `/`-separated path. Hosts:
+`jvm/src/test/kotlin/dev/polyjose/MlDsaTest.kt` and
+`android/src/androidTest/kotlin/dev/polyjose/MlDsaInstrumentedTest.kt`.

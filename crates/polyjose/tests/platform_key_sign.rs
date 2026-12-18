@@ -270,6 +270,35 @@ fn unbound_keys_are_key_algorithm_mismatch_without_signing() {
     }
 }
 
+/// An AKP (ML-DSA) public JWK behind a platform key (RFC 9964 §3): an
+/// ML-DSA algorithm is not one a platform key may serve, so it is
+/// `UnsupportedAlgorithm` before the key is called (ADR 0071 §2 item 2);
+/// a listed ES256 is `KeyAlgorithmMismatch` at key binding, since an AKP
+/// key serves no ECDSA algorithm (ADR 0078 §3), and is never signed.
+#[test]
+fn an_akp_public_jwk_never_signs() {
+    for name in ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] {
+        let alg = SigningAlg::from(name);
+        let private = polyjose::keys::generate_for(alg.clone())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_json()
+            .to_string();
+        let key = Fake::new(&private, &[name, "ES256"]);
+        assert_eq!(
+            sign_codes(&key, &alg),
+            all("UnsupportedAlgorithm"),
+            "{name}"
+        );
+        assert_eq!(key.calls().all(), 0, "{name}");
+        assert_eq!(
+            sign_codes(&key, &S::ES256),
+            all("KeyAlgorithmMismatch"),
+            "{name}"
+        );
+        assert_eq!(key.calls().sign, 0, "{name}");
+    }
+}
+
 #[test]
 fn key_ops_on_the_public_jwk_is_not_consulted() {
     // ADR 0071 §2: on a public JWK, key_ops names public-key operations

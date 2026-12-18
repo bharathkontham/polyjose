@@ -105,7 +105,7 @@ It needs Node 24 or later and only its built-ins (`node:crypto`, `node:fs`, `nod
 A member of `keys` is either a literal JSON object, passed through (for example `{ "kty": "XYZ" }`), or a key reference as in [`../jwt-oracle/README.md`](../jwt-oracle/README.md#key-references):
 
 - `{ "$key": "<name>" }`: the key as stored, private members included
-- `{ "$public": "<name>" }`: its public part (an `oct` key has none, so that's an error)
+- `{ "$public": "<name>" }`: its public part, without `d`, the RSA private members or the AKP `priv` (an `oct` key has none, so that's an error)
 
 Either takes an optional `"with": { ... }` merged over the key, where `null` deletes a member. A positive's expected member must be a key reference, never a literal, and the script checks that the expected `jwk` is one of the input members.
 
@@ -115,7 +115,7 @@ All committed fixtures, each checked before use:
 
 | Name | Key | Check |
 |---|---|---|
-| the names of [`../jwt-oracle/keys.json`](../jwt-oracle/keys.json) | the shared JWT test keys, RFC keys and Node-generated ones | each entry's `source` there |
+| the names of [`../jwt-oracle/keys.json`](../jwt-oracle/keys.json) | the shared JWT test keys, RFC keys and Node-generated ones, including the RFC 9964 A.1 AKP keys `ml-dsa-44`, `-65`, `-87` | each entry's `source` there; for the AKP keys, the seed derives `pub` (node:crypto) and `pub` is the committed `jws-rfc9964/` vector's |
 | `rsa1024` | `crates/polyjose/tests/data/jwe/rsa-bound/rsa1024.jwk.json`, a 1024-bit RSA public key that every set import skips (ADR 0021, ADR 0041 §2) | `n` is 128 octets, no `d` |
 | `x25519-bob` | Bob's X25519 public key of RFC 8037 A.6 (RFC 7748 §6.1), with its `kid` `Bob` | Bob's RFC 7748 §6.1 private key gives this `x` |
 | `secp256k1` | the fixed secp256k1 key of `../jws-oracle/gen.mjs` (`d` = SHA-256 of its label), rebuilt the same way | equals the public key in the committed `jws-oracle/es256k-*` vectors |
@@ -131,6 +131,6 @@ The vectors in panva's domain were checked once against panva/jose **6.2.15** (A
 
 For each of those vectors, `createLocalJWKSet(jwks)({ alg, kid })` gave the same key, compared by SHA-256 thumbprint, or `ERR_JWKS_NO_MATCHING_KEY` for `NoMatchingKey`, or `ERR_JWKS_MULTIPLE_MATCHING_KEYS` for `MultipleMatchingKeys`.
 
-- **Result: 12 agree, 0 disagree, 52 not applicable.**
+- **Result: 12 agree, 0 disagree, 52 not applicable.** The seven AKP vectors (`*ml-dsa*`, `*akp*`) came later and were not cross-checked.
 - The not-applicable vectors have no `alg`, a JWE or unsupported `alg`, HS\* or ES256K, `key_use: enc`, a malformed set, or a non-public member.
 - A supplementary run that also admitted sets with a non-public member that is never selected agreed on three more vectors. The only difference was `select-ec-private-member-keeps-d`, where panva refuses a private member (`ERR_JWKS_INVALID`, "members must be public keys") and ADR 0054 §3 returns it as imported.

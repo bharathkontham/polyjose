@@ -59,6 +59,27 @@ describe("keys.json", () => {
       assert.equal(KEYS[`p256-cand-${i}`].jwk.crv, "P-256");
       assert.equal(KEYS[`p256-cand-${i}`].jwk.kid, undefined, "candidates are kid-less");
     }
+    // RFC 9964 A.1: pub of the FIPS 204 Table 2 length, priv the 32 zero octets.
+    for (const [set, len] of [
+      ["44", 1312],
+      ["65", 1952],
+      ["87", 2592],
+    ]) {
+      const { jwk } = KEYS[`ml-dsa-${set}`];
+      assert.equal(jwk.kty, "AKP", set);
+      assert.equal(jwk.alg, `ML-DSA-${set}`, set);
+      assert.equal(unb64u(jwk.pub).length, len, set);
+      assert.deepEqual(unb64u(jwk.priv), Buffer.alloc(32), set);
+    }
+  });
+
+  it("uses the RFC 9964 A.1 public keys as ml-dsa-44, -65 and -87", () => {
+    for (const set of ["44", "65", "87"]) {
+      const a1 = JSON.parse(
+        readFileSync(join(toolDir, `../../vectors/jws-rfc9964/a1-ml-dsa-${set}-verify.json`), "utf8"),
+      );
+      assert.deepEqual({ ...KEYS[`ml-dsa-${set}`].jwk, priv: undefined }, { ...a1.input.key, priv: undefined }, set);
+    }
   });
 
   it("uses the RFC 7515 A.1 HMAC key as oct-64 and the RFC 8037 A.1 key as ed25519", () => {
@@ -79,7 +100,7 @@ describe("keys.json", () => {
   });
 
   it("has distinct key material for every key", () => {
-    const material = Object.values(KEYS).map((e) => e.jwk.k ?? e.jwk.x ?? e.jwk.n);
+    const material = Object.values(KEYS).map((e) => e.jwk.k ?? e.jwk.x ?? e.jwk.n ?? e.jwk.pub);
     assert.equal(new Set(material).size, material.length);
   });
 
@@ -92,6 +113,15 @@ describe("keys.json", () => {
       });
       assert.equal(derived.x, jwk.x, name);
       assert.equal(derived.y, jwk.y, name);
+    }
+  });
+
+  it("derives each AKP pub from its seed priv (node:crypto)", () => {
+    for (const [name, { jwk }] of Object.entries(KEYS)) {
+      if (jwk.kty !== "AKP") continue;
+      const derived = createPublicKey(createPrivateKey({ key: jwk, format: "jwk" })).export({ format: "jwk" });
+      assert.equal(derived.pub, jwk.pub, name);
+      assert.equal(derived.alg, jwk.alg, name);
     }
   });
 
@@ -204,6 +234,21 @@ describe("gen.mjs: JWS compact", () => {
       const [h, p, s] = parts(tokenOf({ header: { alg }, payload: '{"sub":"x"}', key: "ed25519" }));
       assert.ok(verify(null, Buffer.from(`${h}.${p}`, "ascii"), pub("ed25519"), unb64u(s)), alg);
     }
+  });
+
+  it("signs ML-DSA-44/65/87 (RFC 9964 §5) with the AKP key of the same alg, and each verifies", () => {
+    for (const [alg, name, len] of [
+      ["ML-DSA-44", "ml-dsa-44", 2420],
+      ["ML-DSA-65", "ml-dsa-65", 3309],
+      ["ML-DSA-87", "ml-dsa-87", 4627],
+    ]) {
+      const [h, p, s] = parts(tokenOf({ header: { alg, typ: "JWT" }, payload: '{"sub":"x"}', key: name }));
+      assert.equal(unb64u(s).length, len, alg);
+      assert.ok(verify(null, Buffer.from(`${h}.${p}`, "ascii"), pub(name), unb64u(s)), alg);
+    }
+    // RFC 9964 §3: the key's alg names its parameter set, so it must equal the header's.
+    assert.throws(() => tokenOf({ header: { alg: "ML-DSA-44" }, payload: "{}", key: "ml-dsa-65" }), /ML-DSA-44/);
+    assert.throws(() => tokenOf({ header: { alg: "ML-DSA-65" }, payload: "{}", key: "p256" }), /AKP/);
   });
 
   it("signs raw payload octets given as base64url, even when they are not UTF-8", () => {

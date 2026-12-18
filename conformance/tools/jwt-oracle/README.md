@@ -32,7 +32,7 @@ If the spec entry gives a `source` (for example `"RFC 7519 §3.1"`), that comes 
 ## Reproducibility
 
 - **HMAC (HS256/384/512) and EdDSA/Ed25519 entries are deterministic.** A re-run produces the same bytes; the self-check runs a spec twice and compares the files.
-- **ECDSA (ES256/384/512) signatures and every JWE are randomized.** OpenSSL's ECDSA, the CEK, the IV and the ECDH ephemeral key come from OpenSSL's CSPRNG. A re-run gives different, equally valid bytes. Commit them once, and regenerate only on purpose.
+- **ECDSA (ES256/384/512) and ML-DSA signatures and every JWE are randomized.** OpenSSL signs ML-DSA hedged (FIPS 204 Algorithm 2). OpenSSL's ECDSA, the CEK, the IV and the ECDH ephemeral key come from OpenSSL's CSPRNG. A re-run gives different, equally valid bytes. Commit them once, and regenerate only on purpose.
 - `source` contains the Node and OpenSSL versions, so a run on other versions changes that string even for deterministic entries.
 
 ## Spec format
@@ -68,7 +68,7 @@ Anywhere in an entry (including `input.jwks`, a `jws.header`'s embedded `jwk`, a
 | Reference | Becomes |
 |---|---|
 | `{ "$key": "<name>" }` | the JWK from `keys.json`, private members included |
-| `{ "$public": "<name>" }` | its public part: `d` removed (EC, OKP; RFC 7518 §6.2.2, RFC 8037 §2), RSA private members removed (§6.3.2). An `oct` key has no public part; that is an error, so use `$key`. |
+| `{ "$public": "<name>" }` | its public part: `d` removed (EC, OKP; RFC 7518 §6.2.2, RFC 8037 §2), RSA private members removed (§6.3.2), `priv` removed (AKP; RFC 9964 §4). An `oct` key has no public part; that is an error, so use `$key`. |
 | `{ "$oct_from": "<name>", "encoding": "spki-pem" \| "spki-der" \| "jwk-n" }` | an `oct` JWK whose octets are that public key's SPKI PEM text, SPKI DER, or RSA modulus: the HMAC key of an RFC 8725 §2.1 algorithm-confusion token |
 
 Each takes an optional `"with": { ... }` merged over the result; a `null` value deletes the member (for example `{"$public": "p256-kid-a", "with": {"use": "enc"}}` or `{"$key": "oct-32-kid-hs-32", "with": {"kid": null}}`). Other `$`-prefixed members are left alone.
@@ -94,6 +94,7 @@ Signing:
 - `HS256`, `HS384`, `HS512`: HMAC (RFC 7518 §3.2) with an `oct` key at least as long as the hash output. A shorter key is refused.
 - `ES256`, `ES384`, `ES512`: ECDSA on P-256, P-384, P-521 with R ‖ S output (RFC 7518 §3.4, `dsaEncoding: "ieee-p1363"`). The generator checks each signature with `crypto.verify`.
 - `EdDSA` (RFC 8037 §3.1) and `Ed25519` (RFC 9864 §2.2) with an Ed25519 key.
+- `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (RFC 9964 §5): pure ML-DSA with the empty context, with an `AKP` private key (`pub` and `priv`) whose `alg` is the signing alg (RFC 9964 §3). The generator checks each signature with `crypto.verify`.
 - `none`: an empty signature (RFC 7519 §6.1), no key.
 - The signing input is ASCII(BASE64URL(protected) ‖ '.' ‖ BASE64URL(payload)) (RFC 7515 §5.1). When the protected header has `"b64": false`, it is BASE64URL(protected) ‖ '.' ‖ the payload octets, and the payload is written unencoded (RFC 7797 §3). A compact payload containing '.' is refused (RFC 7797 §5.2).
 - **RSA signing is refused** by the oracle: any `RS*`/`PS*` alg, or any RSA key. RS256/PS256 tokens to validate are RFC-published (for example RFC 7515 A.2) and pass through as entries without `jws`; polyjose's own RSA issuance (ADR 0067) is checked by `jwt.issue` round trips (`positive/issue-ps256-round-trip.json`) and by `jwt/rfc7519/a2-rs256-issue-exact.json`, whose token is derived with Python integers.
@@ -172,8 +173,9 @@ These are the fixed test keys that specs name. **They are test fixtures only.** 
 | `rsa-2048` | RSA public, 2048 bits | RFC 7520 §3.3 Figure 3 |
 | `rsa-2048-rfc7515-a2` | RSA public, 2048 bits | RFC 7515 A.2.1, `n` and `e` only |
 | `rsa-8200` | RSA public, 8200 bits | generated; private half never written |
+| `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | AKP, `alg` `ML-DSA-44`/`-65`/`-87` | RFC 9964 A.1: `pub` as printed, `priv` the all-zeros seed |
 
-Every entry's `source` member gives the exact origin. The RFC keys were copied from the already vendored vectors (`conformance/vectors/jws-rfc7515/`, `third_party/rfc7520/jws/`, `jwe/ecdh-es/`), never typed in.
+Every entry's `source` member gives the exact origin. The RFC keys were copied from the already vendored vectors (`conformance/vectors/jws-rfc7515/`, `third_party/rfc7520/jws/`, `jwe/ecdh-es/`, `jws-rfc9964/`), never typed in.
 
 **How the generated keys were made.** A one-off script ran once on 2026-11-06 with Node v24.21.0 and OpenSSL 3.5.8. It isn't kept, because the keys are fixed and re-running it would change them. It used:
 
@@ -187,10 +189,10 @@ Every entry's `source` member gives the exact origin. The RFC keys were copied f
 ## Self-check (`test/selfcheck.mjs`)
 
 - **RFC 7519 §3.1:** the HS256 token over the RFC's exact header and claims octets, with the RFC 7515 A.1 key, equals the RFC's token byte for byte. It also equals the vendored RFC 7515 A.1 `jws.sign` vector.
-- **ECDSA:** ES256/384/512 tokens verify with `crypto.verify` and `dsaEncoding: 'ieee-p1363'`. EdDSA and Ed25519 tokens verify.
+- **ECDSA:** ES256/384/512 tokens verify with `crypto.verify` and `dsaEncoding: 'ieee-p1363'`. EdDSA and Ed25519 tokens verify. ML-DSA-44/65/87 tokens have the FIPS 204 signature length and verify, and a key whose `alg` differs from the header's is refused.
 - **ECDH-ES+A128KW:** the nested token decrypts on a path the generator doesn't use: KeyObject `crypto.diffieHellman`, a separately written Concat KDF, `id-aes128-wrap` unwrap, AES-GCM. dir and A128KW tokens decrypt the same way.
 - **Determinism:** HS256/384/512, EdDSA and Ed25519 generation is deterministic. Two runs of a spec write identical files.
-- **Keys:** sources are present, EC/OKP private keys derive their public halves, RSA keys are public only, and `rsa-8200` is over 8192 bits.
+- **Keys:** sources are present, EC/OKP private keys derive their public halves, each AKP seed derives its `pub` and the ML-DSA keys equal the RFC 9964 A.1 public keys, RSA keys are public only, and `rsa-8200` is over 8192 bits.
 - **Features and refusals:** reference resolution, pass-through and `source`, the negative-entry features (corruption, `none`, forged signatures, RFC 7797, tampering, the flattened rewraps), and the refusals (RSA signing, wrong curves, short HMAC keys, unknown members, missing `expect`).
 
 panva/jose is deliberately not used, to keep the oracle dependency-free (feature 0004 research.md).

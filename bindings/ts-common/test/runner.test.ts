@@ -3,7 +3,7 @@
 import { assert, fs, path, process, test } from "../node/builtins.js";
 import { createApi } from "../src/api.js";
 import { runVectors, type VectorFile, type VectorResult } from "../conformance/runner.js";
-import { coded, type Fake } from "./fake-backend.js";
+import { b64uEncode, coded, type Fake } from "./fake-backend.js";
 import { toyBackend } from "./toy-backend.js";
 
 const FIXTURES = path.resolve(process.cwd(), "test/fixtures/vectors");
@@ -328,6 +328,28 @@ test("keys.generate_for checks the key is private, has exactly the RFC members, 
   assert.equal(reimport.status, "fail", "imports as another key");
   const ec = await one(fixture("keys/generate-for-a128kw.json"), toyBackend({ jwkGenerateForAlg: () => '{"kty":"EC","crv":"P-256","x":"a","y":"b","alg":"A128KW"}' }));
   assert.equal(ec.status, "fail", "an EC key without d is public");
+});
+
+test("keys.generate_for of an AKP key: exactly kty, alg, pub, priv, with the parameter set's pub length and a 32-octet priv (RFC 9964 §3-§4)", async () => {
+  const file = vector("keys/generate-for-ml-dsa-44.json", {
+    operation: "keys.generate_for",
+    input: { alg: "ML-DSA-44" },
+    expect: { ok: true, shape: { kty: "AKP", alg: "ML-DSA-44" } },
+  });
+  const b64 = (n: number): string => b64uEncode(new Uint8Array(n).fill(1));
+  const akp = (members: Record<string, unknown>) => toyBackend({ jwkGenerateForAlg: () => JSON.stringify({ kty: "AKP", alg: "ML-DSA-44", ...members }) });
+  assert.deepEqual(await one(file, akp({ pub: b64(1312), priv: b64(32) })).then((r) => [r.status, r.actual]), ["pass", { ok: true }]);
+  for (const [why, members, needle] of [
+    ["a pub of ML-DSA-65's length", { pub: b64(1952), priv: b64(32) }, /wrong pub or priv length/],
+    ["a priv of 33 octets", { pub: b64(1312), priv: b64(33) }, /wrong pub or priv length/],
+    ["no priv: a public key", { pub: b64(1312) }, /public key/],
+    ["a d instead of priv", { pub: b64(1312), d: b64(32) }, /public key/],
+    ["an extra member", { pub: b64(1312), priv: b64(32), kid: "x" }, /members/],
+  ] as const) {
+    const r = await one(file, akp(members));
+    assert.equal(r.status, "fail", why);
+    assert.match(r.reason ?? "", needle, why);
+  }
 });
 
 test("keys.generate_oct/_ec/_okp map to jwkGenerateOct/Ec/Okp; shape without alg; use_with round trip (ADR 0034 §6)", async () => {

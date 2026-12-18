@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 use super::pkcs1::RsaPrivateFields;
 use crate::error::Result;
 use crate::json::{Object, Value};
-use crate::jwk::{EcCurve, Jwk, OkpCurve};
+use crate::jwk::{AkpAlg, EcCurve, Jwk, OkpCurve};
 use crate::util::b64url_encode;
 
 /// A binary member: the unpadded base64url of `bytes` (RFC 7515 §2), held in
@@ -90,6 +90,25 @@ pub(crate) fn okp_jwk(crv: OkpCurve, x: &[u8], d: Option<&[u8]>, alg: Option<&st
         object.insert("d", b64url_member(d));
     }
     finish(object, alg)
+}
+
+/// An `AKP` private key (RFC 9964 §3–§4): `alg`, which names the ML-DSA
+/// parameter set, the public key `pub` and the 32-octet seed `priv`
+/// (ADR 0078 §7), so [`Jwk::from_object`] checks the lengths and that the
+/// seed derives `pub` (RFC 9964 §7.3–§7.4).
+///
+/// # Errors
+///
+/// [`Error::InvalidKey`](crate::Error::InvalidKey) for a wrong length or a
+/// seed whose public key is not `public`; whatever [`Jwk::from_object`]
+/// returns.
+pub(crate) fn akp_jwk(alg: AkpAlg, public: &[u8], seed: &[u8]) -> Result<Jwk> {
+    let mut object = Object::new();
+    object.insert("kty", "AKP");
+    object.insert("alg", alg.as_str());
+    object.insert("pub", b64url_member(public));
+    object.insert("priv", b64url_member(seed));
+    finish(object, None)
 }
 
 /// An `RSA` public key (RFC 7518 §6.3.1): modulus `n` and exponent `e` as
