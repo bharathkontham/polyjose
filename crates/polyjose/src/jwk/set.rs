@@ -897,7 +897,15 @@ fn import_member(member: &Value) -> Result<Option<Jwk>> {
     // including a JWK `alg` that is not supported (`RSA1_5`, `RSA-OAEP`)
     // or that the key cannot serve (RFC 7517 §4.4): such a key could never
     // be used, so leaving it out removes no usable candidate.
-    Ok(Jwk::from_object(object).ok())
+    let Ok(mut jwk) = Jwk::from_object(object) else {
+        return Ok(None);
+    };
+    // ADR 0081 §4: a member keeps `pub` as bytes and decodes it at each
+    // verification, so a set of AKP keys holds no decoded keys.
+    if let KeyMaterial::Akp(akp) = &mut jwk.material {
+        akp.mark_set_member();
+    }
+    Ok(Some(jwk))
 }
 
 /// Prints each key's own `Debug` (private members redacted), the skipped
@@ -979,6 +987,72 @@ mod tests {
             alg.as_str(),
             crate::util::b64url_encode(&public)
         )
+    }
+
+    /// ADR 0081 §4: a JWK Set member never keeps its decoded ML-DSA public
+    /// key. Verifying through `jwt::verify(.., Keys::Set(..))` decodes `pub`
+    /// once per member tried, at every verification; so does a clone of the
+    /// set, and the public part or a clone of a member (ADR 0081 §5).
+    #[test]
+    fn set_members_decode_pub_at_every_try() {
+        use crate::jwt::{self, Claims, FixedClock, IssueOptions, Keys, Policy};
+        use crate::test_counters::ml_dsa_public_decodes as decodes;
+
+        for (alg, akp_alg) in [
+            (SigningAlg::MlDsa44, AkpAlg::MlDsa44),
+            (SigningAlg::MlDsa65, AkpAlg::MlDsa65),
+            (SigningAlg::MlDsa87, AkpAlg::MlDsa87),
+        ] {
+            let seed = [21u8; 32];
+            let public = crate::jwk::akp_public_key_of_seed(akp_alg, &seed);
+            let e = crate::util::b64url_encode;
+            let signer = Jwk::from_json(
+                format!(
+                    r#"{{"kty":"AKP","alg":"{}","pub":"{}","priv":"{}"}}"#,
+                    akp_alg.as_str(),
+                    e(&public),
+                    e(&seed)
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let token =
+                jwt::sign(&Claims::new(), &IssueOptions::new(alg.clone()), &signer).unwrap();
+            // Two candidates without `kid`: another key first, then the
+            // signer's public key, so each verification tries both.
+            let set = JwkSet::from_json(
+                format!(
+                    r#"{{"keys":[{},{}]}}"#,
+                    akp(akp_alg, 22),
+                    signer.to_public().unwrap().to_json().as_str()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let clock = FixedClock(0);
+            let algs = [alg.clone()];
+            let policy = Policy::new(&clock, &algs).unwrap().allow_missing_exp();
+            let (results, n) = decodes::count(|| {
+                (0..3)
+                    .map(|_| jwt::verify(&token, Keys::Set(&set), &policy).is_ok())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(results, [true; 3], "{alg}");
+            assert_eq!(n, 6, "{alg}: 2 tries per verification, 1 decode per try");
+            let copy = set.clone();
+            let (ok, n) = decodes::count(|| {
+                (0..2).all(|_| jwt::verify(&token, Keys::Set(&copy), &policy).is_ok())
+            });
+            assert!(ok, "{alg}");
+            assert_eq!(n, 4, "{alg}: a cloned set keeps the mark");
+            for member in [set.keys()[1].clone(), set.keys()[1].to_public().unwrap()] {
+                let (ok, n) = decodes::count(|| {
+                    (0..2).all(|_| jwt::verify(&token, Keys::One(&member), &policy).is_ok())
+                });
+                assert!(ok, "{alg}");
+                assert_eq!(n, 2, "{alg}: a member's copy keeps the mark");
+            }
+        }
     }
 
     /// DoS regression (0001 security review, F01): a JWK Set with 10 000
