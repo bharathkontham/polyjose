@@ -13,7 +13,8 @@
 #      `export declare const` list, `export declare function`, `export { ... } from`) must be the
 #      names of the facade it re-exports, the inventory's operations and objects that exist in
 #      mode js (an adapter export marked for node but not js, such as keyFromJwk, is not
-#      re-exported, ADR 0075 §2), plus the host idiom of NODE_INDEX_IDIOM, and it must re-export
+#      re-exported, ADR 0075 §2), plus the host idiom of NODE_INDEX_IDIOM (a type alias such as
+#      `export type Key = KeyObject;` adds no value name), and it must re-export
 #      the facade's records
 #      (`export type * from "./facade/api.js"`; their names are the js mode's,
 #      checked on the same bindings/ts-common sources). A difference is reported as an `error` line that
@@ -145,6 +146,8 @@ function names(s,    i, c, prev, depth, name, expect, quote) {
   next
 }
 /^export type \* from "\.\/facade\/api\.js";[ \t]*$/ { reexport = 1; next }
+# A type alias (`export type Key = KeyObject;`, the key object classes' type names) adds no value.
+/^export type [A-Za-z_$][A-Za-z0-9_$]* = [^;]*;[ \t]*$/ { next }
 /^export \{[^}]*\} from "[^"]*";[ \t]*$/ {
   s = $0; sub(/^export \{/, "", s); sub(/\}.*/, "", s)
   n = split(s, part, ",")

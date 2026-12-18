@@ -1,8 +1,8 @@
 // The JS conformance runner (conformance/README.md "Rules for every runner", ADR 0034 results)
 // over the fixture vectors, through the real facade and the toy backend.
 import { assert, fs, path, process, test } from "../node/builtins.js";
-import { createApi } from "../src/api.js";
-import { runVectors, type VectorFile, type VectorResult } from "../conformance/runner.js";
+import { createApi, type Key } from "../src/api.js";
+import { runVectors, runVectorsReport, type VectorFile, type VectorResult } from "../conformance/runner.js";
 import { b64uEncode, coded, type Fake } from "./fake-backend.js";
 import { toyBackend } from "./toy-backend.js";
 
@@ -172,13 +172,15 @@ test("jwt.issue {ok:true}: shape check, then a round trip validating alg and cla
 test("jwt.issue makes exactly the README calls: jwtSign, then jwtEncryptNested, no jwkParse pre-check (B02)", async () => {
   const fake = toyBackend();
   assert.equal((await one(fixture("jwt/issue-encrypted.json"), fake)).status, "pass");
+  // Then the key mode (README "Key mode"): the key object first, jwtSign with it, and the nested
+  // encryption with JWK text.
   assert.deepEqual(
     fake.calls.filter((c) => c.op !== "errorCodes").map((c) => c.op),
-    ["jwtSign", "jwtEncryptNested"],
+    ["jwtSign", "jwtEncryptNested", "keyFromJwk", "jwtSignWithKey", "jwtEncryptNested"],
   );
   const signed = toyBackend();
   await one(fixture("jwt/issue-typ-null-exact.json"), signed);
-  assert.deepEqual(signed.calls.filter((c) => c.op !== "errorCodes").map((c) => c.op), ["jwtSign"]);
+  assert.deepEqual(signed.calls.filter((c) => c.op !== "errorCodes").map((c) => c.op), ["jwtSign", "keyFromJwk", "jwtSignWithKey"]);
   // An encrypt.key the library refuses is the outcome of jwtEncryptNested, after jwtSign.
   const badEncKey = toyBackend({ jwtEncryptNested: () => { throw coded("InvalidKey", "k"); } });
   const result = await one(fixture("jwt/issue-encrypted.json"), badEncKey);
@@ -537,4 +539,54 @@ test("util.decode_* map to the three unverified decodes: the token as written, h
   assert.deepEqual(results.map((r) => r.status), ["pass", "pass", "pass", "fail"]);
   assert.deepEqual(fake.of("decodeProtectedHeaderUnverified").map((c) => c.args), [["a.b.c.d.e"]]);
   assert.deepEqual(fake.of("decodeJwtUnverified").map((c) => c.args), [[" a.b.c"]]);
+});
+
+// --- Key mode (conformance/README.md "Key mode", ADR 0075 §2) ------------------------------------
+
+test("key mode: each passing vector with a key-object form runs again with key objects, and the count is reported", async () => {
+  const fake = toyBackend();
+  const report = await runVectorsReport(createApi(fake.backend), fixtureFiles(), { schema: SCHEMA });
+  assert.deepEqual(report.results.filter((r) => r.status === "fail"), []);
+  // The forms of README "Key mode": no multi-signer or JSON-serialised signing or encryption, no
+  // key generation, import or selection.
+  const keyed = report.results.filter(
+    (r) =>
+      r.status === "pass" &&
+      ["jwk.thumbprint", "jws.verify", "jwe.decrypt", "jwt.validate", "jwt.issue"].includes(r.op),
+  ).length;
+  assert.ok(report.keyModeEqual >= keyed && keyed > 0, `${report.keyModeEqual} >= ${keyed}`);
+  for (const op of ["jwsSignCompactWithKey", "jwsVerifyCompactWithKey", "jweDecryptCompactWithKey", "jwtSignWithKey", "jwtVerifyWithKey", "jwtVerifyWithKeySet", "jwtDecryptNestedWithKey"] as const) {
+    assert.ok(fake.of(op).length > 0, `${op} ran`);
+  }
+  assert.equal(fake.of("jwsSignGeneral").length, 1, "a general JWS has no key mode");
+});
+
+test("key mode: an outcome that differs from the text mode fails the vector, naming both", async () => {
+  const differs = toyBackend({ jwtSignWithKey: () => "a.b.other" } as never);
+  const signed = await one(fixture("jwt/issue-typ-null-exact.json"), differs);
+  assert.equal(signed.status, "fail");
+  assert.match(signed.reason ?? "", /key mode: the text mode gave success .*, key objects gave success .*a\.b\.other/);
+  const refused = toyBackend({ keyFromJwk: () => { throw coded("InvalidKey", "k"); } } as never);
+  const verify = await one(fixture("jws/verify-compact-limits.json"), refused);
+  assert.equal(verify.status, "fail");
+  assert.match(verify.reason ?? "", /key objects gave error InvalidKey/);
+});
+
+test("key mode: every key object the runner makes is disposed when its execution ends", async () => {
+  const fake = toyBackend();
+  const released: unknown[] = [];
+  const api = createApi(fake.backend);
+  const Original = api.Key;
+  const tracking = Object.assign(Object.create(api) as typeof api, {
+    Key: class extends Original {
+      static override async fromJwk(jwk: string): Promise<Key> {
+        const key = await Original.fromJwk(jwk);
+        const dispose = key.dispose.bind(key);
+        Object.defineProperty(key, "dispose", { value: () => { released.push(key); dispose(); } });
+        return key;
+      }
+    },
+  });
+  await runVectors(tracking, [fixture("jwt/validate-nested.json")], { schema: SCHEMA });
+  assert.equal(released.length, 2, "the decrypt key and the verify key");
 });

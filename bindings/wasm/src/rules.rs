@@ -28,12 +28,14 @@ use std::path::{Path, PathBuf};
 const IDENTIFIER_PARAMS: [&str; 5] = ["alg", "crv", "form", "format", "hash"];
 
 /// Identifier parameters that are optional, as `Option<String>` (wasm-bindgen maps JS
-/// `undefined` and `null` to `None`): only the thumbprint `hash` (ADR 0054 §9, BACKEND.md).
-const OPTIONAL_IDENTIFIER_PARAMS: [&str; 1] = ["hash"];
+/// `undefined` and `null` to `None`): the thumbprint `hash` (ADR 0054 §9, BACKEND.md) and the
+/// `alg` a key object may be bound to (ADR 0075 §3).
+const OPTIONAL_IDENTIFIER_PARAMS: [&str; 2] = ["alg", "hash"];
 
 /// Exports allowed to return an owned `String`: results that carry no secret (ADR 0030 §7.2):
-/// the version, a public JWK, thumbprints (RFC 7638 §7) and JWE ciphertext (RFC 7516).
-const PUBLIC_STRING_RESULTS: [&str; 7] = [
+/// the version, a public JWK, thumbprints (RFC 7638 §7), JWE ciphertext (RFC 7516), and a key
+/// object's public members (`kty`, `publicJwk`, `thumbprint`; ADR 0076 §5).
+const PUBLIC_STRING_RESULTS: [&str; 11] = [
     "version",
     "jwkToPublic",
     "jwkThumbprint",
@@ -41,6 +43,10 @@ const PUBLIC_STRING_RESULTS: [&str; 7] = [
     "jweEncryptCompact",
     "jweEncryptJson",
     "jwtEncryptNested",
+    "jweEncryptCompactWithKey",
+    "kty",
+    "publicJwk",
+    "thumbprint",
 ];
 
 /// One `#[wasm_bindgen(js_name = …)] pub fn` of the adapter.
@@ -50,6 +56,9 @@ struct Export {
     params: Vec<(String, String)>,
     returns: String,
     body: String,
+    /// A member of an exported class (a key object, ADR 0075 §1): it has a `&self` receiver and
+    /// is not an operation of the inventory.
+    method: bool,
 }
 
 fn src_dir() -> PathBuf {
@@ -131,6 +140,15 @@ fn exports() -> Vec<Export> {
             let name_start = attr + "#[wasm_bindgen(js_name = ".len();
             let name_end = name_start + text[name_start..].find(')').unwrap_or(0);
             let js_name = text[name_start..name_end].to_owned();
+            // An exported class (a key object's handle) is not a function: skip its attribute.
+            if text[name_end..]
+                .trim_start_matches([')', ']'])
+                .trim_start()
+                .starts_with("pub struct ")
+            {
+                from = name_end;
+                continue;
+            }
             let fn_at = name_end
                 + text[name_end..]
                     .find("pub fn ")
@@ -145,8 +163,11 @@ fn exports() -> Vec<Export> {
                 .collect::<Vec<_>>()
                 .join(" ");
             let (body, end) = balanced(&text, brace, ('{', '}'));
+            // A method's receiver (`&self` of a key object's member) is not a parameter.
+            let method = split_top(params).iter().any(|p| p == "&self");
             let params = split_top(params)
                 .into_iter()
+                .filter(|p| p != "&self")
                 .map(|p| {
                     let (n, t) = p
                         .split_once(':')
@@ -160,6 +181,7 @@ fn exports() -> Vec<Export> {
                 params,
                 returns,
                 body: body.to_owned(),
+                method,
             });
             from = end;
         }
@@ -202,6 +224,8 @@ fn borrowed_and_other_parameters_are_public_only() {
         for (name, ty) in &e.params {
             let ok = match ty.as_str() {
                 "String" | "Vec<u8>" | "u32" | "bool" | "&JsValue" => true,
+                // A borrowed key object: the key stays in its surface owner (ADR 0076 §1).
+                "&JsKey" | "&JsKeySet" => true,
                 "&str" => IDENTIFIER_PARAMS.contains(&name.as_str()),
                 "Option<String>" => OPTIONAL_IDENTIFIER_PARAMS.contains(&name.as_str()),
                 _ => false,
@@ -349,7 +373,7 @@ fn inventory_ops() -> BTreeSet<String> {
 fn every_inventory_operation_is_exported_once() {
     let ops = inventory_ops();
     let mut exported = BTreeSet::new();
-    for e in exports() {
+    for e in exports().into_iter().filter(|e| !e.method) {
         assert!(
             exported.insert(e.js_name.clone()),
             "{} exported twice",

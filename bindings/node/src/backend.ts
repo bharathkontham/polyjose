@@ -50,7 +50,7 @@
  * platform detection, and each refusal.
  */
 
-import type { Backend } from "./facade/backend.js";
+import type { Backend, BackendKey, BackendKeySet } from "./facade/backend.js";
 import type * as Binding from "./binding.js";
 
 // Node built-ins without @types/node (ADR 0047: typescript is the only dev-dependency), as in
@@ -338,7 +338,16 @@ const binding = loadBinding(
  * the result types are the contract's (BACKEND.md), proven by the conformance run.
  */
 type AcceptsFacadeArguments = {
-  readonly [K in Exclude<keyof Backend, "ready">]: (...args: Parameters<Backend[K]>) => unknown;
+  readonly [K in Exclude<keyof Backend, "ready">]: (...args: AsBinding<Parameters<Backend[K]>>) => unknown;
+};
+
+/**
+ * The facade's arguments with each key object handle as the binding's class: a handle the facade
+ * passes to a `…WithKey` operation is one this binding's `keyFromJwk` or `keySetFromJwks` made
+ * (BACKEND.md "Key objects"), which the facade types structurally for both packages.
+ */
+type AsBinding<A extends readonly unknown[]> = {
+  [I in keyof A]: A[I] extends BackendKey ? Binding.KeyHandle : A[I] extends BackendKeySet ? Binding.KeySetHandle : A[I];
 };
 
 /** The native addon, typed as the facade's backend. */

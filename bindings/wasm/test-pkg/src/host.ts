@@ -108,10 +108,12 @@ export function writeResults(root: string, runner: string, doc: unknown): number
     return 1;
   }
   const results = d.results as VectorResult[];
+  // The key-mode count is printed, not written: the results file stays ADR 0034 §2's.
+  const { keyModeEqual, ...document } = d as Record<string, unknown>;
   const outDir = path.join(root, "target", "conformance");
   fs.mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, `${runner}.json`);
-  fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+  fs.writeFileSync(file, `${JSON.stringify(document, null, 2)}\n`);
   const failures = results.filter((r) => r.status === "fail");
   for (const f of failures) process.stderr.write(`  FAIL ${f.reason ?? f.id}\n`);
   const passed = results.filter((r) => r.status === "pass").length;
@@ -119,5 +121,10 @@ export function writeResults(root: string, runner: string, doc: unknown): number
   process.stdout.write(
     `conformance (${runner}): ${passed} passed, ${failures.length} failed, ${skipped} skipped of ${results.length}; vectors_digest ${d.vectors_digest}; wrote ${file}\n`,
   );
+  if (typeof keyModeEqual !== "number" || keyModeEqual === 0) {
+    process.stderr.write(`conformance (${runner}): the runtime reported no key-mode vector (conformance/README.md "Key mode")\n`);
+    return 1;
+  }
+  if (failures.length === 0) process.stdout.write(`conformance (${runner}): key mode: ${keyModeEqual} vectors, all equal\n`);
   return failures.length === 0 && passed + skipped === results.length ? 0 : 1;
 }

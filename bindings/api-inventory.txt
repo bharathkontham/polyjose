@@ -146,25 +146,25 @@ enum PlatformKeyError only surface kotlin swift
 ## decryptKey and verifyKey of jwtDecryptNested; decryptKey, and jwks (a KeySet) of
 ## jwtDecryptNestedWithJwks; jwks (a KeySet) of jwtVerifyWithJwks; and the key of the only recipient
 ## of jweEncryptCompact, when recipients holds exactly one entry.
-op keyFromJwk only surface
-op keySetFromJwks only surface
-op jwsSignCompactWithKey only surface kotlin swift
-op jwsVerifyCompactWithKey only surface kotlin swift
-op jwsVerifyJsonWithKey only surface kotlin swift
-op jweEncryptCompactWithKey only surface kotlin swift
-op jweDecryptCompactWithKey only surface kotlin swift
-op jweDecryptJsonWithKey only surface kotlin swift
-op jwtSignWithKey only surface kotlin swift
-op jwtVerifyWithKey only surface kotlin swift
-op jwtVerifyWithKeySet only surface kotlin swift
-op jwtDecryptNestedWithKey only surface kotlin swift
-op jwtDecryptNestedWithKeySet only surface kotlin swift
+op keyFromJwk only surface node wasm
+op keySetFromJwks only surface node wasm
+op jwsSignCompactWithKey only surface node wasm kotlin swift
+op jwsVerifyCompactWithKey only surface node wasm kotlin swift
+op jwsVerifyJsonWithKey only surface node wasm kotlin swift
+op jweEncryptCompactWithKey only surface node wasm kotlin swift
+op jweDecryptCompactWithKey only surface node wasm kotlin swift
+op jweDecryptJsonWithKey only surface node wasm kotlin swift
+op jwtSignWithKey only surface node wasm kotlin swift
+op jwtVerifyWithKey only surface node wasm kotlin swift
+op jwtVerifyWithKeySet only surface node wasm kotlin swift
+op jwtDecryptNestedWithKey only surface node wasm kotlin swift
+op jwtDecryptNestedWithKeySet only surface node wasm kotlin swift
 
 # Members return public data only: the bound alg (or none), kty, crv, kid, whether it holds secret
 # material, the public JWK (JSON text; JS: an object) and the RFC 7638 thumbprint (hash optional, as
 # for jwkThumbprint). No member returns private key material (ADR 0076 §5).
-object Key only surface kotlin swift
-  member fromJwk only kotlin swift
+object Key only surface js kotlin swift
+  member fromJwk only js kotlin swift
   member alg
   member kty
   member crv
@@ -172,10 +172,12 @@ object Key only surface kotlin swift
   member isPrivate
   member publicJwk
   member thumbprint
+  member dispose only js
   member close only kotlin swift
 
-object KeySet only surface kotlin swift
-  member fromJwks only kotlin swift
+object KeySet only surface js kotlin swift
+  member fromJwks only js kotlin swift
+  member dispose only js
   member close only kotlin swift
 
 # Kotlin internal-use names of the generated handle class and functions behind the hand-written
@@ -259,7 +261,7 @@ record JweRecipient
 
 # The options of jweEncryptCompactWithKey (ADR 0075 §2): JweEncryptOptions for exactly one recipient,
 # whose key and alg are arguments, with that recipient's other JweRecipient members.
-record JweEncryptWithKeyOptions only surface kotlin swift
+record JweEncryptWithKeyOptions only surface node kotlin swift
   field enc
   field protectedHeader?
   field sharedUnprotectedHeader?

@@ -45,7 +45,82 @@ export const OPERATIONS = [
   "jwtDecryptNestedWithJwks",
 ] as const;
 
-export type Operation = (typeof OPERATIONS)[number];
+/** The backend's key-object operations (ADR 0075 §1-§2): backend contract, not public API. */
+export const KEY_OPERATIONS = [
+  "keyFromJwk",
+  "keySetFromJwks",
+  "jwsSignCompactWithKey",
+  "jwsVerifyCompactWithKey",
+  "jwsVerifyJsonWithKey",
+  "jweEncryptCompactWithKey",
+  "jweDecryptCompactWithKey",
+  "jweDecryptJsonWithKey",
+  "jwtSignWithKey",
+  "jwtVerifyWithKey",
+  "jwtVerifyWithKeySet",
+  "jwtDecryptNestedWithKey",
+  "jwtDecryptNestedWithKeySet",
+] as const;
+
+export type Operation = (typeof OPERATIONS)[number] | (typeof KEY_OPERATIONS)[number];
+
+/**
+ * A fake `KeyHandle` (BACKEND.md "Key objects"): public metadata, a release count, and the
+ * surface's `InvalidKey` ("key was released") from every member after `release()`.
+ */
+export interface FakeKeyMeta {
+  alg?: string;
+  kty: string;
+  crv?: string;
+  kid?: string;
+  isPrivate: boolean;
+  publicJwk: string;
+}
+
+export class FakeKeyHandle {
+  released = 0;
+  readonly #meta: FakeKeyMeta;
+  constructor(meta: FakeKeyMeta) {
+    this.#meta = meta;
+  }
+  #live(): FakeKeyMeta {
+    if (this.released > 0) throw coded("InvalidKey", "invalid key: key was released");
+    return this.#meta;
+  }
+  alg(): string | null {
+    return this.#live().alg ?? null;
+  }
+  kty(): string {
+    return this.#live().kty;
+  }
+  crv(): string | null {
+    return this.#live().crv ?? null;
+  }
+  kid(): string | null {
+    return this.#live().kid ?? null;
+  }
+  isPrivate(): boolean {
+    return this.#live().isPrivate;
+  }
+  publicJwk(): string {
+    return this.#live().publicJwk;
+  }
+  thumbprint(hash: string | undefined): string {
+    this.#live();
+    return `tp:${String(hash)}`;
+  }
+  release(): void {
+    this.released++;
+  }
+}
+
+/** A fake `KeySetHandle`. */
+export class FakeKeySetHandle {
+  released = 0;
+  release(): void {
+    this.released++;
+  }
+}
 
 export interface Call {
   readonly op: string;
@@ -126,7 +201,7 @@ export function fakeBackend(options: FakeOptions = {}): Fake {
     base64urlDecode: ((text: string) => b64uDecode(text)) as Handler,
   };
   const backend: Record<string, unknown> = {};
-  for (const op of OPERATIONS) {
+  for (const op of [...OPERATIONS, ...KEY_OPERATIONS]) {
     backend[op] = (...args: unknown[]) => {
       calls.push({ op, args: args.map(snapshot), received: args });
       const handler = handlers[op] ?? defaults[op];

@@ -101,6 +101,7 @@ async function main(): Promise<number> {
     { type: "ESModule", path: path.join(stage, "dist", "results.js") },
     { type: "ESModule", path: path.join(stage, "dist", "security-checks.js") },
     { type: "ESModule", path: path.join(stage, "dist", "ml-dsa-checks.js") },
+    { type: "ESModule", path: path.join(stage, "dist", "key-object-checks.js") },
     // workerd resolves an import as a module name relative to the importing module's name, so the
     // worker's `@polyjose/wasm` is `dist/@polyjose/wasm`; it re-exports the resolved entry by its
     // absolute name.

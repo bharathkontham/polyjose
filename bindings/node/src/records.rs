@@ -7,7 +7,8 @@
 //! - **Inputs** (`object_to_js = false`) are read on the JS thread and converted at once, in the
 //!   `#[napi]` function, into the surface record that the task owns. Two ways:
 //!   - the records that hold bytes, or that follow a byte argument (`JwsSignOptions`,
-//!     `JwsSigner`, `JwsVerifyOptions`, `JweRecipient`, `JweEncryptOptions`), are declared here
+//!     `JwsSigner`, `JwsVerifyOptions`, `JweRecipient`, `JweEncryptOptions`,
+//!     `JweEncryptWithKeyOptions`), are declared here
 //!     for their TypeScript type only (`object_from_js = false`): the function takes them as a
 //!     plain [`Object`], whose conversion runs no JS, and reads them field by field with
 //!     [`Object::get`] (their `read` functions). Every reading of a property can run a JS getter,
@@ -322,6 +323,58 @@ impl JweEncryptOptions<'_> {
                 .iter()
                 .map(JweRecipient::read)
                 .collect::<napi::Result<_>>()?,
+        })
+    }
+}
+
+/// Options of `jweEncryptCompactWithKey` (ADR 0075 §2): [`JweEncryptOptions`] for exactly one
+/// recipient, whose key and `alg` are arguments, with that recipient's other [`JweRecipient`]
+/// members (RFC 7516 §5.1, §7.1; RFC 7518 §4). It holds no key.
+#[napi(object, object_to_js = false, object_from_js = false)]
+pub struct JweEncryptWithKeyOptions<'a> {
+    /// The content encryption algorithm, as registered (RFC 7518 §5.1).
+    pub enc: String,
+    /// The JWE Protected Header as JSON text (RFC 7516 §7.2.1).
+    pub protected_header: Option<String>,
+    /// The JWE Shared Unprotected Header as JSON text (RFC 7516 §7.2.1).
+    pub shared_unprotected_header: Option<String>,
+    /// The JWE AAD (RFC 7516 §5.1 step 14). Secret (ADR 0050 §4).
+    pub aad: Option<Uint8ArraySlice<'a>>,
+    /// Compress with DEFLATE before encryption (RFC 7516 §4.1.3). Absent: no compression.
+    pub compress: Option<bool>,
+    /// The recipient's JWE Per-Recipient Unprotected Header as JSON text (RFC 7516 §7.2.1).
+    pub header: Option<String>,
+    /// The ECDH-ES `apu` (RFC 7518 §4.6.1.2).
+    pub apu: Option<Uint8ArraySlice<'a>>,
+    /// The ECDH-ES `apv` (RFC 7518 §4.6.1.3).
+    pub apv: Option<Uint8ArraySlice<'a>>,
+    /// The PBES2 iteration count (RFC 7518 §4.8.1.2).
+    #[napi(js_name = "p2c")]
+    pub p2c: Option<u32>,
+    /// The PBES2 salt input length, in octets (RFC 7518 §4.8.1.1).
+    #[napi(js_name = "p2sLen")]
+    pub p2s_len: Option<u32>,
+}
+
+impl JweEncryptWithKeyOptions<'_> {
+    /// Reads a JS `JweEncryptWithKeyOptions` into the surface record: the byte fields first, each
+    /// copied at once (the secret `aad` into its zeroizing owner), then the other fields (see the
+    /// module docs).
+    pub(crate) fn read(obj: &Object<'_>) -> napi::Result<surface::JweEncryptWithKeyOptions> {
+        let aad = copied_bytes(obj, "aad")?.map(SecretBytes::from);
+        let apu = copied_bytes(obj, "apu")?;
+        let apv = copied_bytes(obj, "apv")?;
+        Ok(surface::JweEncryptWithKeyOptions {
+            aad,
+            apu,
+            apv,
+            enc: required(obj, "enc")?,
+            protected_header: obj.get("protectedHeader")?,
+            shared_unprotected_header: obj.get("sharedUnprotectedHeader")?,
+            compress: obj.get::<bool>("compress")?.unwrap_or_default(),
+            header: obj.get("header")?,
+            p2c: obj.get("p2c")?,
+            p2s_len: obj.get("p2sLen")?,
         })
     }
 }

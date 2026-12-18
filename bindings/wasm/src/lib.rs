@@ -6,7 +6,10 @@
 //! parsing, policy, defaults or crypto of its own (ADR 0030 §1, "the adapter test"). The shared
 //! TypeScript facade (`bindings/ts-common`) wraps these exports into the public, Promise-returning API.
 //!
-//! - [`util`], [`jwk`], [`keys`], [`jws`], [`jwe`], [`jwt`]: the operations.
+//! - [`util`], [`jwk`], [`keys`], [`jws`], [`jwe`], [`jwt`]: the operations, with the `…WithKey`
+//!   twins that take a key object (ADR 0075 §2).
+//! - [`key_object`]: `keyFromJwk`, `keySetFromJwks` and the `KeyHandle`/`KeySetHandle` classes the
+//!   facade's `Key` and `KeySet` hold (ADR 0075 §1, ADR 0076).
 //! - `read`: plain JS option objects to surface records with `js_sys::Reflect`; a wrong type is a
 //!   JS `TypeError` (ADR 0031 §3, "Records").
 //! - `write`: surface results to plain JS objects with camelCase members.
@@ -72,6 +75,7 @@ pub mod jwe;
 pub mod jwk;
 pub mod jws;
 pub mod jwt;
+pub mod key_object;
 pub mod keys;
 pub mod util;
 

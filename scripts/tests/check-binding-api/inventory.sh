@@ -150,19 +150,19 @@ run_check surface
 check "a member not in camelCase fails" 1 'member needs a camelCase name: member is_private'
 
 new_case member-only-outside-object-modes
+# Key is `only surface js kotlin swift` (ADR 0075 §1): wasm is not one of its modes. (The newline
+# keeps the match to Key's own member, not KeyHandle's `member isPrivate only kotlin`.)
 edit $inv '  member isPrivate
-' '  member isPrivate only js
+' '  member isPrivate only wasm
 '
 run_check surface
 check "a member marked for a mode its object is not marked for fails" 1 \
-  'api-inventory\.txt:[0-9]+: member only names js, which its object is not marked for' '^check-binding-api: inventory: FAIL$'
+  'api-inventory\.txt:[0-9]+: member only names wasm, which its object is not marked for' '^check-binding-api: inventory: FAIL$'
 
 new_case member-only-narrows
-edit $inv 'object Key only surface' 'object Key only surface js'
-edit $inv '  member isPrivate
-' '  member isPrivate
-  member dispose only js
-'
+# The inventory's own Key and KeySet: `member fromJwk only js`, `member dispose only js`, ... on an
+# object marked `only surface js`.
+grep -q '^  member dispose only js$' $inv || { echo "ERROR: the inventory has no js-only member"; exit 2; }
 run_check surface
 check "a member marked for one of its object's modes is left out of the others" 0 '^check-binding-api: surface: PASS '
 
