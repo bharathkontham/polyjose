@@ -370,7 +370,9 @@ run_platform() {
       # application turns on for ed25519-dalek: run the EdDSA unit tests and the whole vector
       # directory with its `legacy_compatibility`, which on its own accepts s + L (0034 T02). It
       # runs before the `rust` step because `conformance_vectors` also writes rust-core.json, the
-      # parity reference, which the default build below then writes last.
+      # parity reference, which the default build below then writes last. If the `rust` step fails
+      # before its tests write that file, the rust-core.json left behind comes from this
+      # legacy-feature build, and the run fails anyway.
       if have cargo; then run rust-ed25519-legacy cargo test -p polyjose --lib --test conformance --locked --features ed25519-dalek/legacy_compatibility -- jws::eddsa conformance_vectors
       else record rust-ed25519-legacy "SKIPPED (cargo missing)"; fi
       if have cargo; then run rust bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'

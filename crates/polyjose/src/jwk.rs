@@ -817,7 +817,8 @@ pub struct EcKey {
 /// The wipe covers [`DEAD_STACK_WIPE`] bytes below the caller's frame,
 /// which holds the temporaries of the moves above with a wide margin; the
 /// WASM memory test (`bindings/wasm/tests/memory.rs`, ADR 0030 §7) checks
-/// that no copy is left in the shipped and dev builds. Rust promises
+/// that no copy is left in its dev profile and at the shipped opt-level,
+/// before wasm-opt. Rust promises
 /// nothing about stack layout, so this is best-effort, as the wiping of
 /// upstream temporaries is everywhere else in polyjose.
 struct SecretBox<T>(Box<T>);
@@ -852,6 +853,10 @@ impl<T> core::ops::Deref for SecretBox<T> {
 
 /// The boxed value wipes its secret on drop (its own `Drop`).
 impl<T: ZeroizeOnDrop> ZeroizeOnDrop for SecretBox<T> {}
+
+/// Every variant's curve crate `SigningKey` wipes its scalar on drop
+/// (`ecdsa` 0.17.1 `impl Drop for SigningKey`).
+impl ZeroizeOnDrop for EcSigningKey {}
 
 /// [`SecretBox::new`]'s building step, in a frame of its own so that every
 /// temporary of the value lies in stack that [`wipe_dead_stack`] then
@@ -2702,6 +2707,7 @@ mod tests {
         assert_zeroize_on_drop::<k256::ecdsa::SigningKey>();
         assert_zeroize_on_drop::<SecretBox<ed25519_dalek::SigningKey>>();
         assert_zeroize_on_drop::<SecretBox<p256::ecdsa::SigningKey>>();
+        assert_zeroize_on_drop::<SecretBox<EcSigningKey>>();
         // The secret fields are `Zeroizing` buffers (checked by type), and
         // they hold the decoded octets.
         let oct = parse(&oct_json());

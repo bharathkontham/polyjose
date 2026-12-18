@@ -275,11 +275,16 @@ fn ec_key<R: TryCryptoRng + ?Sized>(crv: EcCurve, alg: Option<&str>, rng: &mut R
 /// [`ec_jwk_from_copy`] wipes once the JWK holds it. Best-effort: among
 /// others, the `FieldBytes` that elliptic-curve 0.14.3's
 /// `field::uint_to_bytes` builds inside `to_bytes`, and its by-value
-/// return, are upstream copies the curve crate doesn't wipe. They, and the
-/// sampling candidates of [`generate_ec_secret`], lie in dead stack below
-/// this frame, which `jwk::wipe_dead_stack` overwrites before the JWK is
-/// built; a fragment in a live frame above it can remain (the WASM memory
-/// test records one for secp256k1).
+/// return, are upstream copies the curve crate doesn't wipe. In the WASM
+/// builds measured (the memory test's dev profile and the shipped
+/// opt-level, before wasm-opt), they and the sampling candidates of
+/// [`generate_ec_secret`] lie in dead stack below this frame, which
+/// `jwk::wipe_dead_stack` overwrites before the JWK is built; a fragment in
+/// a live frame above it can remain (the memory test records one for
+/// secp256k1). Native builds are not measured: with LTO the generation
+/// chain can be a single frame, so copies of a fresh `d` can stay in live
+/// stack the wipe doesn't reach. Native generation residue is best-effort
+/// and unchanged from 0.5.1.
 fn ec_jwk_from_secret<C>(crv: EcCurve, secret: &SecretKey<C>, alg: Option<&str>) -> Result<Jwk>
 where
     C: CurveArithmetic,
