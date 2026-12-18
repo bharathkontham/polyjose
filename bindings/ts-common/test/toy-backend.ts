@@ -231,5 +231,78 @@ export function toyBackend(overrides: Partial<Record<Operation, Handler>> = {}):
     }) as Handler,
     ...overrides,
   };
-  return fakeBackend({ handlers });
+  // Key objects (BACKEND.md "Key objects"): a toy handle keeps the JWK text, and each `…WithKey`
+  // twin calls its text operation's handler (an override included) with that text, so the
+  // runner's key mode meets the same toy outcomes.
+  const call = (op: Operation, ...args: unknown[]): unknown => {
+    const h = handlers[op];
+    if (h === undefined) throw new Error(`toy backend: ${op} is not scripted`);
+    return (h as (...a: unknown[]) => unknown)(...args);
+  };
+  const text = (handle: unknown): string => (handle as ToyKey).text;
+  const keyed: Partial<Record<Operation, Handler>> = {
+    keyFromJwk: ((jwk: string) => {
+      jwkImport(jwk);
+      return new ToyKey(jwk, call);
+    }) as Handler,
+    keySetFromJwks: ((jwks: string) => {
+      if (!Array.isArray((JSON.parse(jwks) as Obj)["keys"])) throw coded("InvalidKey", "no keys");
+      return new ToyKey(jwks, call);
+    }) as Handler,
+    jwsSignCompactWithKey: ((p: unknown, k: unknown, o: unknown) => call("jwsSignCompact", p, text(k), o)) as Handler,
+    jwsVerifyCompactWithKey: ((t: unknown, k: unknown, o: unknown) => call("jwsVerifyCompact", t, text(k), o)) as Handler,
+    jwsVerifyJsonWithKey: ((t: unknown, k: unknown, o: unknown) => call("jwsVerifyJson", t, text(k), o)) as Handler,
+    jweEncryptCompactWithKey: ((p: unknown, k: unknown, alg: string, o: Obj) => {
+      const { enc, protectedHeader, sharedUnprotectedHeader, aad, compress, ...recipient } = o;
+      const options: Obj = { enc, recipients: [{ ...recipient, alg, key: text(k) }] };
+      for (const [name, value] of Object.entries({ protectedHeader, sharedUnprotectedHeader, aad, compress })) if (value !== undefined) options[name] = value;
+      return call("jweEncryptCompact", p, options);
+    }) as Handler,
+    jweDecryptCompactWithKey: ((t: unknown, k: unknown, o: unknown) => call("jweDecryptCompact", t, text(k), o)) as Handler,
+    jweDecryptJsonWithKey: ((t: unknown, k: unknown, o: unknown) => call("jweDecryptJson", t, text(k), o)) as Handler,
+    jwtSignWithKey: ((c: unknown, k: unknown, o: unknown) => call("jwtSign", c, text(k), o)) as Handler,
+    jwtVerifyWithKey: ((t: unknown, k: unknown, o: unknown) => call("jwtVerify", t, text(k), o)) as Handler,
+    jwtVerifyWithKeySet: ((t: unknown, s: unknown, o: unknown) => call("jwtVerifyWithJwks", t, text(s), o)) as Handler,
+    jwtDecryptNestedWithKey: ((t: unknown, dk: unknown, d: unknown, k: unknown, v: unknown) =>
+      call("jwtDecryptNested", t, text(dk), d, text(k), v)) as Handler,
+    jwtDecryptNestedWithKeySet: ((t: unknown, dk: unknown, d: unknown, s: unknown, v: unknown) =>
+      call("jwtDecryptNestedWithJwks", t, text(dk), d, text(s), v)) as Handler,
+  };
+  return fakeBackend({ handlers: { ...keyed, ...handlers } });
+}
+
+/** A toy key handle: the JWK (or JWK Set) text, with the members the facade reads. */
+class ToyKey {
+  readonly text: string;
+  readonly #call: (op: Operation, ...args: unknown[]) => unknown;
+  constructor(text: string, call: (op: Operation, ...args: unknown[]) => unknown) {
+    this.text = text;
+    this.#call = call;
+  }
+  #jwk(): Obj {
+    return JSON.parse(this.text) as Obj;
+  }
+  alg(): unknown {
+    return this.#jwk()["alg"];
+  }
+  kty(): unknown {
+    return this.#jwk()["kty"];
+  }
+  crv(): unknown {
+    return this.#jwk()["crv"];
+  }
+  kid(): unknown {
+    return this.#jwk()["kid"];
+  }
+  isPrivate(): boolean {
+    const jwk = this.#jwk();
+    return jwk["kty"] === "oct" || "d" in jwk || "priv" in jwk;
+  }
+  publicJwk(): unknown {
+    return this.#call("jwkToPublic", this.text);
+  }
+  thumbprint(hash: string | undefined): unknown {
+    return this.#call("jwkThumbprint", this.text, hash);
+  }
+  release(): void {}
 }

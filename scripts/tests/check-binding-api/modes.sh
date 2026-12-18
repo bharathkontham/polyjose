@@ -55,6 +55,22 @@ only_modes() {
 all_modes_case() {
   new_case "$@"
   only_modes surface js
+  # The inventory marks the key-object adapter entries for node and wasm (ADR 0075 §2), modes this
+  # case removed: drop those two names from its `only` markers.
+  python3 -I -c '
+import re, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    lines = f.read().split("\n")
+out = []
+for line in lines:
+    head, sep, modes = line.partition(" only ")
+    if sep and not line.lstrip().startswith("#"):
+        line = head + sep + " ".join(m for m in modes.split() if m not in ("node", "wasm"))
+    out.append(line)
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out))
+' "$case_dir/bindings/api-inventory.txt" || lib_die "could not drop node and wasm from the inventory"
   fixture_mode kotlin "$echo_mode"
   fixture_mode swift 'MODE_KINDS="op"
 mode_derive() { skip "swift missing"; }'

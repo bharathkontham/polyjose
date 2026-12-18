@@ -42,6 +42,8 @@ import type {
   BackendJwtNestedVerified,
   BackendJwtUnverified,
   BackendJwtVerified,
+  BackendKey,
+  BackendKeySet,
 } from "./facade/backend.js";
 import init, * as glue from "./polyjose_wasm.js";
 import { PACKAGE_VERSION } from "./integrity.js";
@@ -157,6 +159,50 @@ function guarded<A extends unknown[], R>(call: (...args: A) => R): (...args: A) 
   };
 }
 
+/**
+ * The glue's key object handles (ADR 0075 §1, ADR 0076) behind the ones the facade holds. The
+ * facade gets a frozen object whose members are {@link guarded} calls into the glue handle; the
+ * glue handle, with its generated `free()`, stays in this module (ADR 0076 §3: release is
+ * `release()`, and the glue object is freed by wasm-bindgen's `FinalizationRegistry` once the
+ * facade's object, and so this one, is collected).
+ */
+const glueKeys = new WeakMap<object, glue.KeyHandle>();
+const glueKeySets = new WeakMap<object, glue.KeySetHandle>();
+
+function keyHandle(h: glue.KeyHandle): BackendKey {
+  const out: BackendKey = Object.freeze({
+    alg: guarded(() => h.alg()),
+    kty: guarded(() => h.kty()),
+    crv: guarded(() => h.crv()),
+    kid: guarded(() => h.kid()),
+    isPrivate: guarded(() => h.isPrivate()),
+    publicJwk: guarded(() => h.publicJwk()),
+    thumbprint: guarded((hash: string | undefined) => h.thumbprint(hash)),
+    release: guarded(() => h.release()),
+  });
+  glueKeys.set(out, h);
+  return out;
+}
+
+function keySetHandle(h: glue.KeySetHandle): BackendKeySet {
+  const out: BackendKeySet = Object.freeze({ release: guarded(() => h.release()) });
+  glueKeySets.set(out, h);
+  return out;
+}
+
+/** The glue handle behind one this module made; the facade passes no other (BACKEND.md). */
+function glueKey(k: BackendKey): glue.KeyHandle {
+  const h = glueKeys.get(k);
+  if (h === undefined) throw new TypeError("polyjose: not a key handle of this backend");
+  return h;
+}
+
+function glueKeySet(s: BackendKeySet): glue.KeySetHandle {
+  const h = glueKeySets.get(s);
+  if (h === undefined) throw new TypeError("polyjose: not a key set handle of this backend");
+  return h;
+}
+
 /** Every glue call of the backend, each one {@link guarded}. */
 type Operations = Omit<Backend, "ready">;
 
@@ -211,6 +257,22 @@ const operations: Operations = {
     glue.jwtDecryptNested(token, decryptKey, decryptOptions, key, verifyOptions) as BackendJwtNestedVerified,
   jwtDecryptNestedWithJwks: (token, decryptKey, decryptOptions, jwks, verifyOptions) =>
     glue.jwtDecryptNestedWithJwks(token, decryptKey, decryptOptions, jwks, verifyOptions) as BackendJwtNestedVerified,
+
+  keyFromJwk: (jwk, alg) => keyHandle(glue.keyFromJwk(jwk, alg)),
+  keySetFromJwks: (jwks) => keySetHandle(glue.keySetFromJwks(jwks)),
+  jwsSignCompactWithKey: (payload, key, options) => glue.jwsSignCompactWithKey(payload, glueKey(key), options),
+  jwsVerifyCompactWithKey: (token, key, options) => glue.jwsVerifyCompactWithKey(token, glueKey(key), options) as BackendJwsVerified,
+  jwsVerifyJsonWithKey: (jws, key, options) => glue.jwsVerifyJsonWithKey(jws, glueKey(key), options) as BackendJwsVerified,
+  jweEncryptCompactWithKey: (plaintext, key, alg, options) => glue.jweEncryptCompactWithKey(plaintext, glueKey(key), alg, options),
+  jweDecryptCompactWithKey: (token, key, options) => glue.jweDecryptCompactWithKey(token, glueKey(key), options) as BackendJweDecrypted,
+  jweDecryptJsonWithKey: (jwe, key, options) => glue.jweDecryptJsonWithKey(jwe, glueKey(key), options) as BackendJweDecrypted,
+  jwtSignWithKey: (claims, key, options) => glue.jwtSignWithKey(claims, glueKey(key), options),
+  jwtVerifyWithKey: (token, key, options) => glue.jwtVerifyWithKey(token, glueKey(key), options) as BackendJwtVerified,
+  jwtVerifyWithKeySet: (token, keySet, options) => glue.jwtVerifyWithKeySet(token, glueKeySet(keySet), options) as BackendJwtVerified,
+  jwtDecryptNestedWithKey: (token, decryptKey, decryptOptions, key, verifyOptions) =>
+    glue.jwtDecryptNestedWithKey(token, glueKey(decryptKey), decryptOptions, glueKey(key), verifyOptions) as BackendJwtNestedVerified,
+  jwtDecryptNestedWithKeySet: (token, decryptKey, decryptOptions, keySet, verifyOptions) =>
+    glue.jwtDecryptNestedWithKeySet(token, glueKey(decryptKey), decryptOptions, glueKeySet(keySet), verifyOptions) as BackendJwtNestedVerified,
 };
 
 /** The glue as the facade's backend (BACKEND.md). */

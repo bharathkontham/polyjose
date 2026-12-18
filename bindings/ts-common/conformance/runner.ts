@@ -22,9 +22,15 @@
  * - the clock is the vector's `now`, always (ADR 0028 §4): the runner never reads `Date.now`;
  * - a boolean policy member set to `false` keeps the default: the opt-out is never called with
  *   `false` (T10-r1 ambiguity 6).
+ *
+ * Key mode (conformance/README.md "Key mode", ADR 0075 §2): every vector that passed and has a
+ * key-object form runs a second time with key objects (`Key.fromJwk` / `KeySet.fromJwks`, no
+ * `alg`, built where the text call would parse the key) through the same facade functions, and its
+ * outcome must equal the text-mode one; a difference fails the vector. The results stay the
+ * text-mode run's, so the results file and the parity check are unchanged.
  */
 
-import type { PolyjoseApi } from "../src/api.js";
+import type { Key, KeySet, PolyjoseApi } from "../src/api.js";
 import type { EcCurve, JsonObject, JwkSelector, JwtVerifyOptions, JweDecryptOptions, OkpCurve, ThumbprintHash } from "../src/types.js";
 import { scanJson, textAt, type JsonNode } from "./json-text.js";
 import { add, rec } from "./own.js";
@@ -196,14 +202,27 @@ export async function vectorsDigest(files: readonly DigestInput[], sha256: Sha25
   return sha256Hex(sha256, all);
 }
 
-/** Runs every file and returns one result per file, in order. */
-export async function runVectors(api: PolyjoseApi, files: readonly VectorFile[], options: RunOptions): Promise<VectorResult[]> {
-  const results: VectorResult[] = [];
-  for (const file of files) add(results, await runOne(api, file, options));
-  return results;
+/** The results of a run, and how many passing vectors gave the same outcome with key objects. */
+export interface RunReport {
+  readonly results: VectorResult[];
+  /** The passing vectors whose key mode gave the text-mode outcome (README "Key mode"). */
+  readonly keyModeEqual: number;
 }
 
-async function runOne(api: PolyjoseApi, file: VectorFile, options: RunOptions): Promise<VectorResult> {
+/** Runs every file and returns one result per file, in order. */
+export async function runVectors(api: PolyjoseApi, files: readonly VectorFile[], options: RunOptions): Promise<VectorResult[]> {
+  return (await runVectorsReport(api, files, options)).results;
+}
+
+/** As {@link runVectors}, with the key-mode count. */
+export async function runVectorsReport(api: PolyjoseApi, files: readonly VectorFile[], options: RunOptions): Promise<RunReport> {
+  const results: VectorResult[] = [];
+  const tally = { keyModeEqual: 0 };
+  for (const file of files) add(results, await runOne(api, file, options, tally));
+  return { results, keyModeEqual: tally.keyModeEqual };
+}
+
+async function runOne(api: PolyjoseApi, file: VectorFile, options: RunOptions, tally: { keyModeEqual: number }): Promise<VectorResult> {
   const id = `${file.path}#0`; // one vector per file (ADR 0034 §1 as amended by ADR 0045 §4)
   let op = "unknown";
   let source = "<missing>";
@@ -241,10 +260,19 @@ async function runOne(api: PolyjoseApi, file: VectorFile, options: RunOptions): 
     ];
     if (skip.length > 0) return { id, op, status: "skipped", reason: `feature:${skip.join(",")}` };
 
-    const outcome = await execute(api, vector, new Text(file.json, tree));
+    const text = new Text(file.json, tree);
+    const outcome = await execute(api, vector, text, "text");
     const actual: Actual = outcome.ok ? { ok: true } : { ok: false, error: outcome.error };
     const mismatch = compare(vector.expect, outcome);
-    return mismatch === undefined ? { id, op, status: "pass", actual } : fail(mismatch, actual);
+    if (mismatch !== undefined) return fail(mismatch, actual);
+    if (hasKeyMode(vector)) {
+      const keyed = await execute(api, vector, text, "key");
+      if (!sameOutcome(outcome, keyed)) {
+        return fail(`key mode: the text mode gave ${describeOutcome(outcome)}, key objects gave ${describeOutcome(keyed)}`, actual);
+      }
+      tally.keyModeEqual++;
+    }
+    return { id, op, status: "pass", actual };
   } catch (e) {
     return fail(e instanceof HarnessError ? e.message : `exception in the runner or the binding: ${message(e)}`);
   }
@@ -362,7 +390,78 @@ function encode(api: PolyjoseApi, bytes: Uint8Array): Promise<string> {
 const str = (v: unknown): string => v as string;
 const strs = (v: unknown): string[] => [...(v as string[])];
 
-async function execute(api: PolyjoseApi, vector: { operation: string; input: Out; expect: Out }, text: Text): Promise<Outcome> {
+/**
+ * Whether a vector has a key-object form (README "Key mode"): every operation that takes a key
+ * and has a `…WithKey` twin; JWS signing and JWE encryption only in the compact form, for one
+ * signer or recipient (multi-signer and multi-recipient records keep JWK text, ADR 0075 §2).
+ */
+function hasKeyMode(vector: Vector): boolean {
+  const { operation, input } = vector;
+  switch (operation) {
+    case "jwk.thumbprint":
+    case "jws.verify":
+    case "jwe.decrypt":
+    case "jwt.validate":
+    case "jwt.issue":
+      return true;
+    case "jws.sign":
+      return input["serialization"] === "compact";
+    case "jwe.encrypt":
+      return input["serialization"] === "compact" && Array.isArray(input["recipients"]) && input["recipients"].length === 1;
+    default:
+      return false;
+  }
+}
+
+/** The two outcomes are the same: the same outputs as JSON values, or the same error code. */
+function sameOutcome(a: Outcome, b: Outcome): boolean {
+  if (a.ok && b.ok) return jsonEqual(a.out, b.out);
+  if (!a.ok && !b.ok) return a.error === b.error;
+  return false;
+}
+
+function describeOutcome(o: Outcome): string {
+  return o.ok ? `success ${JSON.stringify(o.out)}` : `error ${o.error}`;
+}
+
+/**
+ * The keys of one execution: in text mode a JWK or JWK Set is handed over as its text; in key
+ * mode it becomes a key object at the point the text call would parse it, and every object made
+ * is disposed when the execution ends.
+ */
+class Keys {
+  readonly #api: PolyjoseApi;
+  readonly #mode: Mode;
+  readonly #made: { dispose(): void }[] = [];
+  constructor(api: PolyjoseApi, mode: Mode) {
+    this.#api = api;
+    this.#mode = mode;
+  }
+  get keyMode(): boolean {
+    return this.#mode === "key";
+  }
+  /** `jwk` (JSON text) as the call's key: the text, or a key object (a refusal is the outcome). */
+  async key(jwk: string): Promise<string | Key> {
+    if (this.#mode === "text") return jwk;
+    const key = await lib(this.#api, () => this.#api.Key.fromJwk(jwk));
+    add(this.#made, key);
+    return key;
+  }
+  /** `jwks` (JSON text) as the call's key set. */
+  async set(jwks: string): Promise<string | KeySet> {
+    if (this.#mode === "text") return jwks;
+    const set = await lib(this.#api, () => this.#api.KeySet.fromJwks(jwks));
+    add(this.#made, set);
+    return set;
+  }
+  dispose(): void {
+    for (const k of this.#made) k.dispose();
+  }
+}
+
+type Mode = "text" | "key";
+
+async function execute(api: PolyjoseApi, vector: { operation: string; input: Out; expect: Out }, text: Text, mode: Mode): Promise<Outcome> {
   // Prototype-less, like every record the runner builds (own.ts): an output such as
   // `plaintext_b64u` or an imported private `jwk` is never seen by an inherited setter (0013 F13).
   const out = rec<Out>({});
@@ -370,16 +469,19 @@ async function execute(api: PolyjoseApi, vector: { operation: string; input: Out
   if (handler === undefined) {
     throw new HarnessError(`operation \`${vector.operation}\` is not implemented by the JS runner; a vector is never skipped`);
   }
+  const keys = new Keys(api, mode);
   try {
-    await handler(api, vector.input, vector.expect, text, out);
+    await handler(api, vector.input, vector.expect, text, out, keys);
   } catch (e) {
     if (e instanceof LibraryError) return { ok: false, error: e.code };
     throw e;
+  } finally {
+    keys.dispose();
   }
   return { ok: true, out };
 }
 
-type Handler = (api: PolyjoseApi, input: Out, expect: Out, text: Text, out: Out) => Promise<void>;
+type Handler = (api: PolyjoseApi, input: Out, expect: Out, text: Text, out: Out, keys: Keys) => Promise<void>;
 
 /**
  * One handler per schema operation, each mirroring the Rust runner's function of the same name
@@ -417,10 +519,13 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   // vector's hash is passed as given and an absent one as undefined, the core default (ADR 0054
   // §9): the core parses the name (§8.2), so there is no runner table and a name the core
   // rejects is the vector's outcome. The cast only widens the type: vectors may name any string.
-  "jwk.thumbprint": async (api, input, _expect, text, out) => {
+  // Key mode: `thumbprint` from the key object's `thumbprint(hash)`; a key object has no
+  // thumbprint URI, so `thumbprint_uri` still comes from jwkThumbprintUri.
+  "jwk.thumbprint": async (api, input, _expect, text, out, keys) => {
     const hash = input["hash"] === undefined ? undefined : (str(input["hash"]) as ThumbprintHash);
     const jwk = text.at("input", "jwk");
-    out["thumbprint"] = await lib(api, () => api.jwkThumbprint(jwk, hash));
+    const key = await keys.key(jwk);
+    out["thumbprint"] = await lib(api, () => (typeof key === "string" ? api.jwkThumbprint(key, hash) : key.thumbprint(hash)));
     out["thumbprint_uri"] = await lib(api, () => api.jwkThumbprintUri(jwk, hash));
   },
   // jwks.select → jwksSelect(jwks, { kid, alg, keyUse }) (RFC 7517 §5; ADR 0054 §1-§4, §9). The
@@ -438,7 +543,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jws.sign → jwsSignCompact / jwsSignFlattened / jwsSignGeneral (RFC 7515 §5.1, §7).
-  "jws.sign": async (api, input, expect, text, out) => {
+  "jws.sign": async (api, input, expect, text, out, keys) => {
     const serialization = str(input["serialization"]);
     const payload = await decode(api, input["payload_b64u"], "payload_b64u");
     const detached = input["detached"] === true;
@@ -455,7 +560,8 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
       const opts = rec<{ protectedB64u?: string; detached?: boolean }>({});
       if (first.protectedB64u !== undefined) opts.protectedB64u = first.protectedB64u;
       if (detached) opts.detached = true;
-      signed = await lib(api, () => api.jwsSignCompact(payload, first.key, opts));
+      const key = await keys.key(first.key);
+      signed = await lib(api, () => api.jwsSignCompact(payload, key, opts));
     } else if (serialization === "flattened") {
       signed = await lib(api, () => api.jwsSignFlattened(payload, first, detached));
     } else {
@@ -475,7 +581,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
           ? isObject(jws) && Object.hasOwn(jws, "signature") && !Object.hasOwn(jws, "signatures")
           : isObject(jws) && Array.isArray(jws["signatures"]) && jws["signatures"].length === signers.length;
     if (!shapeOk) throw new HarnessError(`round trip: the output is not a ${serialization} JWS with ${signers.length} signature(s)`);
-    const key = text.at("expect", "verify_with", "key");
+    const key = await checkedKey(keys, "round trip: verify_with's key", text.at("expect", "verify_with", "key"));
     const opts = rec<{ allowedAlgs: string[]; detachedPayload?: Uint8Array }>({ allowedAlgs: strs(verifyWith["allowed_algs"]) });
     if (detached) opts.detachedPayload = payload;
     const verified = await check(api, "round trip: the signed JWS does not verify with verify_with", () =>
@@ -486,8 +592,8 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jws.verify → jwsVerifyCompact (string) / jwsVerifyJson (object, as its text); RFC 7515 §5.2.
-  "jws.verify": async (api, input, _expect, text, out) => {
-    const key = text.at("input", "key");
+  "jws.verify": async (api, input, _expect, text, out, keys) => {
+    const key = await keys.key(text.at("input", "key"));
     const opts = rec<{ allowedAlgs: string[]; detachedPayload?: Uint8Array; maxInputLen?: number; maxSignatures?: number }>({
       allowedAlgs: strs(input["allowed_algs"]),
     });
@@ -548,7 +654,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jwe.encrypt → jweEncryptCompact / jweEncryptJson(form) (RFC 7516 §5.1, §7).
-  "jwe.encrypt": async (api, input, expect, text, out) => {
+  "jwe.encrypt": async (api, input, expect, text, out, keys) => {
     if (Object.hasOwn(input, "rng_b64u") || Object.hasOwn(input, "protected_b64u")) {
       throw new HarnessError("a reproducible encryption (rng_b64u, protected_b64u) is not in the binding API (ADR 0005)");
     }
@@ -579,8 +685,15 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
     if (shared !== undefined) opts.sharedUnprotectedHeader = shared;
     if (Object.hasOwn(input, "aad_b64u")) opts.aad = await decode(api, input["aad_b64u"], "aad_b64u");
     if (input["compress"] === true) opts.compress = true;
+    // Key mode (compact, one recipient): the recipient's key as a key object (ADR 0075 §2).
+    const only = recipients[0];
+    const keyed = keys.keyMode && only !== undefined ? { ...opts, recipients: [{ ...only, key: (await keys.key(only.key)) as Key }] as const } : undefined;
     const encrypted = await lib(api, () =>
-      serialization === "compact" ? api.jweEncryptCompact(plaintext, opts) : api.jweEncryptJson(plaintext, opts, serialization as "general"),
+      keyed !== undefined
+        ? api.jweEncryptCompact(plaintext, keyed)
+        : serialization === "compact"
+          ? api.jweEncryptCompact(plaintext, opts)
+          : api.jweEncryptJson(plaintext, opts, serialization as "general"),
     );
     const jwe: unknown = serialization === "compact" ? encrypted : parseOutput(encrypted, "the encrypted JSON JWE");
     const decryptWith = isObject(expect["decrypt_with"]) ? expect["decrypt_with"] : undefined;
@@ -596,7 +709,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
           ? isObject(jwe) && Object.hasOwn(jwe, "ciphertext") && !Object.hasOwn(jwe, "recipients")
           : isObject(jwe) && Array.isArray(jwe["recipients"]) && jwe["recipients"].length === recipients.length;
     if (!shapeOk) throw new HarnessError(`round trip: the output is not a ${serialization} JWE with ${recipients.length} recipient(s)`);
-    const key = text.at("expect", "decrypt_with", "key");
+    const key = await checkedKey(keys, "round trip: decrypt_with's key", text.at("expect", "decrypt_with", "key"));
     const policy = { allowedAlgs: strs(decryptWith["allowed_algs"]), allowedEnc: strs(decryptWith["allowed_enc"]) };
     const decrypted = await check(api, "round trip: the encrypted JWE does not decrypt with decrypt_with", () =>
       serialization === "compact" ? api.jweDecryptCompact(encrypted, key, policy) : api.jweDecryptJson(encrypted, key, policy),
@@ -606,8 +719,8 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jwe.decrypt → jweDecryptCompact (string) / jweDecryptJson (object, as its text); RFC 7516 §5.2.
-  "jwe.decrypt": async (api, input, _expect, text, out) => {
-    const key = text.at("input", "key");
+  "jwe.decrypt": async (api, input, _expect, text, out, keys) => {
+    const key = await keys.key(text.at("input", "key"));
     const policy = jweDecryptOptions(input);
     const jwe = input["jwe"];
     const decrypted = await lib(api, () =>
@@ -618,8 +731,8 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jwt.validate → jwtVerify / jwtVerifyWithJwks, or jwtDecryptNested(WithJwks) with `decrypt` (RFC 7519 §7.2).
-  "jwt.validate": async (api, input, _expect, text, out) => {
-    const verified = await jwtValidate(api, input, ["input"], str(input["token"]), text);
+  "jwt.validate": async (api, input, _expect, text, out, keys) => {
+    const verified = await jwtValidate(api, input, ["input"], str(input["token"]), text, keys);
     out["claims"] = verified.claims;
     out["alg"] = verified.alg;
     // ADR 0029 §4: present exactly when a key set verified; 0 is an index, not "absent".
@@ -627,7 +740,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
   },
 
   // jwt.issue → jwtSign, then jwtEncryptNested with `encrypt` (RFC 7519 §7.1; ADR 0027 §7-§8).
-  "jwt.issue": async (api, input, expect, text, out) => {
+  "jwt.issue": async (api, input, expect, text, out, keys) => {
     // Exactly the calls of the README "Binding runners" table, in order, and none of the runner's
     // own (no jwkParse pre-check, B02): jwtSign (which imports `key`, then parses `claims`), then
     // jwtEncryptNested with `encrypt` (which imports `encrypt.key`).
@@ -642,7 +755,9 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
       if (input["typ"] === null) opts.omitTyp = true;
       else opts.typ = str(input["typ"]);
     }
-    let token = await lib(api, () => api.jwtSign(claims, key, opts));
+    // Key mode: jwtSign with a key object; the nested encryption keeps JWK text (README "Key mode").
+    const signingKey = await keys.key(key);
+    let token = await lib(api, () => api.jwtSign(claims, signingKey, opts));
     let parts = 3;
     if (encrypt !== undefined && encryptKey !== undefined) {
       const signed = token;
@@ -656,7 +771,7 @@ const OPERATIONS: Readonly<Record<string, Handler>> = {
       // Round trip (Rust `check_jwt_issue_round_trip`): validates, with the issued alg and claims.
       let verified;
       try {
-        verified = await jwtValidate(api, input["validate"], ["input", "validate"], token, text);
+        verified = await jwtValidate(api, input["validate"], ["input", "validate"], token, text, keys);
       } catch (e) {
         if (e instanceof LibraryError) throw new HarnessError(`round trip: the issued token does not validate with \`validate\` (${e.code})`);
         throw e;
@@ -836,20 +951,36 @@ async function jwtValidate(
   base: (string | number)[],
   token: string,
   text: Text,
+  keys: Keys,
 ): Promise<{ claims: JsonObject; alg: string; keyIndex?: number }> {
   const options = jwtVerifyOptions(object);
   const decrypt = isObject(object["decrypt"]) ? object["decrypt"] : undefined;
   const jwks = text.opt(...base, "jwks");
-  const keys = jwks ?? text.at(...base, "key");
   if (decrypt !== undefined) {
-    const decryptKey = text.at(...base, "decrypt", "key");
+    // The decrypt key first, then the verify key or set: the order the core imports them.
+    const decryptKey = await keys.key(text.at(...base, "decrypt", "key"));
     const decryptOptions = jweDecryptOptions(decrypt);
-    const nested = await lib(api, () =>
-      jwks === undefined
-        ? api.jwtDecryptNested(token, decryptKey, decryptOptions, keys, options)
-        : api.jwtDecryptNestedWithJwks(token, decryptKey, decryptOptions, keys, options),
-    );
-    return nested.inner;
+    if (jwks === undefined) {
+      const key = await keys.key(text.at(...base, "key"));
+      return (await lib(api, () => api.jwtDecryptNested(token, decryptKey, decryptOptions, key, options))).inner;
+    }
+    const set = await keys.set(jwks);
+    return (await lib(api, () => api.jwtDecryptNestedWithJwks(token, decryptKey, decryptOptions, set, options))).inner;
   }
-  return lib(api, () => (jwks === undefined ? api.jwtVerify(token, keys, options) : api.jwtVerifyWithJwks(token, keys, options)));
+  if (jwks === undefined) {
+    const key = await keys.key(text.at(...base, "key"));
+    return lib(api, () => api.jwtVerify(token, key, options));
+  }
+  const set = await keys.set(jwks);
+  return lib(api, () => api.jwtVerifyWithJwks(token, set, options));
+}
+
+/** A round trip's key (`verify_with`, `decrypt_with`): as {@link Keys.key}, but a refusal fails the vector. */
+async function checkedKey(keys: Keys, what: string, jwk: string): Promise<string | Key> {
+  try {
+    return await keys.key(jwk);
+  } catch (e) {
+    if (e instanceof LibraryError) throw new HarnessError(`${what} is refused (${e.code})`);
+    throw e;
+  }
 }

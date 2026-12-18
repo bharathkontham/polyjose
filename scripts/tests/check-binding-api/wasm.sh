@@ -110,10 +110,11 @@ append bindings/api-inventory.txt 'op probeWithKey only surface wasm'
 run_check wasm
 check_diffs "a glue without an operation marked for wasm fails" 'missing from wasm (in the inventory): op probeWithKey'
 
-new_stub_case surface-only-op 0 'echo "export function keyFromJwk(): void;" >>"$pkg/polyjose_wasm.d.ts"'
+new_stub_case surface-only-op 0 'echo "export function probeOnSurface(): void;" >>"$pkg/polyjose_wasm.d.ts"'
+append bindings/api-inventory.txt 'op probeOnSurface only surface'
 run_check wasm
 check_diffs "a glue function for an operation not marked for wasm fails" \
-  'extra in wasm (not in the inventory): op keyFromJwk'
+  'extra in wasm (not in the inventory): op probeOnSurface'
 
 new_stub_case facade-modified 0 'echo "// tampered" >>"$pkg/facade/api.js"'
 run_check wasm

@@ -7,12 +7,17 @@
 //! buffer. Verification takes the caller's `allowedAlgs` and nothing else (RFC 8725 §3.1,
 //! ADR 0007).
 
+use std::sync::Arc;
+
 use napi::bindgen_prelude::{Array, AsyncTask, Object, Uint8ArraySlice};
 use napi_derive::napi;
+use polyjose_surface::SurfaceResult;
 use polyjose_surface::jws as op;
+use polyjose_surface::key_object::Key;
 use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
 
+use crate::key_object::{KeyHandle, with};
 use crate::records::{JwsSignOptions, JwsSigner, JwsVerifyOptions};
 use crate::task::surface_task;
 
@@ -161,6 +166,93 @@ pub fn jws_verify_json(
     let key = Zeroizing::new(key);
     let options = JwsVerifyOptions::read(&options)?;
     Ok(AsyncTask::new(JwsVerifyJsonTask { jws, key, options }))
+}
+
+surface_task! {
+    /// `jwsSignCompactWithKey`: `jwsSignCompact` with a key object (ADR 0075 §2).
+    JwsSignCompactWithKeyTask {
+        payload: Zeroizing<Vec<u8>>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JwsSignOptions,
+    } -> String
+        = |t| with(&t.key, |key| op::jws_sign_compact_with_key(&t.payload, key, &t.options))
+}
+
+/// Signs `payload` with the key object `key` into a JWS Compact Serialization (RFC 7515 §5.1,
+/// §7.1; ADR 0075 §2): `jwsSignCompact` with the key parsed once. The key's reference is taken
+/// here, on the JS thread, before the task is queued (ADR 0076 §3). Resolves to the token.
+#[napi]
+pub fn jws_sign_compact_with_key(
+    payload: Uint8ArraySlice<'_>,
+    key: &KeyHandle,
+    #[napi(ts_arg_type = "JwsSignOptions")] options: Object<'_>,
+) -> napi::Result<AsyncTask<JwsSignCompactWithKeyTask>> {
+    // As `jws_sign_compact`: the byte argument is copied before the record is read.
+    let payload = Zeroizing::new(payload.to_vec());
+    let key = key.take();
+    let options = JwsSignOptions::read(&options)?;
+    Ok(AsyncTask::new(JwsSignCompactWithKeyTask {
+        payload,
+        key,
+        options,
+    }))
+}
+
+surface_task! {
+    /// `jwsVerifyCompactWithKey`: `jwsVerifyCompact` with a key object (ADR 0075 §2).
+    JwsVerifyCompactWithKeyTask {
+        token: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JwsVerifyOptions,
+    } -> surface::JwsVerified
+        = |t| with(&t.key, |key| op::jws_verify_compact_with_key(&t.token, key, &t.options))
+}
+
+/// Verifies the compact JWS `token` with the key object `key` under `options.allowedAlgs`
+/// (RFC 7515 §5.2, RFC 8725 §3.1; ADR 0075 §2, §3): the key never adds an algorithm. Resolves
+/// like [`jws_verify_compact`].
+#[napi]
+pub fn jws_verify_compact_with_key(
+    token: String,
+    key: &KeyHandle,
+    #[napi(ts_arg_type = "JwsVerifyOptions")] options: Object<'_>,
+) -> napi::Result<AsyncTask<JwsVerifyCompactWithKeyTask>> {
+    let token = Zeroizing::new(token);
+    let key = key.take();
+    let options = JwsVerifyOptions::read(&options)?;
+    Ok(AsyncTask::new(JwsVerifyCompactWithKeyTask {
+        token,
+        key,
+        options,
+    }))
+}
+
+surface_task! {
+    /// `jwsVerifyJsonWithKey`: `jwsVerifyJson` with a key object (ADR 0075 §2).
+    JwsVerifyJsonWithKeyTask {
+        jws: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JwsVerifyOptions,
+    } -> surface::JwsVerified
+        = |t| with(&t.key, |key| op::jws_verify_json_with_key(&t.jws, key, &t.options))
+}
+
+/// Verifies the JWS JSON Serialization `jws` with the key object `key` (RFC 7515 §5.2, §7.2,
+/// RFC 8725 §3.1; ADR 0075 §2). Resolves like [`jws_verify_compact`].
+#[napi]
+pub fn jws_verify_json_with_key(
+    jws: String,
+    key: &KeyHandle,
+    #[napi(ts_arg_type = "JwsVerifyOptions")] options: Object<'_>,
+) -> napi::Result<AsyncTask<JwsVerifyJsonWithKeyTask>> {
+    let jws = Zeroizing::new(jws);
+    let key = key.take();
+    let options = JwsVerifyOptions::read(&options)?;
+    Ok(AsyncTask::new(JwsVerifyJsonWithKeyTask {
+        jws,
+        key,
+        options,
+    }))
 }
 
 #[cfg(test)]

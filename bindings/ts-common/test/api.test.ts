@@ -1,16 +1,21 @@
 // createApi's shape, PolyjoseError, output normalisation, error mapping and lazy
 // initialisation (ADR 0030 §2, §5; ADR 0031 §1), against the fake backend.
 import { assert, test } from "../node/builtins.js";
-import { createApi, ERROR_CODES, PolyjoseError } from "../src/api.js";
+import { createApi, ERROR_CODES, Key, KeySet, PolyjoseError } from "../src/api.js";
 import { coded, fakeBackend, OPERATIONS } from "./fake-backend.js";
 
 const KEY = '{"kty":"oct","k":"AAAA"}';
 const VERIFY = { allowedAlgs: ["HS256"] };
 
-test("createApi returns every ADR 0030 operation, camelCase, plus PolyjoseError", () => {
+test("createApi returns every ADR 0030 operation, camelCase, plus PolyjoseError and the key object classes", () => {
   const api = createApi(fakeBackend().backend);
-  assert.deepEqual(Object.keys(api).sort(), [...OPERATIONS, "PolyjoseError"].sort());
+  assert.deepEqual(Object.keys(api).sort(), [...OPERATIONS, "Key", "KeySet", "PolyjoseError"].sort());
   assert.equal(api.PolyjoseError, PolyjoseError);
+  // ADR 0075 §1: each API's own subclasses of the exported classes, named as them.
+  assert.ok(api.Key.prototype instanceof Key);
+  assert.ok(api.KeySet.prototype instanceof KeySet);
+  assert.equal(api.Key.name, "Key");
+  assert.equal(api.KeySet.name, "KeySet");
 });
 
 test("every operation is async: it returns a Promise, even version and errorCodes", async () => {

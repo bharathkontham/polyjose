@@ -260,14 +260,17 @@ function inventoryInputRecords(): Map<string, string[]> {
   let current: string[] | undefined;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
-    const rec = /^record (\w+)$/.exec(line);
+    // `only <mode>...` limits a record to those modes' bindings: the facade's are those without
+    // it or with `js` among them (a key-object twin's record such as JweEncryptWithKeyOptions is not).
+    const rec = /^record (\w+)(?: only ((?:\w+ ?)+))?$/.exec(line);
     if (rec !== null) {
       const name = rec[1] ?? "";
-      current = /(Verified|Unverified|Decrypted)$/.test(name) ? undefined : [];
+      const forJs = rec[2] === undefined || rec[2].split(" ").includes("js");
+      current = !forJs || /(Verified|Unverified|Decrypted)$/.test(name) ? undefined : [];
       if (current !== undefined) records.set(name, current);
       continue;
     }
-    if (/^(op|code) /.test(line)) current = undefined;
+    if (/^(op|code|object|interface|enum) /.test(line)) current = undefined;
     const field = /^field (\w+)/.exec(line);
     if (field !== null && current !== undefined) current.push(field[1] ?? "");
   }
