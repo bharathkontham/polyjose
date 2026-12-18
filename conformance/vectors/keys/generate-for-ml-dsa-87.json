@@ -1,0 +1,18 @@
+{
+  "source": "RFC 9964 §3-§4",
+  "description": "Key generation for an algorithm: ML-DSA-87 generates an AKP key whose alg is ML-DSA-87 (RFC 9964 §3), with a 2592-octet pub (FIPS 204 Table 2) and a 32-octet seed as priv (RFC 9964 §4); the key is random, so only its shape is compared, and it must sign and verify a compact ML-DSA-87 JWS.",
+  "operation": "keys.generate_for",
+  "input": {
+    "alg": "ML-DSA-87"
+  },
+  "expect": {
+    "ok": true,
+    "shape": {
+      "kty": "AKP",
+      "alg": "ML-DSA-87"
+    },
+    "use_with": {
+      "alg": "ML-DSA-87"
+    }
+  }
+}

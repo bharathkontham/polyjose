@@ -86,6 +86,9 @@ fn signing_kinds(alg: &SigningAlg) -> &'static [&'static str] {
         "ES512" => &["P-521"],
         "ES256K" => &["secp256k1"],
         "EdDSA" | "Ed25519" => &["Ed25519"],
+        // RFC 9964 §3, ADR 0078 §3: only an AKP key whose own `alg` is the
+        // name, never one of the kinds of `KINDS`.
+        "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => &[],
         "none" => &[],
         other => panic!("{other} missing from the expected signing table"),
     }
@@ -207,9 +210,10 @@ fn only_the_exact_unsupported_names_are_rejected() {
 }
 
 /// Unknown `alg` values (unregistered, or registered but not shipped:
-/// `Ed448`, `RSA-OAEP-384`, `HPKE-0`, `ML-DSA-44`) are kept verbatim on
-/// every kind, re-serialize unchanged and do not change the thumbprint
-/// (RFC 7517 §4.4 "MAY" values; RFC 7638 §3.2 hashes required members only).
+/// `Ed448`, `RSA-OAEP-384`, `HPKE-0`, `SLH-DSA-SHA2-128s`, the HashML-DSA
+/// name, a lowercase ML-DSA name) are kept verbatim on every kind,
+/// re-serialize unchanged and do not change the thumbprint (RFC 7517 §4.4
+/// "MAY" values; RFC 7638 §3.2 hashes required members only).
 #[test]
 fn unknown_alg_is_preserved_and_round_trips() {
     for alg in [
@@ -217,7 +221,10 @@ fn unknown_alg_is_preserved_and_round_trips() {
         "Ed448",
         "RSA-OAEP-384",
         "HPKE-0",
-        "ML-DSA-44",
+        "SLH-DSA-SHA2-128s",
+        "HashML-DSA-44",
+        "ml-dsa-44",
+        "x-future-akp",
         "",
         "HS256 ",
         "es256",

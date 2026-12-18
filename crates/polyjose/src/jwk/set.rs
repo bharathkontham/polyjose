@@ -923,7 +923,7 @@ mod tests {
     use crate::Error;
     use crate::json;
     use crate::jwa::{KeyMgmtAlg, SigningAlg};
-    use crate::jwk::{Jwk, JwkSet, KeyAlg, KeyMaterial, KeyType};
+    use crate::jwk::{AkpAlg, Jwk, JwkSet, KeyAlg, KeyMaterial, KeyType};
 
     /// RFC 7517 Appendix A.1, the P-256 public key.
     const EC_P256: &str = r#"{"kty":"EC","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}"#;
@@ -968,6 +968,17 @@ mod tests {
 
     fn jwk(json: &str) -> Jwk {
         Jwk::from_json(json.as_bytes()).unwrap()
+    }
+
+    /// A public AKP key (RFC 9964 §3) for `alg`, the public key of a seed of
+    /// 32 octets `seed`, as JSON.
+    fn akp(alg: AkpAlg, seed: u8) -> String {
+        let public = crate::jwk::akp_public_key_of_seed(alg, &[seed; 32]);
+        format!(
+            r#"{{"kty":"AKP","alg":"{}","pub":"{}"}}"#,
+            alg.as_str(),
+            crate::util::b64url_encode(&public)
+        )
     }
 
     /// DoS regression (0001 security review, F01): a JWK Set with 10 000
@@ -1016,6 +1027,9 @@ mod tests {
             ("secp256k1", ec("secp256k1", 32)),
             ("Ed25519", jwk(ED25519)),
             ("X25519", jwk(X25519)),
+            ("AKP ML-DSA-44", jwk(&akp(AkpAlg::MlDsa44, 1))),
+            ("AKP ML-DSA-65", jwk(&akp(AkpAlg::MlDsa65, 1))),
+            ("AKP ML-DSA-87", jwk(&akp(AkpAlg::MlDsa87, 1))),
         ];
         let table: &[(SigningAlg, &str)] = &[
             (SigningAlg::HS256, "oct"),
@@ -1033,6 +1047,10 @@ mod tests {
             (SigningAlg::ES256K, "secp256k1"),
             (SigningAlg::EdDSA, "Ed25519"),
             (SigningAlg::Ed25519, "Ed25519"),
+            // RFC 9964 §3, ADR 0078 §3: the AKP key whose `alg` is the name.
+            (SigningAlg::MlDsa44, "AKP ML-DSA-44"),
+            (SigningAlg::MlDsa65, "AKP ML-DSA-65"),
+            (SigningAlg::MlDsa87, "AKP ML-DSA-87"),
         ];
         // The table covers every known algorithm except `none`.
         assert_eq!(table.len() + 1, SigningAlg::KNOWN.len());
@@ -1837,8 +1855,11 @@ mod tests {
                 ec("secp256k1", 32).to_json().to_string(),
                 ED25519.to_owned(),
                 X25519.to_owned(),
+                akp(AkpAlg::MlDsa44, 2),
+                akp(AkpAlg::MlDsa65, 2),
+                akp(AkpAlg::MlDsa87, 2),
             ]);
-            assert_eq!(set.len(), 8);
+            assert_eq!(set.len(), 11);
             set
         }
         const OCT_I: usize = 0;
@@ -1849,6 +1870,9 @@ mod tests {
         const K256_I: usize = 5;
         const ED25519_I: usize = 6;
         const X25519_I: usize = 7;
+        const ML_DSA_44_I: usize = 8;
+        const ML_DSA_65_I: usize = 9;
+        const ML_DSA_87_I: usize = 10;
 
         /// ADR 0054 §2 item 1: the family check is the core's two tables,
         /// row by row, for every implemented JWS and JWE key management
@@ -1872,6 +1896,9 @@ mod tests {
                 ("ES256K", &[K256_I]),
                 ("EdDSA", &[ED25519_I]),
                 ("Ed25519", &[ED25519_I]),
+                ("ML-DSA-44", &[ML_DSA_44_I]),
+                ("ML-DSA-65", &[ML_DSA_65_I]),
+                ("ML-DSA-87", &[ML_DSA_87_I]),
             ];
             assert_eq!(
                 jws.len() + 1,
@@ -1922,6 +1949,19 @@ mod tests {
                 (ED25519_I, &["ECDH-ES"]),
                 (K256_I, &["ECDH-ES"]),
                 (P384_I, &["ES256"]),
+                // RFC 9964 §3: an AKP key serves only its own `alg`.
+                (
+                    ML_DSA_65_I,
+                    &[
+                        "ML-DSA-44",
+                        "ML-DSA-87",
+                        "ES256",
+                        "EdDSA",
+                        "HS256",
+                        "A128KW",
+                    ],
+                ),
+                (P256_I, &["ML-DSA-65"]),
             ];
             for (member, algs) in never {
                 for alg in *algs {

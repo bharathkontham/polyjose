@@ -10,6 +10,10 @@
 //! The canonical form is unique per key because [`Jwk`] accepts only
 //! canonical base64url and minimal RSA integers (RFC 7638 §7: thumbprints
 //! are unique only if the implementation validates the representation).
+//!
+//! For an `AKP` key the required members are `alg`, `kty` and `pub`
+//! (RFC 9964 §6; ADR 0078 §4): its `alg` names the parameter set, so it is
+//! part of the thumbprint, unlike every other key type's `alg`.
 
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::Zeroizing;

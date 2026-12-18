@@ -1,0 +1,540 @@
+//! `kty` `AKP` (Algorithm Key Pair, RFC 9964 §3–§4): ML-DSA-44, ML-DSA-65
+//! and ML-DSA-87 keys (FIPS 204), ADR 0078 §2 and §6.
+//!
+//! An AKP key's structure depends on its `alg` (RFC 9964 §3: "The `alg` …
+//! parameter is REQUIRED for all AKP keys"), so `alg` selects the parameter
+//! set the way `crv` selects a curve for `EC` and `OKP`. The public key
+//! `pub` is the FIPS 204 pkEncode output (Algorithm 22) and the private key
+//! `priv` is the 32-octet seed ξ (RFC 9964 §4: "MUST be the seed and MUST
+//! have a length of 32 bytes"). Expanded private keys are not accepted in
+//! any form (RFC 9964 §4).
+//!
+//! A private key holds the seed, for export, and the `ml-dsa` crate's
+//! `ExpandedSigningKey` built from it once, at import, where its public key
+//! is compared with `pub` (RFC 9964 §7.4; ADR 0043 §3 applied to AKP,
+//! ADR 0078 §6). Signing uses that key and never expands the seed again.
+
+use ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed};
+use p256::elliptic_curve::rand_core::TryCryptoRng;
+use subtle::ConstantTimeEq as _;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use super::{REDACTED, SecretBox, optional_secret, required_str};
+use crate::error::{Error, Result};
+use crate::json::Object;
+use crate::jwa::SigningAlg;
+use crate::util::b64url_decode;
+
+/// The parameter set an AKP key's `alg` names (RFC 9964 §3, §5).
+///
+/// RFC 9964 registers three `alg` values for AKP; any other `alg` on an AKP
+/// key is well-formed but not supported (ADR 0078 §2 step 1, option C1),
+/// including another family's name such as `ES256`, so a JWK Set that also
+/// publishes a later AKP algorithm (SLH-DSA, FN-DSA) skips that member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AkpAlg {
+    /// `ML-DSA-44` (RFC 9964 §5; FIPS 204 Table 1, security category 2).
+    MlDsa44,
+    /// `ML-DSA-65` (RFC 9964 §5; FIPS 204 Table 1, security category 3).
+    MlDsa65,
+    /// `ML-DSA-87` (RFC 9964 §5; FIPS 204 Table 1, security category 5).
+    MlDsa87,
+}
+
+impl AkpAlg {
+    /// The parameter set whose registered name is exactly `alg`
+    /// (case-sensitive, RFC 9964 §5 and the IANA JOSE registry).
+    pub(crate) fn from_name(alg: &str) -> Option<AkpAlg> {
+        match alg {
+            "ML-DSA-44" => Some(AkpAlg::MlDsa44),
+            "ML-DSA-65" => Some(AkpAlg::MlDsa65),
+            "ML-DSA-87" => Some(AkpAlg::MlDsa87),
+            _ => None,
+        }
+    }
+
+    /// The `alg` string, exactly as registered (RFC 9964 §8.1).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AkpAlg::MlDsa44 => "ML-DSA-44",
+            AkpAlg::MlDsa65 => "ML-DSA-65",
+            AkpAlg::MlDsa87 => "ML-DSA-87",
+        }
+    }
+
+    /// The JWS algorithm this parameter set is (RFC 9964 §5).
+    pub(crate) fn signing_alg(self) -> SigningAlg {
+        match self {
+            AkpAlg::MlDsa44 => SigningAlg::MlDsa44,
+            AkpAlg::MlDsa65 => SigningAlg::MlDsa65,
+            AkpAlg::MlDsa87 => SigningAlg::MlDsa87,
+        }
+    }
+
+    /// The length of `pub` in octets: the FIPS 204 public key size
+    /// (Table 2: 1312, 1952 and 2592 bytes), 32 + 32·k·10 for k = 4, 6, 8.
+    /// Every string of exactly this length decodes under pkDecode
+    /// (FIPS 204 Algorithm 23: `rho` and ten-bit `t1` coefficients, all in
+    /// range), so the length is the whole structural check of `pub`
+    /// (RFC 9964 §7.3).
+    pub(crate) fn public_key_len(self) -> usize {
+        match self {
+            AkpAlg::MlDsa44 => 1312,
+            AkpAlg::MlDsa65 => 1952,
+            AkpAlg::MlDsa87 => 2592,
+        }
+    }
+}
+
+/// The length of `priv`, the seed ξ, in octets (RFC 9964 §4; FIPS 204
+/// Algorithm 1 draws ξ ∈ B³²).
+pub(crate) const SEED_LEN: usize = 32;
+
+/// An Algorithm Key Pair key (`kty` `AKP`, RFC 9964 §3) for ML-DSA: the
+/// parameter set its `alg` names, the public key `pub` and, for a private
+/// key, the seed `priv` with the signing key expanded from it.
+///
+/// Import has checked that `alg` is `ML-DSA-44`, `ML-DSA-65` or
+/// `ML-DSA-87`, that `pub` has that parameter set's length, and that a
+/// `priv` is 32 octets whose public key is `pub` (RFC 9964 §4, §7.3, §7.4;
+/// ADR 0078 §2).
+///
+/// A private key also holds the `ml-dsa` crate's `ExpandedSigningKey`
+/// (FIPS 204 Algorithm 6, ML-DSA.KeyGen_internal), built once at import,
+/// whose public key import compared with `pub` (ADR 0078 §6). ML-DSA
+/// signing uses that key, so no signature expands the seed again. The seed
+/// stays for export.
+///
+/// The seed is held in a buffer that is wiped on drop, the expanded key is
+/// wiped on drop by the crate's `zeroize` feature (ADR 0077 §1), and
+/// `Debug` prints `"<redacted>"` instead of either.
+#[derive(Clone)]
+pub struct AkpKey {
+    alg: AkpAlg,
+    public: Vec<u8>,
+    private: Option<AkpPrivate>,
+}
+
+/// The private part of an [`AkpKey`]: the seed and the signing key expanded
+/// from it at import. Both exist together or not at all, so a private key
+/// without its signing key cannot be represented.
+#[derive(Clone)]
+struct AkpPrivate {
+    /// `priv`, the 32-octet seed ξ (RFC 9964 §4), for export. On the heap,
+    /// so moving the key never copies it.
+    seed: Zeroizing<Vec<u8>>,
+    /// The expanded signing key of `seed`, whose public key import checked
+    /// to be `pub` (ADR 0078 §6), on the heap ([`SecretBox`]).
+    signing_key: MlDsaSigningKey,
+}
+
+/// How much dead stack is wiped after an ML-DSA expanded signing key is
+/// built (at import and for a generated key's `pub`) or cloned, and after
+/// it signs, per parameter set, in 8-octet words (see [`SecretBox`] and
+/// `jwk::wipe_stack`).
+///
+/// FIPS 204 key generation (Algorithm 6) keeps its secret polynomial
+/// vectors (s1, s2, t0 and their NTT forms: 24–47 KB for the three
+/// parameter sets) and the expanded key it returns by value in stack frames
+/// below the caller, far more than the 16 KiB that covers an EC or Ed25519
+/// key; signing (Algorithm 7) keeps the mask y, c·s1, c·s2 and the rejected
+/// candidates there. Each size covers the stack that step was measured to
+/// use below polyjose's frame, with a margin of about 15% (key building)
+/// or 30% (signing): stack painting on aarch64-apple-darwin, `ml-dsa`
+/// 0.1.3, through polyjose's own import, generation, clone and signing
+/// (feature 0036 T01; the figures are in the task log). Key building used
+/// at most 128 / 190 / 254 KiB optimized (release with LTO, and
+/// opt-level `z`) and 231 / 327 / 423 KiB unoptimized; signing in the
+/// crate 73 / 99 / 131 KiB optimized and 166 / 224 / 291 KiB unoptimized.
+/// After each step neither the seed nor the expanded key's secret `K` was
+/// found below the frame. Builds without optimization use far more stack,
+/// so they get their own figures (selected by `debug_assertions`, which
+/// the dev and test profiles turn on). A wipe reaches about as deep as the
+/// step it follows, so it adds little to the peak stack use: ML-DSA-87
+/// fits on a 512 KiB thread in release builds (research §3.4, PRD 0011
+/// R13).
+mod wipe {
+    /// KiB to words.
+    const fn words(kib: usize) -> usize {
+        kib * 1024 / 8
+    }
+
+    /// The size for this build: `unoptimized` with `debug_assertions`,
+    /// `optimized` otherwise.
+    const fn pick(unoptimized: usize, optimized: usize) -> usize {
+        if cfg!(debug_assertions) {
+            words(unoptimized)
+        } else {
+            words(optimized)
+        }
+    }
+
+    /// Building or cloning an ML-DSA-44 key.
+    pub(super) const ML_DSA_44: usize = pick(272, 160);
+    /// Building or cloning an ML-DSA-65 key.
+    pub(super) const ML_DSA_65: usize = pick(384, 224);
+    /// Building or cloning an ML-DSA-87 key.
+    pub(super) const ML_DSA_87: usize = pick(496, 304);
+    /// Signing with an ML-DSA-44 key.
+    pub(super) const SIGN_ML_DSA_44: usize = pick(208, 96);
+    /// Signing with an ML-DSA-65 key.
+    pub(super) const SIGN_ML_DSA_65: usize = pick(288, 128);
+    /// Signing with an ML-DSA-87 key.
+    pub(super) const SIGN_ML_DSA_87: usize = pick(368, 176);
+}
+
+/// The expanded signing key of a private [`AkpKey`], one variant per
+/// parameter set, always the key's own (only [`parse_akp`] builds one).
+/// Each wipes its secret polynomials on drop (`ml-dsa` 0.1.3
+/// `impl Drop for ExpandedSigningKey` with the `zeroize` feature).
+#[derive(Clone)]
+enum MlDsaSigningKey {
+    /// ML-DSA-44.
+    MlDsa44(SecretBox<ExpandedSigningKey<MlDsa44>, { wipe::ML_DSA_44 }>),
+    /// ML-DSA-65.
+    MlDsa65(SecretBox<ExpandedSigningKey<MlDsa65>, { wipe::ML_DSA_65 }>),
+    /// ML-DSA-87.
+    MlDsa87(SecretBox<ExpandedSigningKey<MlDsa87>, { wipe::ML_DSA_87 }>),
+}
+
+/// Every variant's `ExpandedSigningKey` wipes its secret on drop (`ml-dsa`
+/// 0.1.3 with the `zeroize` feature implements `ZeroizeOnDrop` for it; the
+/// compile-time check is in this module's tests).
+impl ZeroizeOnDrop for MlDsaSigningKey {}
+
+impl AkpKey {
+    /// The JWS algorithm the key is for, its `alg` member (RFC 9964 §3,
+    /// §5): [`SigningAlg::MlDsa44`], [`SigningAlg::MlDsa65`] or
+    /// [`SigningAlg::MlDsa87`].
+    pub fn alg(&self) -> SigningAlg {
+        self.alg.signing_alg()
+    }
+
+    /// `pub`: the public key, the FIPS 204 pkEncode octets (Algorithm 22),
+    /// 1312, 1952 or 2592 octets (RFC 9964 §3).
+    pub fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    /// Whether the private key `priv` is present (RFC 9964 §3: it "MUST NOT
+    /// be present in public keys").
+    pub fn is_private(&self) -> bool {
+        self.private.is_some()
+    }
+
+    /// The parameter set.
+    pub(crate) fn akp_alg(&self) -> AkpAlg {
+        self.alg
+    }
+
+    /// `priv`, the 32-octet seed, if present (RFC 9964 §4).
+    pub(crate) fn seed(&self) -> Option<&[u8]> {
+        self.private.as_ref().map(|private| private.seed.as_slice())
+    }
+
+    /// Signs `message` with the expanded signing key built at import, the
+    /// key of the seed whose public key is `pub` (ADR 0078 §6), with `rnd`
+    /// from `rng` (FIPS 204 Algorithm 2, empty context, RFC 9964 §5;
+    /// [`MlDsaSigningKey::sign`]). The seed is never expanded again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::KeyAlgorithmMismatch`] for a public key (key binding
+    /// refuses one first), [`Error::RandomnessUnavailable`] if `rng` fails.
+    pub(crate) fn sign<R: TryCryptoRng + ?Sized>(
+        &self,
+        message: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>> {
+        let private = self.private.as_ref().ok_or(Error::KeyAlgorithmMismatch)?;
+        private.signing_key.sign(message, rng)
+    }
+
+    /// The public part: the same `alg` and `pub` without the seed and its
+    /// signing key (RFC 9964 §3; ADR 0078 §2).
+    pub(crate) fn to_public(&self) -> AkpKey {
+        AkpKey {
+            alg: self.alg,
+            public: self.public.clone(),
+            private: None,
+        }
+    }
+}
+
+impl core::fmt::Debug for AkpKey {
+    /// `alg`, the length of `pub` (its value is public but 1312 to 2592
+    /// octets long) and, for a private key, `priv` as `"<redacted>"`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut s = f.debug_struct("AkpKey");
+        s.field("alg", &self.alg.as_str())
+            .field("pub_len", &self.public.len());
+        if self.private.is_some() {
+            s.field("priv", &REDACTED);
+        }
+        s.finish()
+    }
+}
+
+/// The only secrets, the seed and the expanded signing key, are a
+/// [`Zeroizing`] buffer and an `ExpandedSigningKey`, which wipes itself on
+/// drop.
+impl ZeroizeOnDrop for AkpKey {}
+
+/// Detail for an AKP `pub` of the wrong length for its `alg`.
+const PUBLIC_LEN: &str = "pub has the wrong length for alg";
+/// Detail for an AKP `priv` that is not 32 octets.
+const SEED_LEN_WRONG: &str = "priv must be 32 octets";
+/// Detail for an AKP `priv` whose public key is not `pub`.
+pub(crate) const PRIVATE_MISMATCH: &str = "AKP private key priv does not match pub";
+
+/// `kty` `AKP` (RFC 9964 §3–§4) with `alg` already resolved to `alg`
+/// ([`super::key_kind`], ADR 0078 §2 step 1).
+///
+/// The checks run in this order, each with its own detail (ADR 0078 §2
+/// steps 2–3):
+///
+/// 1. `pub` is present and a string ([`Error::InvalidKey`]), canonical
+///    unpadded base64url ([`Error::InvalidBase64`], RFC 7515 §2), and
+///    exactly [`AkpAlg::public_key_len`] octets ([`Error::InvalidKey`],
+///    RFC 9964 §7.3: "all algorithm-related key parameters MUST be
+///    validated").
+/// 2. `priv`, if present, is a string ([`Error::InvalidKey`]), canonical
+///    base64url ([`Error::InvalidBase64`]) and exactly 32 octets
+///    ([`Error::InvalidKey`]; RFC 9964 §4, §7.3: "the seed length check
+///    MUST be performed").
+/// 3. Last, the public key derived from `priv` (FIPS 204 Algorithm 6) must
+///    be `pub`, compared in constant time ([`Error::InvalidKey`];
+///    RFC 9964 §7.4 warns that mismatched parameters can lead "to private
+///    key compromise"; ADR 0043 §3, ADR 0078 §2 option D1).
+///
+/// **A private key is expanded once, here.** The expansion that derives
+/// the public key for step 3 is the signing key the [`AkpKey`] keeps
+/// (ADR 0078 §6).
+pub(crate) fn parse_akp(object: &Object, alg: AkpAlg) -> Result<AkpKey> {
+    let public = b64url_decode(required_str(
+        object,
+        "pub",
+        "pub is missing",
+        "pub must be a string",
+    )?)?;
+    if public.len() != alg.public_key_len() {
+        return Err(Error::InvalidKey(PUBLIC_LEN));
+    }
+    // RFC 9964 §3: `priv` is present for private keys only.
+    let seed = optional_secret(object, "priv", "priv must be a string")?;
+    if seed.as_ref().is_some_and(|seed| seed.len() != SEED_LEN) {
+        return Err(Error::InvalidKey(SEED_LEN_WRONG));
+    }
+    let private = match seed {
+        None => None,
+        Some(seed) => {
+            let signing_key = MlDsaSigningKey::new(alg, &seed, &public)
+                .ok_or(Error::InvalidKey(PRIVATE_MISMATCH))?;
+            Some(AkpPrivate { seed, signing_key })
+        }
+    };
+    Ok(AkpKey {
+        alg,
+        public,
+        private,
+    })
+}
+
+impl MlDsaSigningKey {
+    /// The expanded signing key of the 32-octet `seed` on `alg`'s parameter
+    /// set (FIPS 204 Algorithm 6, ML-DSA.KeyGen_internal), if its public key
+    /// is `public` (RFC 9964 §7.4, ADR 0043 §3); `None` otherwise, or for a
+    /// seed that is not 32 octets.
+    ///
+    /// The public key is derived from the expanded key
+    /// (`ExpandedSigningKey::verifying_key`, then pkEncode, FIPS 204
+    /// Algorithm 22) and compared with `public` with `subtle`'s
+    /// constant-time equality, since it is computed from the secret.
+    ///
+    /// # Secrets (best-effort)
+    ///
+    /// `seed` is borrowed, so polyjose makes no copy of it. The `ml-dsa`
+    /// crate builds the expanded key, and its secret polynomial vectors, by
+    /// value on the stack; [`SecretBox::new_boxed`] boxes the key and then
+    /// wipes the stack the expansion used ([`wipe`] sizes it per parameter
+    /// set). A refused key is dropped, and so wiped, before that. The boxed
+    /// key wipes its secrets on drop.
+    fn new(alg: AkpAlg, seed: &[u8], public: &[u8]) -> Option<MlDsaSigningKey> {
+        let seed = <&Seed>::try_from(seed).ok()?;
+        #[cfg(test)]
+        crate::test_counters::ml_dsa_expansions::tick();
+        Some(match alg {
+            AkpAlg::MlDsa44 => {
+                MlDsaSigningKey::MlDsa44(SecretBox::new_boxed(|| expand(seed, public))?)
+            }
+            AkpAlg::MlDsa65 => {
+                MlDsaSigningKey::MlDsa65(SecretBox::new_boxed(|| expand(seed, public))?)
+            }
+            AkpAlg::MlDsa87 => {
+                MlDsaSigningKey::MlDsa87(SecretBox::new_boxed(|| expand(seed, public))?)
+            }
+        })
+    }
+}
+
+impl MlDsaSigningKey {
+    /// Signs `message` with this key (FIPS 204 Algorithm 2, ML-DSA.Sign,
+    /// with the empty context string, RFC 9964 §5), the 32-octet `rnd`
+    /// drawn from `rng` (the hedged variant; ADR 0078 §5), and returns the
+    /// encoded signature (Algorithm 26, sigEncode).
+    ///
+    /// # Secrets (best-effort)
+    ///
+    /// The `ml-dsa` crate keeps the signing intermediates by value on the
+    /// stack and does not wipe them: the private seed ρ'' (derived from the
+    /// secret K), the masking vectors y, c·s1, c·s2 and every rejected
+    /// candidate z, any of which with the signature can reveal s1. The
+    /// signature is computed in an `#[inline(never)]` frame and the stack
+    /// it used is wiped as soon as that frame returns, as at import
+    /// ([`wipe`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RandomnessUnavailable`] if `rng` fails. The crate's
+    /// randomized signer fails only then: the context is empty, never over
+    /// its 255-octet limit, and its rejection-sampling loop has no other
+    /// failure that can occur in practice (FIPS 204 §3.4, Appendix C: the
+    /// loop runs a few times on average and its nonce space allows
+    /// thousands of iterations).
+    fn sign<R: TryCryptoRng + ?Sized>(&self, message: &[u8], rng: &mut R) -> Result<Vec<u8>> {
+        let signature = sign_in_frame(self, message, rng);
+        match self {
+            MlDsaSigningKey::MlDsa44(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_44 }>(),
+            MlDsaSigningKey::MlDsa65(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_65 }>(),
+            MlDsaSigningKey::MlDsa87(_) => super::wipe_stack::<{ wipe::SIGN_ML_DSA_87 }>(),
+        }
+        signature
+    }
+}
+
+/// [`MlDsaSigningKey::sign`]'s signing step, in a frame of its own so that
+/// every temporary lies in stack the caller then wipes.
+#[inline(never)]
+fn sign_in_frame<R: TryCryptoRng + ?Sized>(
+    key: &MlDsaSigningKey,
+    message: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>> {
+    fn signed<P: MlDsaParams, R: TryCryptoRng + ?Sized>(
+        key: &ExpandedSigningKey<P>,
+        message: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>> {
+        key.sign_randomized(message, &[], rng)
+            .map(|signature| signature.encode().to_vec())
+            .map_err(|_| Error::RandomnessUnavailable)
+    }
+    match key {
+        MlDsaSigningKey::MlDsa44(key) => signed(key, message, rng),
+        MlDsaSigningKey::MlDsa65(key) => signed(key, message, rng),
+        MlDsaSigningKey::MlDsa87(key) => signed(key, message, rng),
+    }
+}
+
+/// [`MlDsaSigningKey::new`]'s expansion, run inside
+/// [`SecretBox::new_boxed`]: the expanded key of `seed`, boxed as soon as
+/// the crate returns it, if its encoded public key is `public`. A refused
+/// key is dropped, and so wiped, here.
+fn expand<P: MlDsaParams>(seed: &Seed, public: &[u8]) -> Option<Box<ExpandedSigningKey<P>>> {
+    let key = Box::new(ExpandedSigningKey::<P>::from_seed(seed));
+    let derived = key.verifying_key().encode();
+    bool::from(derived.as_slice().ct_eq(public)).then_some(key)
+}
+
+/// The FIPS 204 public key (pkEncode, Algorithm 22) of the 32-octet `seed`
+/// on `alg`'s parameter set: the AKP `pub` of a generated key (RFC 9964
+/// §3; ADR 0078 §7).
+///
+/// # Secrets (best-effort)
+///
+/// The expanded key is built and dropped (and so wiped) inside an
+/// `#[inline(never)]` frame, and the stack it used is wiped as soon as that
+/// frame returns, as [`SecretBox::new`] does at import.
+pub(crate) fn public_key_of_seed(alg: AkpAlg, seed: &[u8; SEED_LEN]) -> Vec<u8> {
+    let seed = Seed::cast_from_core(seed);
+    let public = derive_public(alg, seed);
+    match alg {
+        AkpAlg::MlDsa44 => super::wipe_stack::<{ wipe::ML_DSA_44 }>(),
+        AkpAlg::MlDsa65 => super::wipe_stack::<{ wipe::ML_DSA_65 }>(),
+        AkpAlg::MlDsa87 => super::wipe_stack::<{ wipe::ML_DSA_87 }>(),
+    }
+    public
+}
+
+/// [`public_key_of_seed`]'s expansion, in a frame of its own so that every
+/// temporary lies in stack the caller then wipes.
+#[inline(never)]
+fn derive_public(alg: AkpAlg, seed: &Seed) -> Vec<u8> {
+    fn encoded<P: MlDsaParams>(seed: &Seed) -> Vec<u8> {
+        ExpandedSigningKey::<P>::from_seed(seed)
+            .verifying_key()
+            .encode()
+            .to_vec()
+    }
+    match alg {
+        AkpAlg::MlDsa44 => encoded::<MlDsa44>(seed),
+        AkpAlg::MlDsa65 => encoded::<MlDsa65>(seed),
+        AkpAlg::MlDsa87 => encoded::<MlDsa87>(seed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR 0078 §6, PRD 0011 acceptance 7: the type that holds the expanded
+    /// key wipes it on drop. A compile-time check: it does not build if
+    /// `ml-dsa`'s `zeroize` feature is off (ADR 0077 §1).
+    #[test]
+    fn expanded_keys_are_zeroize_on_drop() {
+        fn zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        zeroize_on_drop::<ExpandedSigningKey<MlDsa44>>();
+        zeroize_on_drop::<ExpandedSigningKey<MlDsa65>>();
+        zeroize_on_drop::<ExpandedSigningKey<MlDsa87>>();
+        zeroize_on_drop::<MlDsaSigningKey>();
+        zeroize_on_drop::<AkpKey>();
+    }
+
+    #[test]
+    fn alg_names_and_lengths() {
+        for (alg, name, len, signing) in [
+            (AkpAlg::MlDsa44, "ML-DSA-44", 1312, SigningAlg::MlDsa44),
+            (AkpAlg::MlDsa65, "ML-DSA-65", 1952, SigningAlg::MlDsa65),
+            (AkpAlg::MlDsa87, "ML-DSA-87", 2592, SigningAlg::MlDsa87),
+        ] {
+            assert_eq!(AkpAlg::from_name(name), Some(alg));
+            assert_eq!(alg.as_str(), name);
+            assert_eq!(alg.public_key_len(), len);
+            assert_eq!(alg.signing_alg(), signing);
+        }
+        for other in [
+            "ml-dsa-44",
+            "ML-DSA-44 ",
+            "HashML-DSA-44",
+            "SLH-DSA-SHA2-128s",
+            "ES256",
+            "",
+        ] {
+            assert_eq!(AkpAlg::from_name(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn public_key_of_seed_has_the_fips_204_length() {
+        for alg in [AkpAlg::MlDsa44, AkpAlg::MlDsa65, AkpAlg::MlDsa87] {
+            let public = public_key_of_seed(alg, &[7; SEED_LEN]);
+            assert_eq!(public.len(), alg.public_key_len());
+            // The key whose public key it is: its expansion matches.
+            assert!(MlDsaSigningKey::new(alg, &[7; SEED_LEN], &public).is_some());
+            let mut other = public.clone();
+            other[0] ^= 1;
+            assert!(MlDsaSigningKey::new(alg, &[7; SEED_LEN], &other).is_none());
+            assert!(MlDsaSigningKey::new(alg, &[7; 31], &public).is_none());
+        }
+    }
+}

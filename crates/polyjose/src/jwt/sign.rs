@@ -222,7 +222,8 @@ impl IssueOptions {
 /// - HS256/384/512 (RFC 7518 §3.2), RS256/384/512 (RFC 7518 §3.3),
 ///   ES256/384/512 (RFC 7518 §3.4), PS256/384/512 (RFC 7518 §3.5; RSA
 ///   signing since ADR 0067), ES256K (RFC 8812 §3.2), EdDSA (RFC 8037
-///   §3.1) and Ed25519 (RFC 9864 §2.2) → `Ok`.
+///   §3.1), Ed25519 (RFC 9864 §2.2) and ML-DSA-44/65/87 (RFC 9964 §5,
+///   ADR 0078 §1) → `Ok`.
 /// - `none` → [`Error::AlgorithmNotAllowed`] (RFC 8725 §3.2, ADR 0007).
 /// - Anything else → [`Error::UnsupportedAlgorithm`] (RFC 7515 §4.1.1).
 fn check_issuable(alg: &SigningAlg) -> Result<()> {
@@ -242,7 +243,10 @@ fn check_issuable(alg: &SigningAlg) -> Result<()> {
         | A::ES512
         | A::ES256K
         | A::EdDSA
-        | A::Ed25519 => Ok(()),
+        | A::Ed25519
+        | A::MlDsa44
+        | A::MlDsa65
+        | A::MlDsa87 => Ok(()),
         A::None => Err(Error::AlgorithmNotAllowed),
         _ => Err(Error::UnsupportedAlgorithm),
     }

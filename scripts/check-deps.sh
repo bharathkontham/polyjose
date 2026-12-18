@@ -354,7 +354,7 @@ guarded_membership_rules() {
         || fail "$crate is listed in guarded group $group in $allowlist but is not a member of it in scripts/check-deps.sh (ADR 0049 §5; growing a guarded group needs an ADR, ADR 0042 §5)"
     else
       case $group in
-        primitives | ecdsa | eddsa | rsa | randomness | hygiene) ;; # may appear anywhere in the tree; no extra rule
+        primitives | ecdsa | eddsa | rsa | ml-dsa | randomness | hygiene) ;; # may appear anywhere in the tree; no extra rule (ml-dsa: ADR 0077 §2)
         *) fail "$allowlist group '$group' (crate $crate) has no rule in check_group_rules (scripts/check-deps.sh)" ;;
       esac
     fi

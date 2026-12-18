@@ -166,6 +166,9 @@ impl RecipientKey {
             KeyMaterial::Ec(key) => ec_key(key, direction),
             KeyMaterial::Okp(key) => okp_key(key, direction),
             KeyMaterial::Rsa(key) => rsa_key(key, direction),
+            // An AKP key serves no JWE algorithm (RFC 9964 §3), so key
+            // binding above has already refused it.
+            KeyMaterial::Akp(_) => Err(Error::KeyAlgorithmMismatch),
         }
     }
 }

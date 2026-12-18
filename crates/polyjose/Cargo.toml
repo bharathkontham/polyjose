@@ -38,6 +38,7 @@ k256.workspace = true
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 curve25519-dalek.workspace = true
+ml-dsa.workspace = true
 rsa.workspace = true
 aes.workspace = true
 aes-gcm.workspace = true

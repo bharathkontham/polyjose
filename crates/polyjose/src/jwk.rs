@@ -1,4 +1,4 @@
-//! JSON Web Key (RFC 7517): typed `oct`, `RSA`, `EC` and `OKP` keys.
+//! JSON Web Key (RFC 7517): typed `oct`, `RSA`, `EC`, `OKP` and `AKP` keys.
 //!
 //! [`Jwk::from_json`][from_json] reads a key from untrusted bytes through
 //! polyjose's own JSON parser ([`crate::json`], ADR 0016), and
@@ -36,7 +36,10 @@
 //!
 //! [`JwkSet`](crate::jwk::JwkSet) reads a JWK Set (RFC 7517 §5), keeping
 //! the supported, valid keys in order and skipping the rest; private keys,
-//! RSA ones included, are kept as imported (ADR 0067 §4).
+//! RSA ones included, are kept as imported (ADR 0067 §4). A set may mix
+//! every supported key type, `AKP` keys beside `RSA`, `EC` and `OKP` ones
+//! (ADR 0078 §3); an `AKP` member whose `alg` is not supported is skipped
+//! like an unknown `kty`.
 //! [`JwkSet::verification_candidates`](crate::jwk::JwkSet::verification_candidates)
 //! picks the keys that may verify a JWS by family, `alg`, `use`, `key_ops`
 //! and `kid` (ADR 0029 §2).
@@ -60,7 +63,15 @@
 //! RSA key, from JSON, PEM or DER, is in range when it is imported.
 //!
 //! - **`kty`** must be present and is case-sensitive (RFC 7517 §4.1).
-//!   `oct`, `RSA`, `EC` and `OKP` are supported.
+//!   `oct`, `RSA`, `EC`, `OKP` and `AKP` are supported.
+//! - **`AKP`** (RFC 9964 §3–§4; ADR 0078 §2): `alg` is required and names
+//!   the parameter set, `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` (RFC 9964
+//!   §5), as `crv` names a curve; `pub` is present and exactly 1312, 1952 or
+//!   2592 octets (FIPS 204 Table 2; every string of that length is a public
+//!   key, RFC 9964 §7.3); `priv`, if present, is the 32-octet seed
+//!   (RFC 9964 §4, §7.3), and the public key derived from it (FIPS 204
+//!   Algorithm 6) must be `pub` (RFC 9964 §7.4; ADR 0043 §3). Expanded
+//!   private keys are not accepted (RFC 9964 §4).
 //! - **`EC`** (RFC 7518 §6.2, RFC 8812 §3.1): `crv` is `P-256`, `P-384`,
 //!   `P-521` or `secp256k1`; `x` and `y` are present and exactly 32, 48,
 //!   66 or 32 octets; `d`, if present, has the same length
@@ -135,17 +146,20 @@
 //! When a key has several problems, the first in this order decides the
 //! error, so the result does not depend on member order:
 //!
-//! 1. `kty`, then the `EC`/`OKP` `crv` (unsupported → `UnsupportedAlgorithm`).
+//! 1. `kty`, then the `EC`/`OKP` `crv` or the `AKP` `alg` (missing or not
+//!    a string → `InvalidKey`; unsupported → `UnsupportedAlgorithm`).
 //! 2. For `RSA`, `oth` (→ `UnsupportedAlgorithm`, ADR 0067 §3), before
 //!    anything else is read.
 //! 3. Every structural check: the key-type members (for `EC`, the lengths
 //!    of `x`, `y` and `d` first, then the point, then the scalar, then
 //!    whether `d` derives the point; for `OKP`, the lengths, then the
-//!    `Ed25519` `x`, then whether `d` derives it), then `use`, `key_ops` (and their
+//!    `Ed25519` `x`, then whether `d` derives it; for `AKP`, `pub`, then the
+//!    length of `priv`, then whether `priv` derives `pub`), then `use`, `key_ops` (and their
 //!    consistency), `alg`'s type, `kid`, `x5u`, `x5c`, `x5t`, `x5t#S256`
 //!    (→ `InvalidKey` or `InvalidBase64`).
 //! 4. The `alg` value: `RSA1_5`/`RSA-OAEP` (→ `UnsupportedAlgorithm`), then
-//!    the family (→ `KeyAlgorithmMismatch`).
+//!    the family (→ `KeyAlgorithmMismatch`). An `AKP` key's `alg` was read
+//!    at step 1 and always serves it.
 //!
 //! A malformed key is always reported as malformed, whatever its `alg`
 //! (ADR 0018 Q3: "unsupported" presumes "well-formed").
@@ -156,17 +170,21 @@
 //!
 //! - [`UnsupportedAlgorithm`](crate::Error::UnsupportedAlgorithm): well-formed, but not supported.
 //!   An unknown `kty`; an `EC` or `OKP` `crv` not listed above
-//!   (including another key type's curve); a multi-prime RSA key (`oth`,
-//!   ADR 0067 §3); an `alg` of `RSA1_5` or `RSA-OAEP` (ADRs 0021, 0022).
+//!   (including another key type's curve); an `AKP` `alg` other than the
+//!   three ML-DSA names (including another family's algorithm, ADR 0078 §2);
+//!   a multi-prime RSA key (`oth`, ADR 0067 §3); an `alg` of `RSA1_5` or
+//!   `RSA-OAEP` (ADRs 0021, 0022).
 //! - [`KeyAlgorithmMismatch`](crate::Error::KeyAlgorithmMismatch): a
 //!   well-formed key whose known `alg` its family cannot serve
-//!   (RFC 7517 §4.4, RFC 8725 §3.1).
+//!   (RFC 7517 §4.4, RFC 8725 §3.1), such as `ML-DSA-65` on an `EC` key.
 //! - [`InvalidKey`](crate::Error::InvalidKey): malformed. A missing or wrongly typed member,
 //!   a wrong length, a non-minimal or out-of-range RSA value, an EC point
 //!   off its curve, an EC `d` outside [1, n − 1], an invalid, small-order
 //!   or mixed-order Ed25519 key, an EC or Ed25519 `d` that is not the
-//!   private key of the public part, an empty `k`, duplicate `key_ops`, or
-//!   inconsistent `use`/`key_ops`.
+//!   private key of the public part, an `AKP` key without `alg` or `pub`, a
+//!   `pub` or `priv` of the wrong length, a `priv` that does not derive
+//!   `pub`, an empty `k`, duplicate `key_ops`, or inconsistent
+//!   `use`/`key_ops`.
 //! - [`InvalidBase64`](crate::Error::InvalidBase64): a binary member is not canonical unpadded
 //!   base64url (the code RFC 7515 §2 decoding uses everywhere).
 //! - [`InvalidJson`](crate::Error::InvalidJson) ([`Jwk::from_json`][from_json] only): not one
@@ -177,14 +195,16 @@
 //!
 //! # Secrets
 //!
-//! The secret members, `oct` `k`, `EC`/`OKP` `d` and the `RSA` private
-//! members (`d`, `p`, `q`, `dp`, `dq`, `qi`), are decoded straight
-//! into [`Zeroizing`](zeroize::Zeroizing) buffers of their exact size, so they are wiped when
-//! the key is dropped and never reallocated. `Debug` prints them as
+//! The secret members, `oct` `k`, `EC`/`OKP` `d`, the `AKP` `priv` and
+//! the `RSA` private members (`d`, `p`, `q`, `dp`, `dq`, `qi`), are
+//! decoded straight into [`Zeroizing`](zeroize::Zeroizing) buffers of their exact size, so they are wiped when
+//! the key is dropped and never reallocated. The signing keys built from
+//! them at import (`EC`, `OKP` `Ed25519`, and the ML-DSA expanded key of an
+//! `AKP` key, ADR 0078 §6) wipe themselves on drop. `Debug` prints them as
 //! `"<redacted>"` and shows only the names of unknown members.
 //! [`Jwk::to_json`][to_json] returns a [`Zeroizing<String>`](zeroize::Zeroizing), and
 //! [`Jwk::to_object`][to_object] an [`Object`](crate::json::Object), which wipes its strings on
-//! drop. [`Jwk::to_public`][to_public] drops `d` and every unknown member.
+//! drop. [`Jwk::to_public`][to_public] drops `d` (and `priv`) and every unknown member.
 //!
 //! **Timing.** JSON parsing, which runs before any base64url decoding of
 //! the private members, is not constant-time: the parser branches on the
@@ -222,16 +242,19 @@ use crate::json::{self, Object, Value};
 use crate::jwa::{ContentEncAlg, KeyMgmtAlg, SigningAlg};
 use crate::util::{b64url_decode, b64url_encode};
 
+mod akp;
 mod set;
 mod thumbprint;
 pub(crate) mod x25519_consistency;
 
+pub use akp::AkpKey;
+pub(crate) use akp::{AkpAlg, public_key_of_seed as akp_public_key_of_seed};
 pub use set::{JwkSelector, JwkSet};
 pub use thumbprint::ThumbprintHash;
 use x25519_consistency::{X25519_PRIVATE_MISMATCH, x25519_private_matches};
 
 /// The `kty` (key type) values polyjose supports (RFC 7517 §4.1,
-/// RFC 7518 §6.1, RFC 8037 §2).
+/// RFC 7518 §6.1, RFC 8037 §2, RFC 9964 §3).
 ///
 /// `kty` is a case-sensitive string (RFC 7517 §4.1), so `"ec"` is not
 /// `EC`. Any other value is rejected on import with
@@ -248,17 +271,21 @@ pub enum KeyType {
     Ec,
     /// `OKP`: an octet key pair (RFC 8037 §2).
     Okp,
+    /// `AKP`: an algorithm key pair (RFC 9964 §3), for ML-DSA-44, ML-DSA-65
+    /// and ML-DSA-87 (ADR 0078 §2).
+    Akp,
 }
 
 impl KeyType {
     /// The `kty` string, exactly as registered (RFC 7518 §7.4.2,
-    /// RFC 8037 §5).
+    /// RFC 8037 §5, RFC 9964 §8.2).
     pub fn as_str(self) -> &'static str {
         match self {
             KeyType::Oct => "oct",
             KeyType::Rsa => "RSA",
             KeyType::Ec => "EC",
             KeyType::Okp => "OKP",
+            KeyType::Akp => "AKP",
         }
     }
 
@@ -269,6 +296,7 @@ impl KeyType {
             "RSA" => Some(KeyType::Rsa),
             "EC" => Some(KeyType::Ec),
             "OKP" => Some(KeyType::Okp),
+            "AKP" => Some(KeyType::Akp),
             _ => None,
         }
     }
@@ -799,9 +827,9 @@ pub struct EcKey {
 }
 
 /// A secret-holding key object (a curve crate or ed25519-dalek
-/// `SigningKey`) kept on the heap, so moving the [`Jwk`] that holds it
-/// never copies the secret, and put there or cloned without leaving an
-/// unwiped copy of it on the stack.
+/// `SigningKey`, or an `ml-dsa` `ExpandedSigningKey`) kept on the heap, so
+/// moving the [`Jwk`] that holds it never copies the secret, and put there
+/// or cloned without leaving an unwiped copy of it on the stack.
 ///
 /// Safe Rust has no way to build a value directly inside a `Box`: a
 /// `SigningKey` returned by value, then wrapped in an `Option`, an enum
@@ -814,36 +842,48 @@ pub struct EcKey {
 ///
 /// # Secrets (best-effort)
 ///
-/// The wipe covers [`DEAD_STACK_WIPE`] bytes below the caller's frame,
-/// which holds the temporaries of the moves above with a wide margin; the
-/// WASM memory test (`bindings/wasm/tests/memory.rs`, ADR 0030 §7) checks
-/// that no copy is left in its dev profile and at the shipped opt-level,
-/// before wasm-opt. Rust promises
+/// The wipe covers `WIPE_WORDS` 8-octet words below the caller's frame:
+/// by default [`DEAD_STACK_WIPE`] bytes, which hold the temporaries of an
+/// EC or Ed25519 key's moves above with a wide margin. An ML-DSA expanded
+/// key is built from far deeper frames, so its boxes name a larger wipe
+/// (`akp::wipe`). The WASM memory test (`bindings/wasm/tests/memory.rs`,
+/// ADR 0030 §7) checks that no copy is left in its dev profile and at the
+/// shipped opt-level, before wasm-opt. Rust promises
 /// nothing about stack layout, so this is best-effort, as the wiping of
 /// upstream temporaries is everywhere else in polyjose.
-struct SecretBox<T>(Box<T>);
+struct SecretBox<T, const WIPE_WORDS: usize = { DEAD_STACK_WIPE / 8 }>(Box<T>);
 
-impl<T> SecretBox<T> {
+impl<T, const WIPE_WORDS: usize> SecretBox<T, WIPE_WORDS> {
     /// Boxes what `build` returns, if anything, then wipes the dead stack
     /// that building it used (see [`SecretBox`]).
-    fn new(build: impl FnOnce() -> Option<T>) -> Option<SecretBox<T>> {
+    fn new(build: impl FnOnce() -> Option<T>) -> Option<SecretBox<T, WIPE_WORDS>> {
         let boxed = boxed(build);
-        wipe_dead_stack();
+        wipe_stack::<WIPE_WORDS>();
+        boxed.map(SecretBox)
+    }
+
+    /// [`SecretBox::new`] for a value too large to pass around by value
+    /// (an ML-DSA expanded key, 24–47 KB): `build` boxes it as soon as the
+    /// primitive returns it, so no `Option<T>` or `Box::new` argument adds
+    /// a further stack copy, then the dead stack is wiped as by `new`.
+    fn new_boxed(build: impl FnOnce() -> Option<Box<T>>) -> Option<SecretBox<T, WIPE_WORDS>> {
+        let boxed = in_own_frame(build);
+        wipe_stack::<WIPE_WORDS>();
         boxed.map(SecretBox)
     }
 }
 
-impl<T: Clone> Clone for SecretBox<T> {
+impl<T: Clone, const WIPE_WORDS: usize> Clone for SecretBox<T, WIPE_WORDS> {
     /// A second box with a clone of the key, made like [`SecretBox::new`]:
     /// the by-value clone's temporaries are wiped.
-    fn clone(&self) -> SecretBox<T> {
+    fn clone(&self) -> SecretBox<T, WIPE_WORDS> {
         let boxed = cloned(&*self.0);
-        wipe_dead_stack();
+        wipe_stack::<WIPE_WORDS>();
         SecretBox(boxed)
     }
 }
 
-impl<T> core::ops::Deref for SecretBox<T> {
+impl<T, const WIPE_WORDS: usize> core::ops::Deref for SecretBox<T, WIPE_WORDS> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -852,7 +892,7 @@ impl<T> core::ops::Deref for SecretBox<T> {
 }
 
 /// The boxed value wipes its secret on drop (its own `Drop`).
-impl<T: ZeroizeOnDrop> ZeroizeOnDrop for SecretBox<T> {}
+impl<T: ZeroizeOnDrop, const WIPE_WORDS: usize> ZeroizeOnDrop for SecretBox<T, WIPE_WORDS> {}
 
 /// Every variant's curve crate `SigningKey` wipes its scalar on drop
 /// (`ecdsa` 0.17.1 `impl Drop for SigningKey`).
@@ -866,6 +906,13 @@ fn boxed<T>(build: impl FnOnce() -> Option<T>) -> Option<Box<T>> {
     build().map(Box::new)
 }
 
+/// [`SecretBox::new_boxed`]'s building step, in a frame of its own (see
+/// [`boxed`]).
+#[inline(never)]
+fn in_own_frame<R>(build: impl FnOnce() -> R) -> R {
+    build()
+}
+
 /// [`SecretBox`]'s `clone` step, in a frame of its own (see [`boxed`]).
 #[inline(never)]
 fn cloned<T: Clone>(value: &T) -> Box<T> {
@@ -877,16 +924,23 @@ fn cloned<T: Clone>(value: &T) -> Box<T> {
 const DEAD_STACK_WIPE: usize = 16 * 1024;
 
 /// Overwrites the [`DEAD_STACK_WIPE`] bytes of stack below the caller's
-/// frame, where the function the caller just returned from kept its locals
-/// (the stack grows down on every target polyjose builds for). Called
-/// right after [`boxed`] or [`cloned`] returns, it wipes the by-value
-/// temporaries of a secret key that Rust left there. The same technique as
-/// libsodium's `sodium_stackzero`. The writes are `zeroize`'s volatile
-/// writes, so they are not optimised away; `#[inline(never)]` keeps the
-/// scratch array in a frame of its own, below the caller's.
-#[inline(never)]
+/// frame ([`wipe_stack`] with the default size).
+#[inline(always)]
 pub(crate) fn wipe_dead_stack() {
-    let mut scratch = [0u64; DEAD_STACK_WIPE / 8];
+    wipe_stack::<{ DEAD_STACK_WIPE / 8 }>();
+}
+
+/// Overwrites the `WORDS` 8-octet words of stack below the caller's frame,
+/// where the function the caller just returned from kept its locals (the
+/// stack grows down on every target polyjose builds for). Called right
+/// after [`boxed`] or [`cloned`] returns, it wipes the by-value temporaries
+/// of a secret key that Rust left there. The same technique as libsodium's
+/// `sodium_stackzero`. The writes are `zeroize`'s volatile writes, so they
+/// are not optimised away; `#[inline(never)]` keeps the scratch array in a
+/// frame of its own, below the caller's.
+#[inline(never)]
+fn wipe_stack<const WORDS: usize>() {
+    let mut scratch = [0u64; WORDS];
     scratch.zeroize();
 }
 
@@ -1178,6 +1232,8 @@ pub enum KeyMaterial {
     Ec(EcKey),
     /// `kty` `OKP` (RFC 8037 §2).
     Okp(OkpKey),
+    /// `kty` `AKP` (RFC 9964 §3), an ML-DSA key (ADR 0078 §2).
+    Akp(AkpKey),
 }
 
 impl KeyMaterial {
@@ -1188,6 +1244,7 @@ impl KeyMaterial {
             KeyMaterial::Rsa(_) => KeyType::Rsa,
             KeyMaterial::Ec(_) => KeyType::Ec,
             KeyMaterial::Okp(_) => KeyType::Okp,
+            KeyMaterial::Akp(_) => KeyType::Akp,
         }
     }
 
@@ -1204,6 +1261,7 @@ impl KeyMaterial {
     /// | `ES256` / `ES384` / `ES512` (RFC 7518 §3.4) | `EC` `P-256` / `P-384` / `P-521` |
     /// | `ES256K` (RFC 8812 §3.2) | `EC` `secp256k1` |
     /// | `EdDSA` (RFC 8037 §3.1), `Ed25519` (RFC 9864 §2.2) | `OKP` `Ed25519` |
+    /// | `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (RFC 9964 §5) | `AKP` whose `alg` is that same name (RFC 9964 §3; ADR 0078 §3) |
     ///
     /// `none` and unknown algorithms are served by no key (RFC 8725 §3.1).
     /// `X25519` keys are key agreement keys (RFC 8037 §3.2) and serve no
@@ -1222,6 +1280,12 @@ impl KeyMaterial {
             (A::ES512, KeyMaterial::Ec(key)) => key.crv == EcCurve::P521,
             (A::ES256K, KeyMaterial::Ec(key)) => key.crv == EcCurve::Secp256k1,
             (A::EdDSA | A::Ed25519, KeyMaterial::Okp(key)) => key.crv() == OkpCurve::Ed25519,
+            // RFC 9964 §3: an AKP key's `alg` names its parameter set, so
+            // each ML-DSA algorithm is served only by the AKP key of that
+            // same `alg` (ADR 0078 §3).
+            (A::MlDsa44, KeyMaterial::Akp(key)) => key.akp_alg() == AkpAlg::MlDsa44,
+            (A::MlDsa65, KeyMaterial::Akp(key)) => key.akp_alg() == AkpAlg::MlDsa65,
+            (A::MlDsa87, KeyMaterial::Akp(key)) => key.akp_alg() == AkpAlg::MlDsa87,
             // Every variant is listed (no `_` for `alg`), so a new
             // algorithm does not compile until it has a row above.
             (
@@ -1240,6 +1304,9 @@ impl KeyMaterial {
                 | A::ES256K
                 | A::EdDSA
                 | A::Ed25519
+                | A::MlDsa44
+                | A::MlDsa65
+                | A::MlDsa87
                 | A::None
                 | A::Unknown(_),
                 _,
@@ -1402,7 +1469,8 @@ fn check_alg_binding(material: &KeyMaterial, alg: &KeyAlg) -> Result<()> {
     }
 }
 
-/// Every secret in the material is a [`Zeroizing`] buffer.
+/// Every secret in the material is a [`Zeroizing`] buffer or a primitive
+/// crate's key that wipes itself on drop.
 impl ZeroizeOnDrop for KeyMaterial {}
 
 /// A JSON Web Key (RFC 7517 §4) with typed, validated key material.
@@ -1470,6 +1538,7 @@ impl Jwk {
             KeyKind::Rsa => KeyMaterial::Rsa(parse_rsa(object)?),
             KeyKind::Ec(crv) => KeyMaterial::Ec(parse_ec(object, crv)?),
             KeyKind::Okp(crv) => KeyMaterial::Okp(parse_okp(object, crv)?),
+            KeyKind::Akp(alg) => KeyMaterial::Akp(akp::parse_akp(object, alg)?),
         };
         let kty = material.key_type();
         let key_use = optional_str(object, "use", "use must be a string")?.map(KeyUse::from);
@@ -1516,7 +1585,9 @@ impl Jwk {
 
     /// The key as a JSON object: `kty`, the key-type members, then `use`,
     /// `key_ops`, `alg`, `kid`, `x5u`, `x5c`, `x5t`, `x5t#S256` when set,
-    /// then the [`other_params`](Jwk::other_params) in their order.
+    /// then the [`other_params`](Jwk::other_params) in their order. An `AKP`
+    /// key writes its required `alg` with its key-type members instead:
+    /// `kty`, `alg`, `pub`, then `priv` (RFC 9964 §3; ADR 0078 §2).
     ///
     /// Binary members are written in canonical unpadded base64url
     /// (RFC 7515 §2), so a key read with [`Jwk::from_object`] writes back
@@ -1558,6 +1629,14 @@ impl Jwk {
                     o.push(member("d", b64url_encode(d)));
                 }
             }
+            KeyMaterial::Akp(key) => {
+                // RFC 9964 §3: `alg` is a required member of the key type.
+                o.push(member("alg", key.akp_alg().as_str()));
+                o.push(member("pub", b64url_encode(key.public_key())));
+                if let Some(seed) = key.seed() {
+                    o.push(member("priv", b64url_encode(seed)));
+                }
+            }
         }
         if let Some(v) = &self.key_use {
             o.push(member("use", v.as_str()));
@@ -1566,7 +1645,12 @@ impl Jwk {
             let ops: Vec<Value> = ops.iter().map(|op| Value::from(op.as_str())).collect();
             o.push(member("key_ops", ops));
         }
-        if let Some(v) = &self.alg {
+        // An AKP key wrote its `alg` above (import makes the two equal).
+        if let Some(v) = self
+            .alg
+            .as_ref()
+            .filter(|_| self.key_type() != KeyType::Akp)
+        {
             o.push(member("alg", v.as_str()));
         }
         if let Some(v) = &self.kid {
@@ -1605,7 +1689,8 @@ impl Jwk {
     /// The public part of the key, or `None` for an `oct` key, which has
     /// no public part (RFC 7518 §6.4).
     ///
-    /// The result has no private members (`d`), keeps `kid`, `use`,
+    /// The result has no private members (`d`, an `AKP` `priv`) and no
+    /// signing key built from them, keeps `kid`, `use`,
     /// `key_ops`, `alg`, `x5u`, `x5c`, `x5t` and `x5t#S256` unchanged, and
     /// drops the [`other_params`](Jwk::other_params): polyjose cannot tell
     /// whether an unknown member is secret, so it never publishes one.
@@ -1617,6 +1702,7 @@ impl Jwk {
             KeyMaterial::Rsa(key) => KeyMaterial::Rsa(key.to_public()),
             KeyMaterial::Ec(key) => KeyMaterial::Ec(key.to_public()),
             KeyMaterial::Okp(key) => KeyMaterial::Okp(key.to_public()),
+            KeyMaterial::Akp(key) => KeyMaterial::Akp(key.to_public()),
         };
         Some(Jwk {
             material,
@@ -1632,9 +1718,9 @@ impl Jwk {
         })
     }
 
-    /// Whether the key is a public key: `RSA`, `EC` or `OKP` without its
-    /// private members (`d`, and for `RSA` also `p`, `q`, `dp`, `dq`,
-    /// `qi`). An `oct` key is secret by nature (RFC 7518 §6.4) and never
+    /// Whether the key is a public key: `RSA`, `EC`, `OKP` or `AKP` without
+    /// its private members (`d`, for `RSA` also `p`, `q`, `dp`, `dq`, `qi`,
+    /// and for `AKP` `priv`). An `oct` key is secret by nature (RFC 7518 §6.4) and never
     /// public.
     pub fn is_public(&self) -> bool {
         match &self.material {
@@ -1642,13 +1728,16 @@ impl Jwk {
             KeyMaterial::Rsa(key) => !key.is_private(),
             KeyMaterial::Ec(key) => !key.is_private(),
             KeyMaterial::Okp(key) => !key.is_private(),
+            KeyMaterial::Akp(key) => !key.is_private(),
         }
     }
 
     /// The required members of RFC 7638 §3.2 for this key type, with `kty`,
     /// in lexicographic order (RFC 7638 §3.3) and in canonical form:
     /// `crv`, `kty`, `x`, `y` for `EC`; `crv`, `kty`, `x` for `OKP`
-    /// (RFC 8037 §2); `e`, `kty`, `n` for `RSA`; `k`, `kty` for `oct`.
+    /// (RFC 8037 §2); `e`, `kty`, `n` for `RSA`; `k`, `kty` for `oct`;
+    /// `alg`, `kty`, `pub` for `AKP` (RFC 9964 §6; ADR 0078 §4), the only
+    /// key type whose `alg` is a required member.
     ///
     /// Binary members are re-encoded from the decoded octets, so they are
     /// canonical base64url, and `n`/`e` are minimal Base64urlUInt
@@ -1677,6 +1766,11 @@ impl Jwk {
                 o.insert("crv", key.crv().as_str());
                 o.insert("kty", KeyType::Okp.as_str());
                 o.insert("x", b64url_encode(&key.x));
+            }
+            KeyMaterial::Akp(key) => {
+                o.insert("alg", key.akp_alg().as_str());
+                o.insert("kty", KeyType::Akp.as_str());
+                o.insert("pub", b64url_encode(key.public_key()));
             }
         }
         o
@@ -1860,6 +1954,7 @@ fn type_members(kty: KeyType) -> &'static [&'static str] {
         KeyType::Rsa => &["n", "e", "d", "p", "q", "dp", "dq", "qi"],
         KeyType::Ec => &["crv", "x", "y", "d"],
         KeyType::Okp => &["crv", "x", "d"],
+        KeyType::Akp => &["pub", "priv"],
     }
 }
 
@@ -1930,13 +2025,14 @@ enum KeyKind {
     Rsa,
     Ec(EcCurve),
     Okp(OkpCurve),
+    Akp(AkpAlg),
 }
 
-/// Reads `kty` and, for `EC` and `OKP`, `crv`.
+/// Reads `kty` and, for `EC` and `OKP`, `crv`, and for `AKP`, `alg`.
 ///
 /// - `kty` MUST be present and is a case-sensitive string (RFC 7517 §4.1);
 ///   missing or not a string → [`Error::InvalidKey`].
-/// - A `kty` other than `oct`, `RSA`, `EC` and `OKP` →
+/// - A `kty` other than `oct`, `RSA`, `EC`, `OKP` and `AKP` →
 ///   [`Error::UnsupportedAlgorithm`].
 /// - For `EC` and `OKP`, `crv` MUST be present (RFC 7518 §6.2.1,
 ///   RFC 8037 §2) and is case-sensitive (RFC 7518 §6.2.1.1); missing or not
@@ -1944,6 +2040,11 @@ enum KeyKind {
 ///   P-521, secp256k1 (RFC 7518 §6.2.1.1, RFC 8812 §3.1) for `EC`, or
 ///   Ed25519, X25519 for `OKP` (RFC 8037 §2; Ed448/X448 are out of scope,
 ///   ADR 0006) → [`Error::UnsupportedAlgorithm`].
+/// - For `AKP`, `alg` is REQUIRED (RFC 9964 §3) and selects the parameter
+///   set as `crv` selects a curve (ADR 0078 §2 step 1): missing or not a
+///   string → [`Error::InvalidKey`]; anything but `ML-DSA-44`, `ML-DSA-65`
+///   and `ML-DSA-87` (RFC 9964 §5), another family's name such as `ES256`
+///   included → [`Error::UnsupportedAlgorithm`].
 ///
 /// "Well-formed but not supported" is `UnsupportedAlgorithm`, and
 /// "malformed" is `InvalidKey`, as ADR 0018 Q3 decides for key import.
@@ -1958,11 +2059,20 @@ fn key_kind(object: &Object) -> Result<KeyKind> {
         KeyType::Okp => {
             KeyKind::Okp(OkpCurve::from_name(crv()?).ok_or(Error::UnsupportedAlgorithm)?)
         }
+        KeyType::Akp => KeyKind::Akp(
+            AkpAlg::from_name(required_str(
+                object,
+                "alg",
+                "alg is missing",
+                "alg must be a string",
+            )?)
+            .ok_or(Error::UnsupportedAlgorithm)?,
+        ),
     })
 }
 
-/// Whether `object` is a key whose `kty`, or `EC`/`OKP` `crv`, is a string
-/// polyjose does not support: the members RFC 7517 §5 says a JWK Set
+/// Whether `object` is a key whose `kty`, `EC`/`OKP` `crv` or `AKP` `alg`
+/// is a string polyjose does not support: the members RFC 7517 §5 says a JWK Set
 /// reader SHOULD ignore, and ADR 0029 §3 skips. Malformed members are not
 /// included (the set skips them separately).
 pub(crate) fn is_unsupported_key_kind(object: &Object) -> bool {
@@ -2926,7 +3036,11 @@ mod tests {
         let skipped = [
             r#"{"kty":"oct2"}"#,
             r#"{"kty":"ec","crv":"P-256"}"#,
-            r#"{"kty":"AKP","alg":"ML-DSA-44"}"#,
+            // RFC 9964 §3: an AKP `alg` that is not an ML-DSA name is an
+            // unsupported kind (ADR 0078 §2 step 1), whatever else is wrong.
+            r#"{"kty":"AKP","alg":"SLH-DSA-SHA2-128s"}"#,
+            r#"{"kty":"AKP","alg":"ES256","pub":"AA"}"#,
+            r#"{"kty":"AKP","alg":"ml-dsa-44"}"#,
             r#"{"kty":"EC","crv":"P-192","x":"AA","y":"AA"}"#,
             r#"{"kty":"EC","crv":"Ed25519","x":"AA"}"#,
             r#"{"kty":"OKP","crv":"Ed448","x":"AA"}"#,
@@ -2944,6 +3058,11 @@ mod tests {
             r#"{"kty":1}"#,
             r#"{"kty":"EC"}"#,
             r#"{"kty":"OKP","crv":7}"#,
+            // A malformed AKP key is not an unsupported kind (ADR 0041):
+            // no `alg`, or one that is not a string (RFC 9964 §3).
+            r#"{"kty":"AKP","pub":"AA"}"#,
+            r#"{"kty":"AKP","alg":44}"#,
+            r#"{"kty":"AKP","alg":"ML-DSA-44"}"#,
             r#"{"kty":"oct","k":""}"#,
             // RSA private keys fail a whole set (ADR 0029 §3), so they are
             // not "unsupported kind" even though import says

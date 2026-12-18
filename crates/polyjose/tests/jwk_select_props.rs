@@ -30,8 +30,10 @@
 //!    included (ADR 0057 §1).
 //!
 //! **Generators.** Keys come only from committed fixtures (RFC 7517 App. A,
-//! RFC 7515 App. A, RFC 7520, RFC 7468, RFC 8037 App. A, and
-//! `conformance/tools/jwt-oracle/keys.json`); polyjose generates none.
+//! RFC 7515 App. A, RFC 7520, RFC 7468, RFC 8037 App. A, the RFC 9964
+//! App. A.1 public keys in `conformance/vectors/jws-rfc9964/`, and
+//! `conformance/tools/jwt-oracle/keys.json`); polyjose generates none. An
+//! AKP member always carries its own `alg`, which RFC 9964 §3 requires.
 //! Members get an optional `kid` from {`a`, `b`, `A`}, an optional `alg`
 //! the key can serve, an optional `use` and an optional `key_ops` subset
 //! consistent with that `use`. Low-weight arms (0015 F01, review
@@ -86,6 +88,13 @@ const RFC7468_SECP256K1: &str =
     include_str!("data/keys/rfc/rfc7468-fig12-secp256k1-pkcs8.jwk.json");
 /// RFC 8037 Appendix A.6 (RFC 7748 §6.1), the X25519 private key.
 const RFC8037_A6_X25519: &str = include_str!("data/keys/rfc/rfc8037-a6-x25519-pkcs8.jwk.json");
+/// RFC 9964 Appendix A.1 (Figures 3–5): the ML-DSA verify vectors, whose
+/// `input.key` is the printed public AKP key.
+const RFC9964_A1: [&str; 3] = [
+    include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-44-verify.json"),
+    include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-65-verify.json"),
+    include_str!("../../../conformance/vectors/jws-rfc9964/a1-ml-dsa-87-verify.json"),
+];
 
 /// The key family a member belongs to: its `kty`, and its `crv` where it
 /// has one (RFC 7518 §6, RFC 8037 §2, RFC 8812 §3.1). A test-side type,
@@ -100,6 +109,35 @@ enum Family {
     Secp256k1,
     Ed25519,
     X25519,
+    /// `AKP` with `alg` `ML-DSA-44` (RFC 9964 §3: the `alg` is part of the
+    /// key's family).
+    MlDsa44,
+    /// `AKP` `ML-DSA-65`.
+    MlDsa65,
+    /// `AKP` `ML-DSA-87`.
+    MlDsa87,
+}
+
+/// The `alg` an AKP family's members always carry (RFC 9964 §3), or
+/// `None` for the other families, whose `alg` is optional.
+fn required_alg(family: Family) -> Option<&'static str> {
+    match family {
+        Family::MlDsa44 => Some("ML-DSA-44"),
+        Family::MlDsa65 => Some("ML-DSA-65"),
+        Family::MlDsa87 => Some("ML-DSA-87"),
+        _ => None,
+    }
+}
+
+/// The public AKP key of RFC 9964 A.1 vector `i`, without its `alg`
+/// (the generator sets it).
+fn rfc9964_key(i: usize) -> Object {
+    let vector = parse(RFC9964_A1[i].as_bytes()).unwrap();
+    let key = vector
+        .get("input")
+        .and_then(|input| input.get("key"))
+        .unwrap();
+    key_members(&key.to_json())
 }
 
 /// One fixed key: its family and its key members only (no `kid`, `use`,
@@ -132,7 +170,8 @@ fn oracle_key(name: &str) -> Object {
 }
 
 /// The fixed key pool: oct of 16, 32 and 64 octets, P-256 (public and
-/// private), P-384, P-521, secp256k1, Ed25519, X25519 and RSA-2048 public.
+/// private), P-384, P-521, secp256k1, Ed25519, X25519, RSA-2048 public and
+/// the three RFC 9964 A.1 public AKP keys.
 fn pool() -> &'static [PoolKey] {
     static POOL: OnceLock<Vec<PoolKey>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -174,6 +213,9 @@ fn pool() -> &'static [PoolKey] {
                 Family::Rsa,
                 key_members(RFC7517_A1_RSA),
             ),
+            key("ML-DSA-44 (RFC 9964 A.1)", Family::MlDsa44, rfc9964_key(0)),
+            key("ML-DSA-65 (RFC 9964 A.1)", Family::MlDsa65, rfc9964_key(1)),
+            key("ML-DSA-87 (RFC 9964 A.1)", Family::MlDsa87, rfc9964_key(2)),
         ]
     })
 }
@@ -183,12 +225,29 @@ fn pool() -> &'static [PoolKey] {
 // ---------------------------------------------------------------------------
 
 /// Every JWS algorithm polyjose implements except `none`
-/// (RFC 7518 §3.1, RFC 8037 §3.1, RFC 8812 §3.2, RFC 9864 §2.2), restated.
+/// (RFC 7518 §3.1, RFC 8037 §3.1, RFC 8812 §3.2, RFC 9864 §2.2,
+/// RFC 9964 §5), restated.
 /// [`alg_tables_cover_every_implemented_algorithm`] pins it to
 /// `SigningAlg::KNOWN`.
 const JWS_ALGS: &[&str] = &[
-    "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "ES256K",
-    "PS256", "PS384", "PS512", "EdDSA", "Ed25519",
+    "HS256",
+    "HS384",
+    "HS512",
+    "RS256",
+    "RS384",
+    "RS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "ES256K",
+    "PS256",
+    "PS384",
+    "PS512",
+    "EdDSA",
+    "Ed25519",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87",
 ];
 
 /// Every JWE key management algorithm polyjose implements (RFC 7518 §4.1,
@@ -255,7 +314,9 @@ const SYMMETRIC_ALGS: &[&str] = &[
 /// - EdDSA (RFC 8037 §3.1) and Ed25519 (RFC 9864 §2.2) take `OKP` Ed25519;
 /// - ECDH-ES and ECDH-ES+A*KW take P-256, P-384, P-521 (RFC 7518 §4.6) or
 ///   `OKP` X25519 (RFC 8037 §3.2). Not secp256k1 and not Ed25519
-///   (ADR 0054 §2.1).
+///   (ADR 0054 §2.1);
+/// - ML-DSA-44 / ML-DSA-65 / ML-DSA-87 take the `AKP` key whose `alg` is
+///   that name (RFC 9964 §3, §5; ADR 0078 §3).
 fn serves(family: Family, alg: &str) -> bool {
     match alg {
         "HS256" | "HS384" | "HS512" | "A128KW" | "A192KW" | "A256KW" | "dir" | "A128GCMKW"
@@ -269,6 +330,9 @@ fn serves(family: Family, alg: &str) -> bool {
         "ES512" => family == Family::P521,
         "ES256K" => family == Family::Secp256k1,
         "EdDSA" | "Ed25519" => family == Family::Ed25519,
+        "ML-DSA-44" => family == Family::MlDsa44,
+        "ML-DSA-65" => family == Family::MlDsa65,
+        "ML-DSA-87" => family == Family::MlDsa87,
         "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW" => matches!(
             family,
             Family::P256 | Family::P384 | Family::P521 | Family::X25519
@@ -470,14 +534,22 @@ impl MemberSpec {
 /// members; [`every_generated_member_imports`]).
 fn member() -> impl Strategy<Value = MemberSpec> {
     (0..pool().len()).prop_flat_map(|key| {
-        let algs = member_algs(pool()[key].family);
+        let family = pool()[key].family;
+        let algs = member_algs(family);
+        // RFC 9964 §3: an AKP key always has its own `alg` (any other is an
+        // unsupported kind that a set skips, ADR 0078 §3).
+        let alg = match required_alg(family) {
+            Some(alg) => Just(Some(alg)).boxed(),
+            None => prop_oneof![
+                9 => option::of(select(algs)),
+                1 => Just(Some(UNREGISTERED_ALG)),
+            ]
+            .boxed(),
+        };
         (
             Just(key),
             option::of(select(KIDS)),
-            prop_oneof![
-                9 => option::of(select(algs)),
-                1 => Just(Some(UNREGISTERED_ALG)),
-            ],
+            alg,
             prop_oneof![
                 9 => option::of(select(&["sig", "enc"][..])),
                 1 => Just(Some(UNREGISTERED_USE)),
@@ -1021,6 +1093,12 @@ fn oracle_follows_the_adr_0054_examples() {
     assert_eq!(oracle(&upper, &kid_a), Err(Check::Kid));
 }
 
+/// How many cases each generator-reach test draws from the deterministic
+/// stream: 2,000 since the pool holds the three AKP keys of RFC 9964
+/// (feature 0036), whose single algorithm each makes the `oct` and JWE
+/// rules rarer per draw; every rule must still be reached.
+const REACH_DRAWS: usize = 2000;
+
 /// The generators reach every oracle verdict, so agreement in the
 /// properties below is not vacuous: each §2 check rejects some member, and
 /// the `key_ops` check (§2.4) rejects some member under every `alg` mode,
@@ -1034,7 +1112,7 @@ fn generators_reach_every_oracle_verdict() {
     let mut key_ops_modes = HashSet::new();
     let mut ecdh_kw_key_ops = false;
     let mut accepted = 0usize;
-    for _ in 0..1000 {
+    for _ in 0..REACH_DRAWS {
         let (members, sel) = strategy.new_tree(&mut runner).unwrap().current();
         for member in &members {
             match oracle(member, &sel) {
@@ -1116,7 +1194,7 @@ fn generators_reach_every_unregistered_value_rule() {
     let mut runner = TestRunner::deterministic();
     let strategy = case();
     let mut reach = UnregisteredReach::default();
-    for _ in 0..1000 {
+    for _ in 0..REACH_DRAWS {
         let (members, sel) = strategy.new_tree(&mut runner).unwrap().current();
         for member in &members {
             let verdict = oracle(member, &sel);
@@ -1200,10 +1278,24 @@ fn generators_reach_every_unregistered_value_rule() {
 #[test]
 fn unregistered_member_values_import_as_unknown() {
     for (key, pool_key) in pool().iter().enumerate() {
+        // RFC 9964 §3: an AKP key's `alg` names its parameter set, so an
+        // unregistered one makes the member an unsupported kind, which the
+        // set skips (ADR 0078 §3); it keeps its own `alg` here.
+        if required_alg(pool_key.family).is_some() {
+            let unregistered = MemberSpec {
+                key,
+                kid: None,
+                alg: Some(UNREGISTERED_ALG),
+                key_use: None,
+                key_ops: None,
+            };
+            assert_eq!(import(&[unregistered]).skipped(), 1, "{}", pool_key.label);
+        }
+        let alg = required_alg(pool_key.family).unwrap_or(UNREGISTERED_ALG);
         let spec = MemberSpec {
             key,
             kid: Some("a"),
-            alg: Some(UNREGISTERED_ALG),
+            alg: Some(alg),
             key_use: Some(UNREGISTERED_USE),
             key_ops: Some(vec!["sign", UNREGISTERED_OP]),
         };
@@ -1211,11 +1303,19 @@ fn unregistered_member_values_import_as_unknown() {
         assert_eq!(set.skipped(), 0, "{}", pool_key.label);
         let jwk = &set.keys()[0];
         assert_eq!(
-            jwk.alg(),
-            Some(&KeyAlg::Unknown(UNREGISTERED_ALG.to_owned())),
+            jwk.alg().map(KeyAlg::as_str),
+            Some(alg),
             "{}",
             pool_key.label
         );
+        if alg == UNREGISTERED_ALG {
+            assert_eq!(
+                jwk.alg(),
+                Some(&KeyAlg::Unknown(UNREGISTERED_ALG.to_owned())),
+                "{}",
+                pool_key.label
+            );
+        }
         assert_eq!(
             jwk.key_use(),
             Some(&KeyUse::Unknown(UNREGISTERED_USE.to_owned())),
@@ -1407,7 +1507,7 @@ fn generators_reach_every_key_op_rule() {
     let mut runner = TestRunner::deterministic();
     let strategy = case();
     let mut reach = KeyOpReach::default();
-    for _ in 0..1000 {
+    for _ in 0..REACH_DRAWS {
         let (members, sel) = strategy.new_tree(&mut runner).unwrap().current();
         let Some(key_op) = sel.key_op else {
             continue;
@@ -1554,7 +1654,7 @@ fn generators_reach_every_select_outcome() {
     let mut runner = TestRunner::deterministic();
     let strategy = case();
     let mut outcomes = [0usize; 3];
-    for _ in 0..1000 {
+    for _ in 0..REACH_DRAWS {
         let (members, sel) = strategy.new_tree(&mut runner).unwrap().current();
         outcomes[oracle_indexes(&members, &sel).len().min(2)] += 1;
     }
@@ -1628,6 +1728,12 @@ fn imported_family(key: &Jwk) -> Family {
             OkpCurve::Ed25519 => Family::Ed25519,
             OkpCurve::X25519 => Family::X25519,
             _ => panic!("a curve outside the pool"),
+        },
+        KeyMaterial::Akp(akp) => match akp.alg() {
+            SigningAlg::MlDsa44 => Family::MlDsa44,
+            SigningAlg::MlDsa65 => Family::MlDsa65,
+            SigningAlg::MlDsa87 => Family::MlDsa87,
+            _ => panic!("an AKP alg outside the pool"),
         },
         _ => panic!("a key type outside the pool"),
     }

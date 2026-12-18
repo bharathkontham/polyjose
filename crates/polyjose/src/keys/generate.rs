@@ -6,7 +6,9 @@
 //!   (SEC 1 v2 §3.2.1) by rejection sampling;
 //! - Ed25519: 32 random octets (RFC 8032 §5.1.5);
 //! - X25519: 32 random octets (RFC 7748 §5, §6.1), from
-//!   [`generate_x25519_secret`], which JWE's X25519 ECDH-ES shares.
+//!   [`generate_x25519_secret`], which JWE's X25519 ECDH-ES shares;
+//! - AKP (ML-DSA-44/65/87, [`generate_for`] only): a 32-octet seed
+//!   (RFC 9964 §4; FIPS 204 Algorithm 1), ADR 0078 §7.
 //!
 //! No RSA key generation (ADR 0021).
 //!
@@ -44,7 +46,7 @@ use super::jwk_build;
 use super::types::{JoseAlg, KeySpec};
 use crate::error::{Error, Result};
 use crate::jwa::{ContentEncAlg, KeyMgmtAlg, SigningAlg};
-use crate::jwk::{EcCurve, Jwk, OkpCurve};
+use crate::jwk::{AkpAlg, EcCurve, Jwk, OkpCurve};
 use crate::rng::CryptoRngAdapter;
 
 /// The shortest `oct` key [`generate`] accepts: 16 octets, the smallest
@@ -335,6 +337,7 @@ fn ec_jwk_from_copy(
 /// | `ES256`, `ES384`, `ES512` | EC P-256/P-384/P-521 (RFC 7518 §3.4) |
 /// | `ES256K` | EC secp256k1 (RFC 8812 §3.2) |
 /// | `EdDSA`, `Ed25519` | OKP Ed25519 (RFC 8037 §3.1, RFC 9864) |
+/// | `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` | AKP with that `alg`: a 32-octet seed as `priv` and its public key as `pub` (RFC 9964 §3–§4; ADR 0078 §7) |
 ///
 /// A key for `dir` (RFC 7518 §4.5) is the key of its `enc`: call
 /// `generate_for(enc)`.
@@ -374,28 +377,45 @@ pub fn generate_for(alg: impl Into<JoseAlg>) -> Result<Jwk> {
 fn generate_for_with<R: TryCryptoRng + ?Sized>(alg: &JoseAlg, rng: &mut R) -> Result<Jwk> {
     let name = Some(jose_alg_name(alg));
     match spec_for(alg)? {
-        KeySpec::Oct { bytes } => oct_key(bytes, name, rng),
-        KeySpec::Ec(crv) => ec_key(crv, name, rng),
-        KeySpec::Okp(crv) => okp_key(crv, name, rng),
+        ForAlg::Spec(KeySpec::Oct { bytes }) => oct_key(bytes, name, rng),
+        ForAlg::Spec(KeySpec::Ec(crv)) => ec_key(crv, name, rng),
+        ForAlg::Spec(KeySpec::Okp(crv)) => okp_key(crv, name, rng),
+        ForAlg::Akp(alg) => akp_key(alg, rng),
     }
+}
+
+/// What [`generate_for`] generates for an algorithm: a [`KeySpec`], or an
+/// AKP key, whose structure its `alg` fixes (RFC 9964 §3; ADR 0078 §7), so
+/// it has no `KeySpec` of its own.
+enum ForAlg {
+    /// A key of this spec, bound to the algorithm by its `alg` member.
+    Spec(KeySpec),
+    /// An AKP key of this parameter set.
+    Akp(AkpAlg),
 }
 
 /// The key `generate_for(alg)` generates (the table on [`generate_for`],
 /// plan.md). Every variant is listed, with no wildcard, so a new algorithm
 /// does not compile until it is mapped here.
-fn spec_for(alg: &JoseAlg) -> Result<KeySpec> {
+fn spec_for(alg: &JoseAlg) -> Result<ForAlg> {
     const CURVE_REQUIRED: Error = Error::InvalidKey("curve required");
-    let oct = |bytes| Ok(KeySpec::Oct { bytes });
+    let oct = |bytes| Ok(ForAlg::Spec(KeySpec::Oct { bytes }));
+    let ec = |crv| Ok(ForAlg::Spec(KeySpec::Ec(crv)));
     match alg {
         JoseAlg::Signing(alg) => match alg {
             SigningAlg::HS256 => oct(32),
             SigningAlg::HS384 => oct(48),
             SigningAlg::HS512 => oct(64),
-            SigningAlg::ES256 => Ok(KeySpec::Ec(EcCurve::P256)),
-            SigningAlg::ES384 => Ok(KeySpec::Ec(EcCurve::P384)),
-            SigningAlg::ES512 => Ok(KeySpec::Ec(EcCurve::P521)),
-            SigningAlg::ES256K => Ok(KeySpec::Ec(EcCurve::Secp256k1)),
-            SigningAlg::EdDSA | SigningAlg::Ed25519 => Ok(KeySpec::Okp(OkpCurve::Ed25519)),
+            SigningAlg::ES256 => ec(EcCurve::P256),
+            SigningAlg::ES384 => ec(EcCurve::P384),
+            SigningAlg::ES512 => ec(EcCurve::P521),
+            SigningAlg::ES256K => ec(EcCurve::Secp256k1),
+            SigningAlg::EdDSA | SigningAlg::Ed25519 => {
+                Ok(ForAlg::Spec(KeySpec::Okp(OkpCurve::Ed25519)))
+            }
+            SigningAlg::MlDsa44 => Ok(ForAlg::Akp(AkpAlg::MlDsa44)),
+            SigningAlg::MlDsa65 => Ok(ForAlg::Akp(AkpAlg::MlDsa65)),
+            SigningAlg::MlDsa87 => Ok(ForAlg::Akp(AkpAlg::MlDsa87)),
             SigningAlg::RS256
             | SigningAlg::RS384
             | SigningAlg::RS512
@@ -441,6 +461,24 @@ fn jose_alg_name(alg: &JoseAlg) -> &str {
     }
 }
 
+/// An AKP key for `alg` (ADR 0078 §7): a 32-octet seed ξ from `rng`
+/// (RFC 9964 §4: `priv` is the seed; FIPS 204 Algorithm 1 draws ξ ∈ B³²)
+/// and its public key as `pub` (FIPS 204 Algorithm 6, pkEncode), built by
+/// `jwk_build::akp_jwk`, whose import expands the seed again to check `pub`
+/// and keep the signing key (ADR 0078 §2, §6).
+///
+/// # Secrets (best-effort)
+///
+/// The seed is drawn straight into a [`Zeroizing`] buffer and borrowed from
+/// there. The expansion that derives `pub` runs in its own frame, whose
+/// stack is wiped as soon as it returns (`jwk::akp_public_key_of_seed`).
+fn akp_key<R: TryCryptoRng + ?Sized>(alg: AkpAlg, rng: &mut R) -> Result<Jwk> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    fill(rng, seed.as_mut_slice())?;
+    let public = crate::jwk::akp_public_key_of_seed(alg, &seed);
+    jwk_build::akp_jwk(alg, &public, seed.as_slice())
+}
+
 /// An `oct` key of `bytes` random octets from `rng` (RFC 7518 §6.4.1), with
 /// no `alg` member.
 fn generate_oct<R: TryCryptoRng + ?Sized>(bytes: usize, rng: &mut R) -> Result<Jwk> {
@@ -474,7 +512,7 @@ mod tests {
     use crate::jwk::{EcCurve, EcKey, Jwk, KeyMaterial, OkpCurve, OkpKey};
     use crate::rng::CryptoRngAdapter;
     use crate::rng::insecure_test_vectors::FixedRng;
-    use crate::util::b64url_encode;
+    use crate::util::{b64url_decode, b64url_encode};
 
     const EC_CURVES: [EcCurve; 4] = [
         EcCurve::P256,
@@ -920,12 +958,13 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Expect {
         Key(KeySpec),
+        Akp(AkpAlg),
         CurveRequired,
         Unsupported,
     }
 
     fn expected(alg: &JoseAlg) -> Expect {
-        use Expect::{CurveRequired, Key, Unsupported};
+        use Expect::{Akp, CurveRequired, Key, Unsupported};
         let oct = |bytes| Key(KeySpec::Oct { bytes });
         match alg.clone() {
             // RFC 7518 §3.2: a key of the hash output size.
@@ -939,6 +978,10 @@ mod tests {
             JoseAlg::Signing(SigningAlg::EdDSA | SigningAlg::Ed25519) => {
                 Key(KeySpec::Okp(OkpCurve::Ed25519))
             }
+            // RFC 9964 §3: an AKP key whose `alg` is the name.
+            JoseAlg::Signing(SigningAlg::MlDsa44) => Akp(AkpAlg::MlDsa44),
+            JoseAlg::Signing(SigningAlg::MlDsa65) => Akp(AkpAlg::MlDsa65),
+            JoseAlg::Signing(SigningAlg::MlDsa87) => Akp(AkpAlg::MlDsa87),
             // RFC 7518 §4.4, §4.7.
             JoseAlg::KeyMgmt(KeyMgmtAlg::A128KW | KeyMgmtAlg::A128GCMKW) => oct(16),
             JoseAlg::KeyMgmt(KeyMgmtAlg::A192KW | KeyMgmtAlg::A192GCMKW) => oct(24),
@@ -1014,6 +1057,19 @@ mod tests {
                     assert_eq!(*reparsed.to_json(), *jwk.to_json());
                     keys += 1;
                 }
+                Expect::Akp(akp) => {
+                    let jwk = got.unwrap_or_else(|e| panic!("{}: {e:?}", alg_str(&alg)));
+                    let KeyMaterial::Akp(key) = jwk.material() else {
+                        panic!("{}: not an AKP key", alg_str(&alg));
+                    };
+                    assert_eq!(key.akp_alg(), akp);
+                    assert!(!jwk.is_public());
+                    let member = jwk.alg().map(|a| a.as_str().to_owned());
+                    assert_eq!(member.as_deref(), Some(alg_str(&alg)));
+                    let reparsed = Jwk::from_json(jwk.to_json().as_bytes()).unwrap();
+                    assert_eq!(*reparsed.to_json(), *jwk.to_json());
+                    keys += 1;
+                }
                 Expect::CurveRequired => assert_eq!(
                     got.unwrap_err(),
                     Error::InvalidKey("curve required"),
@@ -1028,8 +1084,8 @@ mod tests {
                 ),
             }
         }
-        // 3 HS + 4 ES + 2 EdDSA/Ed25519 + 6 AES-KW/GCMKW + 6 enc.
-        assert_eq!(keys, 21);
+        // 3 HS + 4 ES + 2 EdDSA/Ed25519 + 3 ML-DSA + 6 AES-KW/GCMKW + 6 enc.
+        assert_eq!(keys, 24);
     }
 
     #[test]
@@ -1062,6 +1118,8 @@ mod tests {
             ContentEncAlg::A256GCM.into(),
             SigningAlg::ES256.into(),
             SigningAlg::EdDSA.into(),
+            SigningAlg::MlDsa44.into(),
+            SigningAlg::MlDsa87.into(),
         ] {
             assert_eq!(
                 generate_for_with(
@@ -1093,6 +1151,95 @@ mod tests {
         assert_eq!(ec_key(&jwk).y(), ec_key(&published).y());
         assert_eq!(ec_d(&jwk), ec_d(&published));
         assert_eq!(jwk.alg().map(|a| a.as_str()), Some("ES256"));
+    }
+
+    #[test]
+    fn generate_for_ml_dsa_has_exactly_the_rfc_9964_members() {
+        // ADR 0078 §7, RFC 9964 §3-§4: `kty`, `alg`, `pub` of the parameter
+        // set's length (FIPS 204 Table 2) and a 32-octet seed `priv`; the
+        // key imports back unchanged and signs a JWS its public form
+        // verifies.
+        use crate::jws::{self, ProtectedHeader, SignOptions, VerifyOptions};
+        for (alg, pub_len) in [
+            (SigningAlg::MlDsa44, 1312),
+            (SigningAlg::MlDsa65, 1952),
+            (SigningAlg::MlDsa87, 2592),
+        ] {
+            let jwk = generate_for(alg.clone()).unwrap();
+            let object = jwk.to_object();
+            let names: Vec<&str> = object.iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["kty", "alg", "pub", "priv"], "{alg}");
+            let octets = |name| b64url_decode(object.get(name).unwrap().as_str().unwrap()).unwrap();
+            assert_eq!(octets("pub").len(), pub_len, "{alg}");
+            assert_eq!(octets("priv").len(), 32, "{alg}");
+            assert_eq!(
+                *Jwk::from_object(&object).unwrap().to_json(),
+                *jwk.to_json()
+            );
+            let mut header = crate::header::Header::new();
+            header.alg = Some(alg.as_str().to_owned());
+            let protected = ProtectedHeader::new(header).unwrap();
+            let token =
+                jws::sign_compact(&protected, b"polyjose", &jwk, &SignOptions::new()).unwrap();
+            let allowed = [alg.clone()];
+            let public = jwk.to_public().unwrap();
+            let verified =
+                jws::verify_compact(&token, &public, &VerifyOptions::new(&allowed).unwrap())
+                    .unwrap();
+            assert_eq!(*verified.payload, b"polyjose");
+        }
+    }
+
+    #[test]
+    fn generate_for_ml_dsa_takes_its_seed_from_the_rng() {
+        // RFC 9964 Appendix A.1: the all-zeros seed gives the printed key
+        // (its RFC 7638 thumbprint is the printed `kid`, RFC 9964 §6).
+        for (alg, kid) in [
+            (
+                SigningAlg::MlDsa44,
+                "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o",
+            ),
+            (
+                SigningAlg::MlDsa65,
+                "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM",
+            ),
+            (
+                SigningAlg::MlDsa87,
+                "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU",
+            ),
+        ] {
+            let mut fixed = FixedRng::new([0u8; 32]);
+            let jwk = generate_for_with(
+                &alg.clone().into(),
+                &mut CryptoRngAdapter::fixed(&mut fixed),
+            )
+            .unwrap();
+            assert_eq!(fixed.remaining(), 0, "{alg}: exactly 32 octets drawn");
+            assert_eq!(jwk.thumbprint_sha256(), kid, "{alg}");
+            let mut short = FixedRng::new([0u8; 31]);
+            assert_eq!(
+                generate_for_with(&alg.into(), &mut CryptoRngAdapter::fixed(&mut short))
+                    .unwrap_err(),
+                Error::RandomnessUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn debug_of_a_generated_ml_dsa_key_redacts_priv() {
+        for alg in [
+            SigningAlg::MlDsa44,
+            SigningAlg::MlDsa65,
+            SigningAlg::MlDsa87,
+        ] {
+            let jwk = generate_for(alg).unwrap();
+            let KeyMaterial::Akp(key) = jwk.material() else {
+                unreachable!()
+            };
+            let debug = format!("{jwk:?}");
+            assert!(debug.contains(r#"priv: "<redacted>""#), "{debug}");
+            assert!(!debug.contains(&b64url_encode(key.seed().unwrap())));
+        }
     }
 
     /// The private member (`k` or `d`) of a generated key.

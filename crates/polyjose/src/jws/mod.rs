@@ -136,6 +136,7 @@ mod ecdsa;
 mod eddsa;
 mod hmac;
 mod json;
+mod mldsa;
 mod process;
 mod rsa;
 #[cfg(test)]
@@ -148,6 +149,42 @@ pub use json::{
 };
 
 pub(crate) use compact::sign_compact_with_platform_view;
+
+/// **Insecure: reproduces published test vectors only.** Computes the JWS
+/// Signature of `signing_input` (the complete JWS Signing Input,
+/// RFC 7515 §5.1 step 5) with `key`, drawing the signature's randomness
+/// from `rng` instead of the OS CSPRNG (ADR 0005, ADR 0041 §3), and returns
+/// the signature octets.
+///
+/// Key binding runs first, exactly as for [`sign_compact`] (ADR 0026 §2
+/// step 8). Only the ML-DSA family draws randomness through this hook: fed
+/// 32 zero octets, its hedged signer is the FIPS 204 deterministic variant,
+/// which reproduces the RFC 9964 Appendix A.1 signatures byte for byte
+/// through the same code path as every signature (ADR 0078 §5).
+///
+/// # Errors
+///
+/// The key binding errors of [`sign_compact`]; [`Error::UnsupportedAlgorithm`]
+/// for an algorithm outside the ML-DSA family;
+/// [`Error::RandomnessUnavailable`] when `rng` runs out.
+#[cfg(feature = "insecure-test-vectors")]
+pub fn sign_reproducible(
+    alg: &SigningAlg,
+    key: &Jwk,
+    signing_input: &[u8],
+    rng: &mut crate::insecure_test_vectors::FixedRng,
+) -> Result<Vec<u8>> {
+    alg::bind_key(alg, key, alg::Operation::Sign)?;
+    match alg::family(alg) {
+        Some(alg::Family::MlDsa) => mldsa::sign_with_rng(
+            alg,
+            key,
+            signing_input,
+            &mut crate::rng::CryptoRngAdapter::fixed(rng),
+        ),
+        _ => Err(Error::UnsupportedAlgorithm),
+    }
+}
 
 // Crate-internal seams for the JWT layer (feature 0004): verifying a
 // compact JWS against a JWK Set runs steps 1–7 once, chooses the candidate

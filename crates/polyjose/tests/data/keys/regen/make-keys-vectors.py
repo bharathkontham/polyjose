@@ -263,6 +263,12 @@ gen_ok = [
 ]
 for name, source, shape, what in gen_ok:
     write('generate-' + name, source, 'Key generation for an algorithm: ' + what + '; the key is random, so only its shape is compared.', 'keys.generate_for', {'alg': shape['alg']}, {'ok': True, 'shape': shape})
+# ML-DSA (RFC 9964, ADR 0078 §7): an AKP key's alg names its parameter set, so
+# the shape is kty and alg; the runner checks the pub and priv lengths, and the
+# use_with round trip signs and verifies a compact JWS with the key.
+for level, pub_len in [('44', 1312), ('65', 1952), ('87', 2592)]:
+    alg = 'ML-DSA-' + level
+    write('generate-for-ml-dsa-' + level, 'RFC 9964 §3-§4', 'Key generation for an algorithm: ' + alg + ' generates an AKP key whose alg is ' + alg + ' (RFC 9964 §3), with a ' + str(pub_len) + '-octet pub (FIPS 204 Table 2) and a 32-octet seed as priv (RFC 9964 §4); the key is random, so only its shape is compared, and it must sign and verify a compact ' + alg + ' JWS.', 'keys.generate_for', {'alg': alg}, {'ok': True, 'shape': {'kty': 'AKP', 'alg': alg}, 'use_with': {'alg': alg}})
 gen_refusals = [
   ('ecdh-es', 'ECDH-ES', 'InvalidKey', 'ECDH-ES works on several curves (RFC 7518 §4.6), so a key for it needs a curve, and polyjose never picks one for the caller (ADR 0018 §5)'),
   ('ecdh-es-a128kw', 'ECDH-ES+A128KW', 'InvalidKey', 'ECDH-ES+A128KW works on several curves (RFC 7518 §4.6), so a key for it needs a curve (ADR 0018 §5)'),

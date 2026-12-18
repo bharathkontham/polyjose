@@ -127,6 +127,14 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 # `legacy_compatibility` accepts s + L. Required by the version in Cargo.lock (ADR 0079), with no
 # features: ed25519-dalek and x25519-dalek select the ones they need.
 curve25519-dalek = { version = "5.1.0", default-features = false }
+# ML-DSA-44/65/87 (FIPS 204) for JWS (RFC 9964 §5) and AKP keys (RFC 9964 §3-§4), ADR 0077 as
+# amended by ADR 0079: required by its tested version, written `x.y.z`. Default features off
+# (ADR 0016 §3). `alloc` boxes the keys and polynomial vectors (otherwise they sit on the stack);
+# `zeroize` wipes the seed and the expanded signing key on drop (ADR 0078 §6); `rand_core` gives the
+# hedged signer, fed by polyjose's OS-CSPRNG adapter (ADR 0005, ADR 0078 §5). `getrandom` and
+# `pkcs8` stay off: randomness comes only through rng.rs, and ML-DSA keys have no DER/PEM form in
+# polyjose (ADR 0078 §9).
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
 # JWE primitives (feature 0003, ADR 0002), required by their tested versions (ADR 0079), default
 # features off (ADR 0016 §3).
 # AES (FIPS 197), the block cipher under AES-GCM, AES Key Wrap and AES-CBC. 0.9.4 is the tested
