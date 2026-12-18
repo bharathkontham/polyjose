@@ -37,9 +37,27 @@ The run throws, and the host must write no file, when no vector file was read (A
 
 ## ML-DSA checks (`dev.polyjose.mldsa`)
 
-`MlDsaChecks.all(vectorText)` (RFC 9964; ADR 0078 §8): ML-DSA-44/65/87 generate, sign
+`MlDsaChecks.all(vectorText, log)` (RFC 9964; ADR 0078 §8): ML-DSA-44/65/87 generate, sign
 and verify, a JWT verified with a mixed JWK Set (EC, AKP, OKP), a wrong-length `priv`, the RFC 9964
-A.1 thumbprints, ML-DSA-87 on a 512 KiB thread, and a marked `priv` absent from errors and printed
-records. `vectorText` reads a file under `conformance/vectors/` by its `/`-separated path. Hosts:
+A.1 thumbprints, ML-DSA-87 on a 512 KiB thread (also through a `Key` object, which logs the thread
+size), and a marked `priv` absent from errors and printed records. `vectorText` reads a file under
+`conformance/vectors/` by its `/`-separated path; `log` writes to the test log. Hosts:
 `jvm/src/test/kotlin/dev/polyjose/MlDsaTest.kt` and
 `android/src/androidTest/kotlin/dev/polyjose/MlDsaInstrumentedTest.kt`.
+
+## Key-object checks (`dev.polyjose.keyobject`)
+
+`KeyObjectChecks.all(vectorText, nativeBytes, log)` (ADR 0075, ADR 0076, ADR 0080 §5): the
+members and the eleven `…WithKey` operations against their JWK-text twins on RFC inputs, the
+allow-lists, use after `close()` of every member and operation (`InvalidKey`), double close, close
+during 8 concurrent threads (100 rounds), 10,000 unclosed and temporary keys under `System.gc()`
+pressure (every wrapper and handle collected, native memory flat, so the cleaner freed them), the
+RFC 9964 A.1 AKP keys, a platform key's public JWK as a `Key`, and no secret in any printed key or
+error. `nativeBytes` is the host's native heap count. Hosts:
+`jvm/src/test/kotlin/dev/polyjose/KeyObjectTest.kt` (the C allocator's statistics) and
+`android/src/androidTest/kotlin/dev/polyjose/KeyObjectInstrumentedTest.kt`
+(`Debug.getNativeHeapAllocatedSize()`).
+
+The conformance runner's key mode (conformance/README.md "Key mode") runs every passing vector with
+a key-object form again with `Key`/`KeySet` objects and compares the outcomes in the runner;
+`ResultsDocument.keyModeEqual` and `keyModeFailures` hold the result, never the results file.

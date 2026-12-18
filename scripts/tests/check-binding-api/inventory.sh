@@ -143,13 +143,18 @@ run_check surface
 check "an object not in UpperCamel fails" 1 'object needs an UpperCamel name: object keySet only surface'
 
 new_case member-name
-edit $inv '  member isPrivate' '  member is_private'
+edit $inv '  member isPrivate
+' '  member is_private
+'
 run_check surface
 check "a member not in camelCase fails" 1 'member needs a camelCase name: member is_private'
 
 new_case member-only-outside-object-modes
-# Key is `only surface js` (ADR 0075 §1): wasm is not one of its modes.
-edit $inv '  member isPrivate' '  member isPrivate only wasm'
+# Key is `only surface js kotlin swift` (ADR 0075 §1): wasm is not one of its modes. (The newline
+# keeps the match to Key's own member, not KeyHandle's `member isPrivate only kotlin`.)
+edit $inv '  member isPrivate
+' '  member isPrivate only wasm
+'
 run_check surface
 check "a member marked for a mode its object is not marked for fails" 1 \
   'api-inventory\.txt:[0-9]+: member only names wasm, which its object is not marked for' '^check-binding-api: inventory: FAIL$'

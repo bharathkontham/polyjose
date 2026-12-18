@@ -2,7 +2,7 @@
 // superseding the printing residual of ADR 0030 §3 and §7). The generated Polyjose.swift is left
 // as UniFFI writes it (ADR 0032 §4); these are the "few hand-written extension members" ADR 0030
 // §1 allows, and scripts/check-binding-api.sh (swift mode) allows exactly these three
-// conformances, with exactly their three members, on exactly these seven records.
+// conformances, with exactly their three members, on exactly these eight records.
 //
 // The secret fields are the ones ADR 0030 §7 lists as secret-bearing:
 // - private JWKs and PBES2 passwords: `JwsSigner.key`, `JweRecipient.key` (RFC 7517 §4,
@@ -10,7 +10,8 @@
 // - JWS payloads, treated as secret: `JwsVerified.payload`, `JwsUnverified.payload`,
 //   `JwsVerifyOptions.detachedPayload` (RFC 7515 §2 and Appendix F; ADR 0049 §4, ADR 0069 §5);
 // - JWE plaintext: `JweDecrypted.plaintext` (RFC 7516 §5.2 step 16);
-// - `aad`: `JweDecrypted.aad`, `JweEncryptOptions.aad` (RFC 7516 §7.2.1; ADR 0050 §4).
+// - `aad`: `JweDecrypted.aad`, `JweEncryptOptions.aad`, `JweEncryptWithKeyOptions.aad`
+//   (RFC 7516 §7.2.1; ADR 0050 §4).
 // `JweEncryptOptions.recipients` prints each `JweRecipient` through its own redacted forms.
 // Not secret, so printed as before: `JweRecipient.apu`/`apv` (public party information,
 // RFC 7518 §4.6.1.2-§4.6.1.3), every header, and JWT claims, `JwtUnverified`'s included
@@ -149,6 +150,29 @@ extension JweEncryptOptions: CustomStringConvertible, CustomDebugStringConvertib
             ("sharedUnprotectedHeader", sharedUnprotectedHeader as Any),
             ("aad", Redacted(aad)),
             ("compress", compress),
+        ]
+    }
+}
+
+extension JweEncryptWithKeyOptions: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { printed(Self.self, debug: false, printedFields) }
+    public var debugDescription: String { printed(Self.self, debug: true, printedFields) }
+    public var customMirror: Mirror { mirror(self, printedFields) }
+
+    /// `aad` (RFC 7516 §7.2.1, ADR 0030 §7) is redacted, as in `JweEncryptOptions`; the recipient's
+    /// key is an argument of the operation, not a field (ADR 0075 §2).
+    private var printedFields: [(String, Any)] {
+        [
+            ("enc", enc),
+            ("protectedHeader", protectedHeader as Any),
+            ("sharedUnprotectedHeader", sharedUnprotectedHeader as Any),
+            ("aad", Redacted(aad)),
+            ("compress", compress),
+            ("header", header as Any),
+            ("apu", apu as Any),
+            ("apv", apv as Any),
+            ("p2c", p2c as Any),
+            ("p2sLen", p2sLen as Any),
         ]
     }
 }

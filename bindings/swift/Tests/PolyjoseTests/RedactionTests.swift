@@ -9,7 +9,8 @@ import XCTest
 /// fields are the ones ADR 0030 §7 lists as secret-bearing: private JWKs and PBES2 passwords
 /// (`JwsSigner.key`, `JweRecipient.key`), JWS payloads (`JwsVerified.payload`,
 /// `JwsUnverified.payload`, `JwsVerifyOptions.detachedPayload`, ADR 0049 §4, ADR 0069 §5), JWE plaintext (`JweDecrypted.plaintext`) and
-/// `aad` (`JweDecrypted.aad`, `JweEncryptOptions.aad`, ADR 0050 §4). JWT claims are not redacted
+/// `aad` (`JweDecrypted.aad`, `JweEncryptOptions.aad`, `JweEncryptWithKeyOptions.aad`, ADR 0050 §4;
+/// ADR 0075 §2). JWT claims are not redacted
 /// (ADR 0058 decision 2, ADR 0065 §3).
 final class RedactionTests: XCTestCase {
     /// The marker in every secret field: 12 characters, 12 bytes as UTF-8.
@@ -94,6 +95,34 @@ final class RedactionTests: XCTestCase {
     func testJweEncryptOptionsAadAndNestedRecipientAreRedacted() {
         let options = JweEncryptOptions(enc: "A256GCM", recipients: [Self.recipient, Self.recipient], aad: Self.markerBytes)
         assertRedacted(options, showing: ["aad: \(Self.dataBytes)", "key: \(Self.keyChars)"])
+    }
+
+    /// The options of `jweEncryptCompactWithKey` (ADR 0075 §2): `aad` redacted on every path, as in
+    /// `JweEncryptOptions`; the key is an argument of the operation, not a field.
+    func testJweEncryptWithKeyOptionsAadIsRedacted() {
+        let options = JweEncryptWithKeyOptions(enc: "A256GCM", aad: Self.markerBytes, p2c: 1000)
+        assertRedacted(options, showing: ["aad: \(Self.dataBytes)"])
+        XCTAssertEqual(
+            String(describing: options),
+            #"JweEncryptWithKeyOptions(enc: "A256GCM", protectedHeader: nil, sharedUnprotectedHeader: nil, aad: \#(Self.dataBytes), compress: false, header: nil, apu: nil, apv: nil, p2c: Optional(1000), p2sLen: nil)"#)
+        XCTAssertEqual(
+            String(reflecting: options),
+            #"Polyjose.JweEncryptWithKeyOptions(enc: "A256GCM", protectedHeader: nil, sharedUnprotectedHeader: nil, aad: \#(Self.dataBytes), compress: false, header: nil, apu: nil, apv: nil, p2c: Optional(1000), p2sLen: nil)"#)
+        let mirror = Mirror(reflecting: options)
+        XCTAssertEqual(mirror.displayStyle, .struct)
+        XCTAssertEqual(
+            mirror.children.map { $0.label ?? "" },
+            ["enc", "protectedHeader", "sharedUnprotectedHeader", "aad", "compress", "header", "apu", "apv", "p2c", "p2sLen"])
+        for child in mirror.children where child.label == "aad" {
+            XCTAssertFalse(child.value is Data, "aad is a Data child")
+            XCTAssertEqual(String(describing: child.value), Self.dataBytes)
+            XCTAssertTrue(Mirror(reflecting: child.value).children.isEmpty)
+        }
+        var dumped = ""
+        dump(options, to: &dumped)
+        XCTAssertTrue(dumped.contains("- aad: \(Self.dataBytes)\n"), dumped)
+        XCTAssertTrue(dumpedBytes(dumped).isEmpty, dumped)
+        assertRedacted(JweEncryptWithKeyOptions(enc: "A256GCM"), showing: ["aad: nil"])
     }
 
     func testJwsVerifyOptionsDetachedPayloadIsRedacted() {

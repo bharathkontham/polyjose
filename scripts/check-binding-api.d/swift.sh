@@ -26,6 +26,12 @@
 #        interface host code implements). The `open class <Name>Impl` UniFFI generates beside each
 #        such protocol, the wrapper of a Rust-side implementation that polyjose never returns,
 #        belongs to the interface and is not reported;
+#      - in the generated Polyjose.swift, an object (ADR 0075 §1) is a `public protocol <X>Protocol`
+#        claimed by a later `open class <X>: <X>Protocol` (UniFFI's form of an object):
+#        `object <X>`, with the protocol's `func` requirements and the class's `public static func`s
+#        (`class func`s too) of depth 1 as members. The class's other declarations (`NoHandle`, the
+#        initializers, `uniffiCloneHandle`, `deinit`, the implementations of the requirements) are
+#        not reported;
 #      - in the generated Polyjose.swift, an enum is any other `public enum <Name>` at depth 0, with
 #        its `case <Name>` lines (depth 1) as cases; a case with a payload fails the mode (the
 #        error an interface throws has none, ADR 0071 §1);
@@ -60,7 +66,7 @@
 # (ADR 0030 §5: Swift's is PolyjoseError), whose cases are the codes. Adding a name here is a review
 # decision, like an inventory change.
 
-MODE_KINDS="op record field code interface method enum case"
+MODE_KINDS="op record field code interface method enum case object member"
 MODE_HOST_TYPES=1
 SWIFT_FRAMEWORK_PREFIX="FfiConverter"
 SWIFT_FRAMEWORK="uniffiEnsurePolyjoseFfiInitialized"
@@ -69,7 +75,7 @@ SWIFT_ERROR="PolyjoseError"
 SWIFT_GENERATED_FILE="Polyjose.swift"
 SWIFT_GENERATED_CONFORMANCES="Sendable"
 SWIFT_REDACTION_FILE="Redaction.swift"
-SWIFT_REDACTED_RECORDS="JweDecrypted JweEncryptOptions JweRecipient JwsSigner JwsUnverified JwsVerified JwsVerifyOptions"
+SWIFT_REDACTED_RECORDS="JweDecrypted JweEncryptOptions JweEncryptWithKeyOptions JweRecipient JwsSigner JwsUnverified JwsVerified JwsVerifyOptions"
 # Each printing protocol, with its one member's name and type.
 SWIFT_REDACTION_MEMBERS="CustomStringConvertible:description:String CustomDebugStringConvertible:debugDescription:String CustomReflectable:customMirror:Mirror"
 
@@ -273,11 +279,15 @@ function piece(line) {
     } else if (kind == "enum" && name == error_type) {
       seen_error = 1
     } else if (generated && kind == "protocol" && !framework_item) {
-      print "interface " name; protocols[name] = 1; new_block = "protocol"
+      # Kept until the end: an object's members if a class claims it (below).
+      protocols[name] = 1; protocol_order[++nprotocols] = name; new_block = "protocol"
     } else if (generated && kind == "enum" && !framework_item) {
       print "enum " name; new_block = "enum"
     } else if (generated && kind == "class" && name ~ /.Impl$/ && (substr(name, 1, length(name) - 4) in protocols)) {
       new_block = "companion"
+    } else if (generated && kind == "class" && ((name "Protocol") in protocols) && !((name "Protocol") in claimed) \
+        && rest ~ ("^class[ \t]+" name "[ \t]*:[ \t]*" name "Protocol([ \t]*[,{]|[ \t]*$)")) {
+      print "object " name; claimed[name "Protocol"] = name; new_block = "object"
     } else if (!framework_item) {
       print "error " where() ": " access " " kind " " name " is neither an operation, a record nor the error type" (generated ? "" : " (nor a host type listed in scripts/check-binding-api.d/swift.host-types)")
     }
@@ -294,7 +304,10 @@ function piece(line) {
   }
   if (depth == 1 && block_name != "") {
     if (block_kind == "protocol" && text ~ /^func[ \t]+[A-Za-z_]/) {
-      m = text; sub(/^func[ \t]+/, "", m); sub(/[^A-Za-z0-9_].*/, "", m); print "method " block_name "." m
+      m = text; sub(/^func[ \t]+/, "", m); sub(/[^A-Za-z0-9_].*/, "", m); pmethods[block_name, ++npmethods[block_name]] = m
+    }
+    if (block_kind == "object" && text ~ /^(public|open)[ \t]+((final|override)[ \t]+)*(static|class)[ \t]+func[ \t]+[A-Za-z_]/) {
+      m = text; sub(/^.*[ \t]func[ \t]+/, "", m); sub(/[^A-Za-z0-9_].*/, "", m); print "member " block_name "." m
     }
     if (block_kind == "enum" && text ~ /^case[ \t]+[A-Za-z0-9_]+/) {
       c = text; sub(/^case[ \t]+/, "", c)
@@ -344,6 +357,11 @@ FNR == 1 { attr_unclosed(); header_unclosed(); depth = 0; pending = ""; collecti
 }
 END {
   attr_unclosed(); header_unclosed()
+  for (i = 1; i <= nprotocols; i++) {
+    p = protocol_order[i]
+    if (p in claimed) { for (j = 1; j <= npmethods[p]; j++) print "member " claimed[p] "." pmethods[p, j] }
+    else { print "interface " p; for (j = 1; j <= npmethods[p]; j++) print "method " p "." pmethods[p, j] }
+  }
   if (!seen_error) print "error no public enum " error_type " (ADR 0030 §5)"
   else if (!has_code) print "error " error_type " has no public func code() -> String (ADR 0030 §5)"
   for (r in records) if (inits[r] != 1) print "error record " r " has " (inits[r] + 0) " public init(...), not 1"

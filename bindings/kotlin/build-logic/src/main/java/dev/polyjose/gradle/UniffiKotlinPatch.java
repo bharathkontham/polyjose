@@ -61,6 +61,7 @@ public final class UniffiKotlinPatch {
         Map<String, List<String>> m = new LinkedHashMap<>();
         m.put("JweDecrypted", List.of("plaintext", "aad"));
         m.put("JweEncryptOptions", List.of("aad"));
+        m.put("JweEncryptWithKeyOptions", List.of("aad"));
         m.put("JweRecipient", List.of("key"));
         m.put("JwsSigner", List.of("key"));
         m.put("JwsUnverified", List.of("payload"));

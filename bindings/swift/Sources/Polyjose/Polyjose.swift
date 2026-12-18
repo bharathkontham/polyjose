@@ -592,6 +592,528 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * A key parsed once from a JWK, for the `…_with_key` operations (ADR 0075 §1).
+ *
+ * Build it with `fromJwk`, pass it to the `…WithKey` operations instead of JWK text, and call
+ * `close()` when it is no longer needed: that wipes the key as soon as no operation is using it
+ * (ADR 0076 §3). After `close()`, every member and every operation given the key fails with
+ * `InvalidKey`. The key is bound to what its JWK allows, and to `alg` when one is given
+ * (ADR 0075 §3; RFC 8725 §3.1); verify and decrypt still take their allow-lists, and `none` is
+ * always refused.
+ */
+public protocol KeyProtocol: AnyObject, Sendable {
+    
+    /**
+     * The algorithm the key is bound to: the JWK's `alg` (RFC 7517 §4.4) or the one given to
+     * `fromJwk`; none for a key bound to its family only (ADR 0075 §3).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+    func alg() throws  -> String?
+    
+    /**
+     * The curve of an `EC` or `OKP` key (`crv`, RFC 7518 §6.2.1.1, RFC 8037 §2); none for other
+     * key types.
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+    func crv() throws  -> String?
+    
+    /**
+     * Whether the key holds secret material: a private RSA, EC, OKP or AKP key, or any `oct`
+     * key (RFC 7518 §6.4).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+    func isPrivate() throws  -> Bool
+    
+    /**
+     * The key ID (`kid`, RFC 7517 §4.5).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+    func kid() throws  -> String?
+    
+    /**
+     * The key type (`kty`, RFC 7517 §4.1): `oct`, `RSA`, `EC`, `OKP` or `AKP`.
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+    func kty() throws  -> String
+    
+    /**
+     * The public JWK as JSON text, as `jwkToPublic` writes it (RFC 7517 §4; ADR 0076 §5).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3); `UnsupportedAlgorithm` for an `oct` key,
+     * which has no public part (RFC 7518 §6.4).
+     */
+    func publicJwk() throws  -> String
+    
+    /**
+     * Drops this object's reference to the key, which is wiped as soon as no operation uses it
+     * (ADR 0076 §2, §3). Idempotent. Afterwards every member and every operation given this key
+     * fails with `InvalidKey`.
+     */
+    func close() 
+    
+    /**
+     * The JWK Thumbprint under `hash`, base64url encoded, as `jwkThumbprint` computes it
+     * (RFC 7638 §3; RFC 9278 §5: none is SHA-256).
+     *
+     * For an `oct` key the hash input is the secret `k`: never publish the thumbprint of a
+     * password or another low-entropy `oct` key (RFC 7638 §7).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3); `UnsupportedAlgorithm` for a hash name the
+     * core does not accept.
+     */
+    func thumbprint(hash: String?) throws  -> String
+    
+}
+/**
+ * A key parsed once from a JWK, for the `…_with_key` operations (ADR 0075 §1).
+ *
+ * Build it with `fromJwk`, pass it to the `…WithKey` operations instead of JWK text, and call
+ * `close()` when it is no longer needed: that wipes the key as soon as no operation is using it
+ * (ADR 0076 §3). After `close()`, every member and every operation given the key fails with
+ * `InvalidKey`. The key is bound to what its JWK allows, and to `alg` when one is given
+ * (ADR 0075 §3; RFC 8725 §3.1); verify and decrypt still take their allow-lists, and `none` is
+ * always refused.
+ */
+open class Key: KeyProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_polyjose_ffi_fn_clone_key(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_polyjose_ffi_fn_free_key(handle, $0) }
+    }
+
+    
+    /**
+     * Parses the JWK JSON text `jwk` once, optionally binding it to the algorithm `alg`
+     * (ADR 0075 §1, §3; RFC 7517 §4, §4.4; RFC 8725 §3.1).
+     *
+     * The import is the one every JWK operation runs, with the same checks and codes, so a key
+     * those operations refuse is refused here. With `alg`, a JWK without `alg` is bound to it and
+     * a JWK with `alg` must have that value.
+     *
+     * # Errors
+     *
+     * The JWK import errors (`InvalidJson`, `InvalidBase64`, `InvalidKey`,
+     * `UnsupportedAlgorithm`, `KeyAlgorithmMismatch`); then `UnsupportedAlgorithm` for an `alg`
+     * polyjose does not implement, and `KeyAlgorithmMismatch` for one the key cannot serve or
+     * that differs from the JWK's own `alg`.
+     */
+public static func fromJwk(jwk: String, alg: String? = nil)throws  -> Key  {
+    return try  FfiConverterTypeKey_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_constructor_key_from_jwk(
+        FfiConverterString.lower(jwk),
+        FfiConverterOptionString.lower(alg),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+    /**
+     * The algorithm the key is bound to: the JWK's `alg` (RFC 7517 §4.4) or the one given to
+     * `fromJwk`; none for a key bound to its family only (ADR 0075 §3).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+open func alg()throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_alg(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The curve of an `EC` or `OKP` key (`crv`, RFC 7518 §6.2.1.1, RFC 8037 §2); none for other
+     * key types.
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+open func crv()throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_crv(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether the key holds secret material: a private RSA, EC, OKP or AKP key, or any `oct`
+     * key (RFC 7518 §6.4).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+open func isPrivate()throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_is_private(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The key ID (`kid`, RFC 7517 §4.5).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+open func kid()throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_kid(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The key type (`kty`, RFC 7517 §4.1): `oct`, `RSA`, `EC`, `OKP` or `AKP`.
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3).
+     */
+open func kty()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_kty(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The public JWK as JSON text, as `jwkToPublic` writes it (RFC 7517 §4; ADR 0076 §5).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3); `UnsupportedAlgorithm` for an `oct` key,
+     * which has no public part (RFC 7518 §6.4).
+     */
+open func publicJwk()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_public_jwk(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Drops this object's reference to the key, which is wiped as soon as no operation uses it
+     * (ADR 0076 §2, §3). Idempotent. Afterwards every member and every operation given this key
+     * fails with `InvalidKey`.
+     */
+open func close()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_release(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The JWK Thumbprint under `hash`, base64url encoded, as `jwkThumbprint` computes it
+     * (RFC 7638 §3; RFC 9278 §5: none is SHA-256).
+     *
+     * For an `oct` key the hash input is the secret `k`: never publish the thumbprint of a
+     * password or another low-entropy `oct` key (RFC 7638 §7).
+     *
+     * # Errors
+     *
+     * `InvalidKey` after `release()` (ADR 0076 §3); `UnsupportedAlgorithm` for a hash name the
+     * core does not accept.
+     */
+open func thumbprint(hash: String? = nil)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_key_thumbprint(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(hash),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKey: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = Key
+
+    public static func lift(_ handle: UInt64) throws -> Key {
+        return Key(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: Key) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Key {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: Key, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKey_lift(_ handle: UInt64) throws -> Key {
+    return try FfiConverterTypeKey.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKey_lower(_ value: Key) -> UInt64 {
+    return FfiConverterTypeKey.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A JWK Set parsed once, for `jwtVerifyWithKeySet` and `jwtDecryptNestedWithKeySet`
+ * (ADR 0075 §1; RFC 7517 §5).
+ *
+ * Key selection is that of the JWK Set operations (ADR 0029). Call `close()` when it is no
+ * longer needed (ADR 0076 §3); afterwards every operation given the set fails with `InvalidKey`.
+ */
+public protocol KeySetProtocol: AnyObject, Sendable {
+    
+    /**
+     * Drops this object's reference to the set, whose keys are wiped as soon as no operation
+     * uses them (ADR 0076 §2, §3). Idempotent. Afterwards every operation given this set fails
+     * with `InvalidKey`.
+     */
+    func close() 
+    
+}
+/**
+ * A JWK Set parsed once, for `jwtVerifyWithKeySet` and `jwtDecryptNestedWithKeySet`
+ * (ADR 0075 §1; RFC 7517 §5).
+ *
+ * Key selection is that of the JWK Set operations (ADR 0029). Call `close()` when it is no
+ * longer needed (ADR 0076 §3); afterwards every operation given the set fails with `InvalidKey`.
+ */
+open class KeySet: KeySetProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_polyjose_ffi_fn_clone_keyset(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_polyjose_ffi_fn_free_keyset(handle, $0) }
+    }
+
+    
+    /**
+     * Parses the JWK Set JSON text `jwks` once, as `jwtVerifyWithJwks` imports it: members the
+     * core cannot use are skipped (RFC 7517 §5, ADR 0029 §3).
+     *
+     * # Errors
+     *
+     * `InvalidJson`, and `InvalidKey` for a missing or non-array `keys` member.
+     */
+public static func fromJwks(jwks: String)throws  -> KeySet  {
+    return try  FfiConverterTypeKeySet_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_constructor_keyset_from_jwks(
+        FfiConverterString.lower(jwks),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+    /**
+     * Drops this object's reference to the set, whose keys are wiped as soon as no operation
+     * uses them (ADR 0076 §2, §3). Idempotent. Afterwards every operation given this set fails
+     * with `InvalidKey`.
+     */
+open func close()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_method_keyset_release(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeySet: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = KeySet
+
+    public static func lift(_ handle: UInt64) throws -> KeySet {
+        return KeySet(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: KeySet) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeySet {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: KeySet, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeySet_lift(_ handle: UInt64) throws -> KeySet {
+    return try FfiConverterTypeKeySet.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeySet_lower(_ value: KeySet) -> UInt64 {
+    return FfiConverterTypeKeySet.lower(value)
+}
+
+
+
+
+
+
+/**
  * A private key held by the platform, implemented by host code, which performs one private-key
  * step for polyjose and never exports the key (ADR 0070, ADR 0071 §1, §5). Kotlin:
  * `interface PlatformKey`; Swift: `protocol PlatformKey`.
@@ -1358,6 +1880,159 @@ public func FfiConverterTypeJweEncryptOptions_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeJweEncryptOptions_lower(_ value: JweEncryptOptions) -> RustBuffer {
     return FfiConverterTypeJweEncryptOptions.lower(value)
+}
+
+
+/**
+ * Options of `jwe_encrypt_compact_with_key` (ADR 0075 §2): those of `JweEncryptOptions` for
+ * its one recipient, whose key and `alg` are arguments of the operation, with that recipient's
+ * other members (RFC 7516 §5.1, §7; RFC 7518 §4).
+ */
+public struct JweEncryptWithKeyOptions: Equatable, Hashable {
+    /**
+     * The content encryption algorithm, as registered (RFC 7516 §4.1.2, RFC 7518 §5.1).
+     */
+    public var enc: String
+    /**
+     * The JWE Protected Header's extra members as JSON text (RFC 7516 §2).
+     */
+    public var protectedHeader: String?
+    /**
+     * The JWE Shared Unprotected Header as JSON text (RFC 7516 §7.2.1 `unprotected`).
+     */
+    public var sharedUnprotectedHeader: String?
+    /**
+     * The JWE AAD (RFC 7516 §7.2.1 `aad`), JSON only. Secret (ADR 0030 §7).
+     */
+    public var aad: Data?
+    /**
+     * Compress with `zip: DEF` (RFC 7516 §4.1.3); `true` fails with `UnsupportedAlgorithm` in the
+     * bindings, built without the core's `deflate` feature (ADR 0030 §4, ADR 0034 §3).
+     */
+    public var compress: Bool
+    /**
+     * The JWE Per-Recipient Unprotected Header as JSON text (RFC 7516 §7.2.1 `header`).
+     */
+    public var header: String?
+    /**
+     * Agreement PartyUInfo for ECDH-ES (RFC 7518 §4.6.1.2).
+     */
+    public var apu: Data?
+    /**
+     * Agreement PartyVInfo for ECDH-ES (RFC 7518 §4.6.1.3).
+     */
+    public var apv: Data?
+    /**
+     * The PBES2 iteration count (RFC 7518 §4.8.1.2). `None`: the core default (ADR 0023).
+     */
+    public var p2c: UInt32?
+    /**
+     * The PBES2 salt input length in octets (RFC 7518 §4.8.1.1). `None`: the core default.
+     */
+    public var p2sLen: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The content encryption algorithm, as registered (RFC 7516 §4.1.2, RFC 7518 §5.1).
+         */enc: String, 
+        /**
+         * The JWE Protected Header's extra members as JSON text (RFC 7516 §2).
+         */protectedHeader: String? = nil, 
+        /**
+         * The JWE Shared Unprotected Header as JSON text (RFC 7516 §7.2.1 `unprotected`).
+         */sharedUnprotectedHeader: String? = nil, 
+        /**
+         * The JWE AAD (RFC 7516 §7.2.1 `aad`), JSON only. Secret (ADR 0030 §7).
+         */aad: Data? = nil, 
+        /**
+         * Compress with `zip: DEF` (RFC 7516 §4.1.3); `true` fails with `UnsupportedAlgorithm` in the
+         * bindings, built without the core's `deflate` feature (ADR 0030 §4, ADR 0034 §3).
+         */compress: Bool = false, 
+        /**
+         * The JWE Per-Recipient Unprotected Header as JSON text (RFC 7516 §7.2.1 `header`).
+         */header: String? = nil, 
+        /**
+         * Agreement PartyUInfo for ECDH-ES (RFC 7518 §4.6.1.2).
+         */apu: Data? = nil, 
+        /**
+         * Agreement PartyVInfo for ECDH-ES (RFC 7518 §4.6.1.3).
+         */apv: Data? = nil, 
+        /**
+         * The PBES2 iteration count (RFC 7518 §4.8.1.2). `None`: the core default (ADR 0023).
+         */p2c: UInt32? = nil, 
+        /**
+         * The PBES2 salt input length in octets (RFC 7518 §4.8.1.1). `None`: the core default.
+         */p2sLen: UInt32? = nil) {
+        self.enc = enc
+        self.protectedHeader = protectedHeader
+        self.sharedUnprotectedHeader = sharedUnprotectedHeader
+        self.aad = aad
+        self.compress = compress
+        self.header = header
+        self.apu = apu
+        self.apv = apv
+        self.p2c = p2c
+        self.p2sLen = p2sLen
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension JweEncryptWithKeyOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeJweEncryptWithKeyOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> JweEncryptWithKeyOptions {
+        return
+            try JweEncryptWithKeyOptions(
+                enc: FfiConverterString.read(from: &buf), 
+                protectedHeader: FfiConverterOptionString.read(from: &buf), 
+                sharedUnprotectedHeader: FfiConverterOptionString.read(from: &buf), 
+                aad: FfiConverterOptionData.read(from: &buf), 
+                compress: FfiConverterBool.read(from: &buf), 
+                header: FfiConverterOptionString.read(from: &buf), 
+                apu: FfiConverterOptionData.read(from: &buf), 
+                apv: FfiConverterOptionData.read(from: &buf), 
+                p2c: FfiConverterOptionUInt32.read(from: &buf), 
+                p2sLen: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: JweEncryptWithKeyOptions, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.enc, into: &buf)
+        FfiConverterOptionString.write(value.protectedHeader, into: &buf)
+        FfiConverterOptionString.write(value.sharedUnprotectedHeader, into: &buf)
+        FfiConverterOptionData.write(value.aad, into: &buf)
+        FfiConverterBool.write(value.compress, into: &buf)
+        FfiConverterOptionString.write(value.header, into: &buf)
+        FfiConverterOptionData.write(value.apu, into: &buf)
+        FfiConverterOptionData.write(value.apv, into: &buf)
+        FfiConverterOptionUInt32.write(value.p2c, into: &buf)
+        FfiConverterOptionUInt32.write(value.p2sLen, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeJweEncryptWithKeyOptions_lift(_ buf: RustBuffer) throws -> JweEncryptWithKeyOptions {
+    return try FfiConverterTypeJweEncryptWithKeyOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeJweEncryptWithKeyOptions_lower(_ value: JweEncryptWithKeyOptions) -> RustBuffer {
+    return FfiConverterTypeJweEncryptWithKeyOptions.lower(value)
 }
 
 
@@ -3344,6 +4019,27 @@ public func jweDecryptCompact(token: String, key: String, options: JweDecryptOpt
 })
 }
 /**
+ * Decrypts the JWE Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+ * RFC 7516 §5.2, §7.1): [`jwe_decrypt_compact`] with a key parsed once by `Key.fromJwk`.
+ *
+ * Both allow-lists of `options` are required, and the key adds no algorithm to them
+ * (RFC 8725 §3.1, ADR 0007, ADR 0075 §3).
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_decrypt_compact`] otherwise.
+ */
+public func jweDecryptCompactWithKey(token: String, key: Key, options: JweDecryptOptions)throws  -> JweDecrypted  {
+    return try  FfiConverterTypeJweDecrypted_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwe_decrypt_compact_with_key(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJweDecryptOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
  * Decrypts the JWE Compact Serialization `token` with the host's platform key (ADR 0071 §5;
  * RFC 7516 §5.2, §7.1): `jwe_decrypt_compact` with the private-key step done by `key`.
  *
@@ -3394,6 +4090,25 @@ public func jweDecryptJson(jwe: String, key: String, options: JweDecryptOptions)
 })
 }
 /**
+ * Decrypts the flattened or general JWE JSON Serialization `jwe` with the reusable `key`
+ * (ADR 0075 §2; RFC 7516 §5.2, §7.2): [`jwe_decrypt_json`] with a key parsed once by
+ * `Key.fromJwk`.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_decrypt_json`] otherwise.
+ */
+public func jweDecryptJsonWithKey(jwe: String, key: Key, options: JweDecryptOptions)throws  -> JweDecrypted  {
+    return try  FfiConverterTypeJweDecrypted_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwe_decrypt_json_with_key(
+        FfiConverterString.lower(jwe),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJweDecryptOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
  * Decrypts the flattened or general JWE JSON Serialization `jwe` with the host's platform key
  * (ADR 0071 §5; RFC 7516 §5.2, §7.2): `jwe_decrypt_json` with the private-key step done by `key`.
  *
@@ -3435,6 +4150,33 @@ public func jweEncryptCompact(plaintext: Data, options: JweEncryptOptions)throws
     uniffi_polyjose_ffi_fn_func_jwe_encrypt_compact(
         FfiConverterData.lower(plaintext),
         FfiConverterTypeJweEncryptOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Encrypts `plaintext` into a JWE Compact Serialization for the one recipient `key`, with the
+ * key management algorithm `alg` (ADR 0075 §2; RFC 7516 §5.1, §7.1): [`jwe_encrypt_compact`]
+ * with one recipient whose key was parsed once by `Key.fromJwk`.
+ *
+ * `options` holds the members of `JweEncryptOptions` and that recipient's `header`, `apu`,
+ * `apv`, `p2c` and `p2s_len`, with the same defaults and checks. For an RSA, EC or OKP private
+ * key the recipient uses its public part, made once when the key was built, so encryption never
+ * copies the secret (RFC 7518 §4.3, §4.6; ADR 0076 §1).
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_encrypt_compact`] otherwise,
+ * among them `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to
+ * (an `AKP` key serves none, RFC 9964 §3).
+ */
+public func jweEncryptCompactWithKey(plaintext: Data, key: Key, alg: String, options: JweEncryptWithKeyOptions)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwe_encrypt_compact_with_key(
+        FfiConverterData.lower(plaintext),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterString.lower(alg),
+        FfiConverterTypeJweEncryptWithKeyOptions_lower(options),uniffiCallStatus
     )
 })
 }
@@ -3601,6 +4343,26 @@ public func jwsSignCompact(payload: Data, key: String, options: JwsSignOptions)t
 })
 }
 /**
+ * Signs `payload` with the reusable `key` into a JWS Compact Serialization (ADR 0075 §2;
+ * RFC 7515 §5.1, §7.1): [`jws_sign_compact`] with a key parsed once by `Key.fromJwk`.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_sign_compact`] otherwise, among
+ * them `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to (RFC 8725
+ * §3.1, ADR 0075 §3).
+ */
+public func jwsSignCompactWithKey(payload: Data, key: Key, options: JwsSignOptions)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jws_sign_compact_with_key(
+        FfiConverterData.lower(payload),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJwsSignOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
  * Signs `payload` with the host's platform key into a JWS Compact Serialization (ADR 0071 §5;
  * RFC 7515 §5.1, §7.1): `jws_sign_compact` with the private-key step done by `key`.
  *
@@ -3691,6 +4453,27 @@ public func jwsVerifyCompact(token: String, key: String, options: JwsVerifyOptio
 })
 }
 /**
+ * Verifies the JWS Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+ * RFC 7515 §5.2, §7.1): [`jws_verify_compact`] with a key parsed once by `Key.fromJwk`.
+ *
+ * Only an `alg` in `options.allowed_algs` is accepted, and `none` never is: the key adds no
+ * algorithm to the allow-list (RFC 8725 §3.1, ADR 0007, ADR 0075 §3).
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_verify_compact`] otherwise.
+ */
+public func jwsVerifyCompactWithKey(token: String, key: Key, options: JwsVerifyOptions)throws  -> JwsVerified  {
+    return try  FfiConverterTypeJwsVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jws_verify_compact_with_key(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJwsVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
  * Verifies the flattened or general JWS JSON Serialization `jws` with `key`; the result names
  * the first signature that `key` verifies (ADR 0030 §4; RFC 7515 §5.2, §7.2; ADR 0026 §3).
  *
@@ -3709,6 +4492,27 @@ public func jwsVerifyJson(jws: String, key: String, options: JwsVerifyOptions)th
     uniffi_polyjose_ffi_fn_func_jws_verify_json(
         FfiConverterString.lower(jws),
         FfiConverterString.lower(key),
+        FfiConverterTypeJwsVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verifies the flattened or general JWS JSON Serialization `jws` with the reusable `key`
+ * (ADR 0075 §2; RFC 7515 §5.2, §7.2): [`jws_verify_json`] with a key parsed once by
+ * `Key.fromJwk`.
+ *
+ * **`unprotected_header` is not integrity-protected** (ADR 0049 §2; RFC 7515 §7.2.1).
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jws_verify_json`] otherwise.
+ */
+public func jwsVerifyJsonWithKey(jws: String, key: Key, options: JwsVerifyOptions)throws  -> JwsVerified  {
+    return try  FfiConverterTypeJwsVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jws_verify_json_with_key(
+        FfiConverterString.lower(jws),
+        FfiConverterTypeKey_lower(key),
         FfiConverterTypeJwsVerifyOptions_lower(options),uniffiCallStatus
     )
 })
@@ -3754,6 +4558,49 @@ public func jwtDecryptNestedWithJwks(token: String, decryptKey: String, decryptO
         FfiConverterString.lower(decryptKey),
         FfiConverterTypeJweDecryptOptions_lower(decryptOptions),
         FfiConverterString.lower(jwks),
+        FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+ * the inner JWT with the reusable `key` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8; RFC 8725
+ * §3.3): [`jwt_decrypt_nested`] with both keys parsed once.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_decrypt_nested`] otherwise.
+ */
+public func jwtDecryptNestedWithKey(token: String, decryptKey: Key, decryptOptions: JweDecryptOptions, key: Key, options: JwtVerifyOptions)throws  -> JwtNestedVerified  {
+    return try  FfiConverterTypeJwtNestedVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwt_decrypt_nested_with_key(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKey_lower(decryptKey),
+        FfiConverterTypeJweDecryptOptions_lower(decryptOptions),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+ * the inner JWT against the reusable `key_set` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8;
+ * ADR 0029): [`jwt_decrypt_nested_with_jwks`] with the key and the set parsed once.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key or set (ADR 0076 §3); those of
+ * [`jwt_decrypt_nested_with_jwks`] otherwise.
+ */
+public func jwtDecryptNestedWithKeySet(token: String, decryptKey: Key, decryptOptions: JweDecryptOptions, keySet: KeySet, options: JwtVerifyOptions)throws  -> JwtNestedVerified  {
+    return try  FfiConverterTypeJwtNestedVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwt_decrypt_nested_with_key_set(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKey_lower(decryptKey),
+        FfiConverterTypeJweDecryptOptions_lower(decryptOptions),
+        FfiConverterTypeKeySet_lower(keySet),
         FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
     )
 })
@@ -3844,6 +4691,26 @@ public func jwtSign(claims: String, key: String, options: JwtSignOptions)throws 
 })
 }
 /**
+ * Signs the JWT Claims Set `claims` (JSON text) with the reusable `key` into a compact JWS
+ * (ADR 0075 §2; RFC 7519 §7.1): [`jwt_sign`] with a key parsed once by `Key.fromJwk`.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_sign`] otherwise, among them
+ * `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to (RFC 8725 §3.1,
+ * ADR 0075 §3).
+ */
+public func jwtSignWithKey(claims: String, key: Key, options: JwtSignOptions)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwt_sign_with_key(
+        FfiConverterString.lower(claims),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJwtSignOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
  * Signs the JWT Claims Set `claims` (JSON text) with the host's platform key into a compact JWS
  * (ADR 0071 §5; RFC 7519 §7.1): `jwt_sign` with the private-key step done by `key`. The header
  * holds `alg`, `typ`, the public JWK's `kid`, then the `header` members (ADR 0027 §8).
@@ -3904,6 +4771,44 @@ public func jwtVerifyWithJwks(token: String, jwks: String, options: JwtVerifyOpt
     uniffi_polyjose_ffi_fn_func_jwt_verify_with_jwks(
         FfiConverterString.lower(token),
         FfiConverterString.lower(jwks),
+        FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verifies the compact JWS `token` as a JWT with the reusable `key`, then validates its claims
+ * (ADR 0075 §2; RFC 7519 §7.2; RFC 8725 §3.1): [`jwt_verify`] with a key parsed once by
+ * `Key.fromJwk`. The allow-list is required and the key adds no algorithm to it (ADR 0007).
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released key (ADR 0076 §3); those of [`jwt_verify`] otherwise.
+ */
+public func jwtVerifyWithKey(token: String, key: Key, options: JwtVerifyOptions)throws  -> JwtVerified  {
+    return try  FfiConverterTypeJwtVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwt_verify_with_key(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKey_lower(key),
+        FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verifies the compact JWS `token` as a JWT against the reusable `key_set`, then validates its
+ * claims (ADR 0075 §2; RFC 7519 §7.2; ADR 0029): [`jwt_verify_with_jwks`] with the set parsed
+ * once by `KeySet.fromJwks`.
+ *
+ * # Errors
+ *
+ * `InvalidKey` for a released set (ADR 0076 §3); those of [`jwt_verify_with_jwks`] otherwise.
+ */
+public func jwtVerifyWithKeySet(token: String, keySet: KeySet, options: JwtVerifyOptions)throws  -> JwtVerified  {
+    return try  FfiConverterTypeJwtVerified_lift(try rustCallWithError(FfiConverterTypePolyjoseError_lift) {
+        uniffiCallStatus in
+    uniffi_polyjose_ffi_fn_func_jwt_verify_with_key_set(
+        FfiConverterString.lower(token),
+        FfiConverterTypeKeySet_lower(keySet),
         FfiConverterTypeJwtVerifyOptions_lower(options),uniffiCallStatus
     )
 })
@@ -4214,16 +5119,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_compact() != 13762) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_compact_with_key() != 11160) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_compact_with_platform_key() != 64647) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_json() != 61561) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_json_with_key() != 12517) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_func_jwe_decrypt_json_with_platform_key() != 290) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwe_encrypt_compact() != 51989) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jwe_encrypt_compact_with_key() != 23051) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwe_encrypt_json() != 52935) {
@@ -4247,6 +5161,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_polyjose_ffi_checksum_func_jws_sign_compact() != 12754) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_func_jws_sign_compact_with_key() != 33102) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_func_jws_sign_compact_with_platform_key() != 58538) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4259,13 +5176,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_polyjose_ffi_checksum_func_jws_verify_compact() != 24544) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_func_jws_verify_compact_with_key() != 2514) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_func_jws_verify_json() != 6552) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jws_verify_json_with_key() != 24425) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwt_decrypt_nested() != 25313) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwt_decrypt_nested_with_jwks() != 60785) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jwt_decrypt_nested_with_key() != 1294) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jwt_decrypt_nested_with_key_set() != 47873) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwt_decrypt_nested_with_platform_key() != 32704) {
@@ -4280,6 +5209,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_polyjose_ffi_checksum_func_jwt_sign() != 39872) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_func_jwt_sign_with_key() != 53436) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_func_jwt_sign_with_platform_key() != 24627) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4287,6 +5219,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwt_verify_with_jwks() != 12882) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jwt_verify_with_key() != 33458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_func_jwt_verify_with_key_set() != 37069) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_func_jwk_from_der() != 42594) {
@@ -4334,6 +5272,33 @@ private let initializationResult: InitializationResult = {
     if (uniffi_polyjose_ffi_checksum_func_version() != 48428) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_polyjose_ffi_checksum_method_key_alg() != 9561) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_crv() != 4663) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_is_private() != 43909) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_kid() != 32367) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_kty() != 50906) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_public_jwk() != 40893) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_release() != 21036) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_key_thumbprint() != 57580) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_method_keyset_release() != 14587) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_polyjose_ffi_checksum_method_platformkey_public_jwk() != 21257) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4347,6 +5312,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_polyjose_ffi_checksum_method_platformkey_decrypt_key() != 65085) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_constructor_key_from_jwk() != 15758) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_polyjose_ffi_checksum_constructor_keyset_from_jwks() != 16075) {
         return InitializationResult.apiChecksumMismatch
     }
 

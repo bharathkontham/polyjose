@@ -17,7 +17,12 @@
 #      directory that is removed on exit;
 #   3. derives from each generated file, in the inventory's normal form, the operations (top-level
 #      functions), the records with their fields and the error codes, and requires every inventory
-#      entry among them. A field must also have the inventory's form: a required field has no
+#      entry of that language among them. An entry marked `only <mode>...` (ADR 0071 §5) belongs to
+#      the Kotlin file when the marker names kotlin and to the Swift file when it names swift; a
+#      record's fields go with it. For Kotlin an operation whose name followed by Handle is also a
+#      kotlin operation of the inventory is a hand-written forwarder (ADR 0080 §2), not in the
+#      generated file, and is not required there. A field must also have the inventory's form: a
+#      required field has no
 #      default (so `allowedAlgs` and `allowedEnc` cannot be omitted, ADR 0030 §3), an optional one
 #      defaults to null/nil, a flag to false. Each language must also have the exported `code()`
 #      (ADR 0030 §5), and jwkThumbprint/jwkThumbprintUri an optional `hash` defaulting to
@@ -68,19 +73,29 @@ swift=$scratch/swift/Polyjose.swift
 [ -f "$kotlin" ] || { echo "$me: no $kotlin (is uniffi.toml's package_name dev.polyjose?)"; exit 2; }
 [ -f "$swift" ] || { echo "$me: no $swift (is uniffi.toml's module_name Polyjose?)"; exit 2; }
 
-# The inventory in normal form: op <name> | record <Name> | field <Name>.<name>[?|=false] | code <Code>
-awk '
-  { sub(/\r$/, ""); line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
-  line == "" || line ~ /^#/ { next }
-  { split(line, w, /[ \t]+/) }
-  w[1] == "op" || w[1] == "code" { print w[1] " " w[2]; next }
-  w[1] == "record" { record = w[2]; print "record " record; next }
-  w[1] == "field" {
-    rest = line; sub(/^field[ \t]+/, "", rest); gsub(/[ \t]+/, "", rest)
-    print "field " record "." rest
-  }
-' "$inventory" | sort -u >"$scratch/inventory"
-[ -s "$scratch/inventory" ] || { echo "$me: no entries read from $inventory"; exit 2; }
+# The inventory entries of one language (kotlin or swift; see step 3) in normal form:
+# op <name> | record <Name> | field <Name>.<name>[?|=false] | code <Code>
+for language in kotlin swift; do
+  awk -v lang="$language" '
+    # Whether the entry in w (nw words) exists in this language: no `only` marker, or one naming it.
+    function kept(    i, j) {
+      for (i = 2; i <= nw; i++) if (w[i] == "only") { for (j = i + 1; j <= nw; j++) if (w[j] == lang) return 1; return 0 }
+      return 1
+    }
+    { sub(/\r$/, ""); line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
+    line == "" || line ~ /^#/ { next }
+    { nw = split(line, w, /[ \t]+/) }
+    w[1] == "op" { if (kept()) { ops[++n] = w[2]; op[w[2]] = 1 }; next }
+    w[1] == "code" { print "code " w[2]; next }
+    w[1] == "record" { record = w[2]; keep = kept(); if (keep) print "record " record; next }
+    w[1] == "field" {
+      rest = line; sub(/^field[ \t]+/, "", rest); gsub(/[ \t]+/, "", rest)
+      if (keep) print "field " record "." rest
+    }
+    END { for (i = 1; i <= n; i++) if (lang != "kotlin" || !((ops[i] "Handle") in op)) print "op " ops[i] }
+  ' "$inventory" | sort -u >"$scratch/inventory.$language"
+  [ -s "$scratch/inventory.$language" ] || { echo "$me: no $language entries read from $inventory"; exit 2; }
+done
 
 # Kotlin: `fun \`name\`(` functions; `data class Name (` records whose `var \`f\`: T [= d]` lines are
 # the fields, up to the closing `){`; the subclasses `class Code(` of `sealed class
@@ -133,12 +148,12 @@ awk '
 ' "$swift" | sort -u >"$scratch/swift.names"
 
 for language in kotlin swift; do
-  missing=$(comm -23 "$scratch/inventory" "$scratch/$language.names")
+  missing=$(comm -23 "$scratch/inventory.$language" "$scratch/$language.names")
   if [ -n "$missing" ]; then
     fail "$language: inventory entries missing or in another form (derived $(wc -l <"$scratch/$language.names" | tr -d ' ') names):"
     printf '%s\n' "$missing" | indent
   else
-    echo "$me: $language: all $(wc -l <"$scratch/inventory" | tr -d ' ') inventory entries present"
+    echo "$me: $language: all $(wc -l <"$scratch/inventory.$language" | tr -d ' ') inventory entries present"
   fi
 done
 # shellcheck disable=SC2016 # the backticks are Kotlin's, matched literally

@@ -12,6 +12,9 @@
 //!   unverified decode utilities of ADR 0069;
 //! - [`jwk`], [`keys`], [`jws`], [`jwe`], [`jwt`]: the operations (feature 0013 T12), among them
 //!   the six `…_with_platform_key` operations, Kotlin and Swift only (ADR 0071 §5);
+//! - [`key_object`]: [`Key`] and [`KeySet`], the reusable key objects that the eleven
+//!   `…_with_key` and `…_with_key_set` operations take instead of JWK text, with their release
+//!   (ADR 0075, ADR 0076, ADR 0080 §1);
 //! - [`platform_key`]: [`PlatformKey`], the foreign interface host code implements for a key the
 //!   platform holds, and [`PlatformKeyError`] (ADR 0071 §5), with the copies of the signing
 //!   input, Z and the CEK that each call leaves (ADR 0071 §8).
@@ -30,10 +33,12 @@ pub mod jwe;
 pub mod jwk;
 pub mod jws;
 pub mod jwt;
+pub mod key_object;
 pub mod keys;
 pub mod platform_key;
 pub mod records;
 pub mod util;
 
 pub use error::PolyjoseError;
+pub use key_object::{Key, KeySet};
 pub use platform_key::{PlatformKey, PlatformKeyError};

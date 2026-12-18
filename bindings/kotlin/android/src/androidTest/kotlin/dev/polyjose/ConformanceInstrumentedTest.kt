@@ -62,6 +62,13 @@ class ConformanceInstrumentedTest {
             failures.isEmpty(),
         )
         assertNotEquals("the digest of no input (ADR 0060 §3)", VectorsDigest.EMPTY, document.vectorsDigest)
+        // conformance/README.md "Key mode" (ADR 0075 §2): key objects give the JWK-text outcome.
+        assertTrue(
+            "key mode: ${document.keyModeFailures.size} vector(s) differ from JWK text:\n  " + document.keyModeFailures.joinToString("\n  "),
+            document.keyModeFailures.isEmpty(),
+        )
+        assertTrue("key mode: no vector has a key-object form", document.keyModeEqual > 0)
+        Log.i(TAG, "conformance (android-emulator): key mode: ${document.keyModeEqual} vectors, all equal")
     }
 
     /**

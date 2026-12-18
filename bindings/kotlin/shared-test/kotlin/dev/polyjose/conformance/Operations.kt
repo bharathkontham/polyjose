@@ -2,6 +2,7 @@ package dev.polyjose.conformance
 
 import dev.polyjose.JweDecryptOptions
 import dev.polyjose.JweEncryptOptions
+import dev.polyjose.JweEncryptWithKeyOptions
 import dev.polyjose.JweRecipient
 import dev.polyjose.JwkSelector
 import dev.polyjose.JwsSignOptions
@@ -10,6 +11,8 @@ import dev.polyjose.JwsVerifyOptions
 import dev.polyjose.JwtSignOptions
 import dev.polyjose.JwtVerified
 import dev.polyjose.JwtVerifyOptions
+import dev.polyjose.Key
+import dev.polyjose.KeySet
 import dev.polyjose.PolyjoseException
 import dev.polyjose.base64urlDecode
 import dev.polyjose.base64urlEncode
@@ -17,8 +20,11 @@ import dev.polyjose.decodeJwsUnverified
 import dev.polyjose.decodeJwtUnverified
 import dev.polyjose.decodeProtectedHeaderUnverified
 import dev.polyjose.jweDecryptCompact
+import dev.polyjose.jweDecryptCompactWithKey
 import dev.polyjose.jweDecryptJson
+import dev.polyjose.jweDecryptJsonWithKey
 import dev.polyjose.jweEncryptCompact
+import dev.polyjose.jweEncryptCompactWithKey
 import dev.polyjose.jweEncryptJson
 import dev.polyjose.jwkFromDer
 import dev.polyjose.jwkFromPem
@@ -34,20 +40,28 @@ import dev.polyjose.jwkToPem
 import dev.polyjose.jwkToPublic
 import dev.polyjose.jwksSelect
 import dev.polyjose.jwsSignCompact
+import dev.polyjose.jwsSignCompactWithKey
 import dev.polyjose.jwsSignFlattened
 import dev.polyjose.jwsSignGeneral
 import dev.polyjose.jwsVerifyCompact
+import dev.polyjose.jwsVerifyCompactWithKey
 import dev.polyjose.jwsVerifyJson
+import dev.polyjose.jwsVerifyJsonWithKey
 import dev.polyjose.jwtDecryptNested
 import dev.polyjose.jwtDecryptNestedWithJwks
+import dev.polyjose.jwtDecryptNestedWithKey
+import dev.polyjose.jwtDecryptNestedWithKeySet
 import dev.polyjose.jwtEncryptNested
 import dev.polyjose.jwtSign
+import dev.polyjose.jwtSignWithKey
 import dev.polyjose.jwtVerify
 import dev.polyjose.jwtVerifyWithJwks
+import dev.polyjose.jwtVerifyWithKey
+import dev.polyjose.jwtVerifyWithKeySet
 
 private typealias Obj = Map<String, Any?>
 private typealias Out = MutableMap<String, Any?>
-private typealias Handler = (input: Obj, expect: Obj, text: JsonText, out: Out) -> Unit
+private typealias Handler = (input: Obj, expect: Obj, text: JsonText, out: Out, keys: Boolean) -> Unit
 
 /**
  * The vector operations mapped to the generated Kotlin API, one handler per schema operation, each
@@ -82,16 +96,57 @@ internal object Operations {
     private val UNBOUND_MEMBERS = GENERATED_MEMBERS.mapValues { (_, names) -> names - "alg" }
 
     /** Runs the vector's operation: a `PolyjoseException` is the outcome; anything else propagates (a fail). */
-    fun execute(vector: Obj, text: JsonText): Outcome {
+    fun execute(vector: Obj, text: JsonText): Outcome =
+        executeIn(vector, text, keys = false) ?: throw HarnessError("every operation has a JWK-text form")
+
+    /**
+     * Runs the vector's operation again with key objects (conformance/README.md "Key mode"; ADR 0075
+     * §2): each JWK becomes `Key.fromJwk(jwk)` and each JWK Set `KeySet.fromJwks(jwks)` where the
+     * text-mode call takes the text (no `alg` given: the vectors bind keys by their JWK `alg`), and
+     * the call is its `…WithKey` twin. `null` when the vector has no key-object form.
+     */
+    fun executeKeyMode(vector: Obj, text: JsonText): Outcome? = executeIn(vector, text, keys = true)
+
+    /** Whether the key-mode outcome equals the text-mode one: the same outputs as JSON values, or the same code. */
+    fun sameOutcome(a: Outcome, b: Outcome): Boolean = when {
+        a is Outcome.Err && b is Outcome.Err -> a.code == b.code
+        a is Outcome.Ok && b is Outcome.Ok -> a.out.keys == b.out.keys && a.out.all { (name, value) -> jsonEqual(value, b.out[name]) }
+        else -> false
+    }
+
+    /** An outcome as the key-mode report prints it. */
+    fun render(outcome: Outcome): String = when (outcome) {
+        is Outcome.Ok -> "ok ${toJson(outcome.out)}"
+        is Outcome.Err -> "error ${outcome.code}"
+    }
+
+    private fun executeIn(vector: Obj, text: JsonText, keys: Boolean): Outcome? {
         val operation = vector["operation"] as String
         val handler = HANDLERS[operation]
             ?: throw HarnessError("operation `$operation` is not implemented by the Kotlin runner; a vector is never skipped")
+        val input = obj(vector["input"])
+        if (keys && !hasKeyForm(operation, input)) return null
         val out = LinkedHashMap<String, Any?>()
         return try {
-            handler(obj(vector["input"]), obj(vector["expect"]), text, out)
+            handler(input, obj(vector["expect"]), text, out, keys)
             Outcome.Ok(out)
         } catch (e: LibraryError) {
             Outcome.Err(e.code)
+        }
+    }
+
+    /**
+     * Whether a vector has a key-object form (conformance/README.md "Key mode"): every key-taking
+     * operation, except a JWS signed for several signers or as JSON and a JWE encrypted as JSON or
+     * for several recipients, which keep JWK text (ADR 0075 §2).
+     */
+    private fun hasKeyForm(operation: String, input: Obj): Boolean {
+        val compact = input["serialization"] == "compact"
+        return when (operation) {
+            "jwk.thumbprint", "jws.verify", "jwe.decrypt", "jwt.validate", "jwt.issue" -> true
+            "jws.sign" -> compact
+            "jwe.encrypt" -> compact && (input["recipients"] as? List<*>)?.size == 1
+            else -> false
         }
     }
 
@@ -154,24 +209,25 @@ internal object Operations {
 
     private val HANDLERS: Map<String, Handler> = mapOf(
         // b64url.encode → base64urlEncode(hex-decoded bytes_hex); RFC 4648 §5.
-        "b64url.encode" to { input, _, _, out ->
+        "b64url.encode" to { input, _, _, out, _ ->
             out["b64u"] = lib { base64urlEncode(hexDecode(str(input["bytes_hex"]))) }
         },
         // b64url.decode → base64urlDecode(b64u), as lowercase hex; RFC 4648 §5.
-        "b64url.decode" to { input, _, _, out ->
+        "b64url.decode" to { input, _, _, out, _ ->
             out["bytes_hex"] = hexEncode(lib { base64urlDecode(str(input["b64u"])) })
         },
         // jwk.thumbprint → jwkThumbprint + jwkThumbprintUri (RFC 7638 §3, RFC 9278 §3). `hash` is
         // passed exactly as given, an absent one as absent (the core default SHA-256; ADR 0054 §8.2, §9).
-        "jwk.thumbprint" to { input, _, text, out ->
+        // Key mode: `thumbprint` from the key object's thumbprint(hash); a key object has no URI.
+        "jwk.thumbprint" to { input, _, text, out, keys ->
             val hash = if (input.containsKey("hash")) str(input["hash"]) else null
             val jwk = text.at("input", "jwk")
-            out["thumbprint"] = lib { jwkThumbprint(jwk, hash) }
+            out["thumbprint"] = if (keys) key(jwk).use { lib { it.thumbprint(hash) } } else lib { jwkThumbprint(jwk, hash) }
             out["thumbprint_uri"] = lib { jwkThumbprintUri(jwk, hash) }
         },
         // jwks.select → jwksSelect(jwks, JwkSelector { kid, alg, keyUse }) (RFC 7517 §5; ADR 0054 §1-§4,
         // §9): the set as its own text, each selector member only when present, as given.
-        "jwks.select" to { input, _, text, out ->
+        "jwks.select" to { input, _, text, out, _ ->
             val criteria = obj(input["selector"])
             val selector = JwkSelector(
                 kid = criteria["kid"]?.let(::str),
@@ -183,9 +239,9 @@ internal object Operations {
         },
 
         // jws.sign → jwsSignCompact / jwsSignFlattened / jwsSignGeneral (RFC 7515 §5.1, §7).
-        "jws.sign" to { input, expect, text, out -> jwsSign(input, expect, text, out) },
+        "jws.sign" to { input, expect, text, out, keys -> jwsSign(input, expect, text, out, keys) },
         // jws.verify → jwsVerifyCompact (string) / jwsVerifyJson (object, as its text); RFC 7515 §5.2.
-        "jws.verify" to { input, _, text, out ->
+        "jws.verify" to { input, _, text, out, keys ->
             val key = text.at("input", "key")
             val options = JwsVerifyOptions(allowedAlgs = strs(input["allowed_algs"]))
             if (input.containsKey("detached_payload_b64u")) {
@@ -194,8 +250,16 @@ internal object Operations {
             input["max_input_len"]?.let { options.maxInputLen = count(it, "max_input_len") }
             input["max_signatures"]?.let { options.maxSignatures = count(it, "max_signatures") }
             val jws = input["jws"]
-            val verified = lib {
-                if (jws is String) jwsVerifyCompact(jws, key, options) else jwsVerifyJson(text.at("input", "jws"), key, options)
+            val verified = if (keys) {
+                key(key).use { k ->
+                    lib {
+                        if (jws is String) jwsVerifyCompactWithKey(jws, k, options) else jwsVerifyJsonWithKey(text.at("input", "jws"), k, options)
+                    }
+                }
+            } else {
+                lib {
+                    if (jws is String) jwsVerifyCompact(jws, key, options) else jwsVerifyJson(text.at("input", "jws"), key, options)
+                }
             }
             out["payload_b64u"] = base64urlEncode(verified.payload)
             out["alg"] = verified.alg
@@ -203,94 +267,102 @@ internal object Operations {
         },
 
         // keys.import_pem → jwkFromPem (ADR 0018 §3).
-        "keys.import_pem" to { input, _, _, out ->
+        "keys.import_pem" to { input, _, _, out, _ ->
             out["jwk"] = imported(lib { jwkFromPem(str(input["pem"])) })
         },
         // keys.import_der → jwkFromDer(decoded der_b64u, format) (ADR 0018 §3).
-        "keys.import_der" to { input, _, _, out ->
+        "keys.import_der" to { input, _, _, out, _ ->
             val der = decode(input["der_b64u"], "der_b64u")
             out["jwk"] = imported(lib { jwkFromDer(der, str(input["format"])) })
         },
         // keys.export_pem → jwkToPem(jwk, format); the JWK import inside is the first step.
-        "keys.export_pem" to { input, _, text, out ->
+        "keys.export_pem" to { input, _, text, out, _ ->
             out["pem"] = lib { jwkToPem(text.at("input", "jwk"), str(input["format"])) }
         },
         // keys.export_der → jwkToDer(jwk, format), as base64url.
-        "keys.export_der" to { input, _, text, out ->
+        "keys.export_der" to { input, _, text, out, _ ->
             out["der_b64u"] = base64urlEncode(lib { jwkToDer(text.at("input", "jwk"), str(input["format"])) })
         },
         // keys.generate_for → jwkGenerateForAlg(alg) (ADR 0018 §5), then `use_with` when present (ADR 0034 §6).
-        "keys.generate_for" to { input, expect, _, out ->
+        "keys.generate_for" to { input, expect, _, out, _ ->
             val jwk = lib { jwkGenerateForAlg(str(input["alg"])) }
             out["shape"] = generatedShape(jwk, GENERATED_MEMBERS)
             echoUseWith(jwk, expect, out)
         },
         // keys.generate_oct → jwkGenerateOct(len_bytes) (RFC 7518 §6.4.1; ADR 0030 §4).
-        "keys.generate_oct" to { input, expect, _, out ->
+        "keys.generate_oct" to { input, expect, _, out, _ ->
             val jwk = lib { jwkGenerateOct(count(input["len_bytes"], "len_bytes")) }
             out["shape"] = generatedShape(jwk, UNBOUND_MEMBERS)
             echoUseWith(jwk, expect, out)
         },
         // keys.generate_ec → jwkGenerateEc(crv) (RFC 7518 §6.2, RFC 8812 §3.1; ADR 0030 §4).
-        "keys.generate_ec" to { input, expect, _, out ->
+        "keys.generate_ec" to { input, expect, _, out, _ ->
             val jwk = lib { jwkGenerateEc(str(input["crv"])) }
             out["shape"] = generatedShape(jwk, UNBOUND_MEMBERS)
             echoUseWith(jwk, expect, out)
         },
         // keys.generate_okp → jwkGenerateOkp(crv) (RFC 8037 §2; ADR 0030 §4).
-        "keys.generate_okp" to { input, expect, _, out ->
+        "keys.generate_okp" to { input, expect, _, out, _ ->
             val jwk = lib { jwkGenerateOkp(str(input["crv"])) }
             out["shape"] = generatedShape(jwk, UNBOUND_MEMBERS)
             echoUseWith(jwk, expect, out)
         },
 
         // jwe.encrypt → jweEncryptCompact / jweEncryptJson(form) (RFC 7516 §5.1, §7).
-        "jwe.encrypt" to { input, expect, text, out -> jweEncrypt(input, expect, text, out) },
+        "jwe.encrypt" to { input, expect, text, out, keys -> jweEncrypt(input, expect, text, out, keys) },
         // jwe.decrypt → jweDecryptCompact (string) / jweDecryptJson (object, as its text); RFC 7516 §5.2.
-        "jwe.decrypt" to { input, _, text, out ->
+        "jwe.decrypt" to { input, _, text, out, keys ->
             val key = text.at("input", "key")
             val options = jweDecryptOptions(input)
             val jwe = input["jwe"]
-            val decrypted = lib {
-                if (jwe is String) jweDecryptCompact(jwe, key, options) else jweDecryptJson(text.at("input", "jwe"), key, options)
+            val decrypted = if (keys) {
+                key(key).use { k ->
+                    lib {
+                        if (jwe is String) jweDecryptCompactWithKey(jwe, k, options) else jweDecryptJsonWithKey(text.at("input", "jwe"), k, options)
+                    }
+                }
+            } else {
+                lib {
+                    if (jwe is String) jweDecryptCompact(jwe, key, options) else jweDecryptJson(text.at("input", "jwe"), key, options)
+                }
             }
             out["plaintext_b64u"] = base64urlEncode(decrypted.plaintext)
             out["recipient"] = decrypted.recipientIndex.toLong()
         },
 
         // jwt.validate → jwtVerify / jwtVerifyWithJwks, or jwtDecryptNested(WithJwks) with `decrypt` (RFC 7519 §7.2).
-        "jwt.validate" to { input, _, text, out ->
-            val verified = jwtValidate(input, listOf("input"), str(input["token"]), text)
+        "jwt.validate" to { input, _, text, out, keys ->
+            val verified = jwtValidate(input, listOf("input"), str(input["token"]), text, keys)
             out["claims"] = parseOutput(verified.claims, "the validated claims")
             out["alg"] = verified.alg
             // ADR 0029 §4: present exactly when a key set verified; 0 is an index, not "absent" (note 2).
             verified.keyIndex?.let { out["key_index"] = it.toLong() }
         },
         // jwt.issue → jwtSign, then jwtEncryptNested with `encrypt` (RFC 7519 §7.1; ADR 0027 §7-§8).
-        "jwt.issue" to { input, expect, text, out -> jwtIssue(input, expect, text, out) },
+        "jwt.issue" to { input, expect, text, out, keys -> jwtIssue(input, expect, text, out, keys) },
 
         // util.decode_protected_header → decodeProtectedHeaderUnverified(token) (ADR 0069 §1; RFC 7515
         // §7.1, RFC 7516 §7.1): `header` = the returned JSON text, parsed.
-        "util.decode_protected_header" to { input, _, _, out ->
+        "util.decode_protected_header" to { input, _, _, out, _ ->
             out["header"] = parseOutput(lib { decodeProtectedHeaderUnverified(str(input["token"])) }, "the decoded header")
         },
         // util.decode_jws → decodeJwsUnverified(jws) (ADR 0069 §1; RFC 7515 §7.1): `protected` =
         // protectedHeader parsed, `payload_b64u` = the payload.
-        "util.decode_jws" to { input, _, _, out ->
+        "util.decode_jws" to { input, _, _, out, _ ->
             val decoded = lib { decodeJwsUnverified(str(input["jws"])) }
             out["protected"] = parseOutput(decoded.protectedHeader, "the decoded protected header")
             out["payload_b64u"] = base64urlEncode(decoded.payload)
         },
         // util.decode_jwt → decodeJwtUnverified(token) (ADR 0069 §1; RFC 7519 §7.2): `header` and
         // `claims`, each parsed.
-        "util.decode_jwt" to { input, _, _, out ->
+        "util.decode_jwt" to { input, _, _, out, _ ->
             val decoded = lib { decodeJwtUnverified(str(input["token"])) }
             out["header"] = parseOutput(decoded.header, "the decoded header")
             out["claims"] = parseOutput(decoded.claims, "the decoded claims")
         },
     )
 
-    private fun jwsSign(input: Obj, expect: Obj, text: JsonText, out: Out) {
+    private fun jwsSign(input: Obj, expect: Obj, text: JsonText, out: Out, keys: Boolean) {
         val serialization = str(input["serialization"])
         val payload = decode(input["payload_b64u"], "payload_b64u")
         val detached = input["detached"] == true
@@ -307,7 +379,10 @@ internal object Operations {
         val signed = lib {
             when (serialization) {
                 // The header always goes as protectedB64u, never as protectedHeader.
-                "compact" -> jwsSignCompact(payload, first.key, JwsSignOptions(protectedB64u = first.protectedB64u, detached = detached))
+                "compact" -> {
+                    val options = JwsSignOptions(protectedB64u = first.protectedB64u, detached = detached)
+                    if (keys) key(first.key).use { jwsSignCompactWithKey(payload, it, options) } else jwsSignCompact(payload, first.key, options)
+                }
                 "flattened" -> jwsSignFlattened(payload, first, detached)
                 else -> jwsSignGeneral(payload, signers, detached)
             }
@@ -329,13 +404,17 @@ internal object Operations {
         val options = JwsVerifyOptions(allowedAlgs = strs(verifyWith["allowed_algs"]))
         if (detached) options.detachedPayload = payload
         val verified = check("round trip: the signed JWS does not verify with verify_with") {
-            if (serialization == "compact") jwsVerifyCompact(signed, key, options) else jwsVerifyJson(signed, key, options)
+            when {
+                keys -> Key.fromJwk(key).use { jwsVerifyCompactWithKey(signed, it, options) }
+                serialization == "compact" -> jwsVerifyCompact(signed, key, options)
+                else -> jwsVerifyJson(signed, key, options)
+            }
         }
         if (!verified.payload.contentEquals(payload)) throw HarnessError("round trip: the verified payload is not the signed one")
         out["verify_with"] = verifyWith
     }
 
-    private fun jweEncrypt(input: Obj, expect: Obj, text: JsonText, out: Out) {
+    private fun jweEncrypt(input: Obj, expect: Obj, text: JsonText, out: Out, keys: Boolean) {
         if (input.containsKey("rng_b64u") || input.containsKey("protected_b64u")) {
             throw HarnessError("a reproducible encryption (rng_b64u, protected_b64u) is not in the binding API (ADR 0005)")
         }
@@ -357,8 +436,27 @@ internal object Operations {
             if (input.containsKey("aad_b64u")) aad = decode(input["aad_b64u"], "aad_b64u")
             if (input["compress"] == true) compress = true
         }
-        val encrypted = lib {
-            if (serialization == "compact") jweEncryptCompact(plaintext, options) else jweEncryptJson(plaintext, options, serialization)
+        val encrypted = when {
+            // Key mode: the one recipient's key as a key object, its alg as an argument, and every
+            // other member of the options and of that recipient in JweEncryptWithKeyOptions (ADR 0075 §2).
+            keys -> {
+                val recipient = recipients.single()
+                val withKey = JweEncryptWithKeyOptions(
+                    enc = options.enc,
+                    protectedHeader = options.protectedHeader,
+                    sharedUnprotectedHeader = options.sharedUnprotectedHeader,
+                    aad = options.aad,
+                    compress = options.compress,
+                    header = recipient.header,
+                    apu = recipient.apu,
+                    apv = recipient.apv,
+                    p2c = recipient.p2c,
+                    p2sLen = recipient.p2sLen,
+                )
+                key(recipient.key).use { k -> lib { jweEncryptCompactWithKey(plaintext, k, recipient.alg, withKey) } }
+            }
+            serialization == "compact" -> lib { jweEncryptCompact(plaintext, options) }
+            else -> lib { jweEncryptJson(plaintext, options, serialization) }
         }
         val jwe: Any? = if (serialization == "compact") encrypted else parseOutput(encrypted, "the encrypted JSON JWE")
         val decryptWith = expect["decrypt_with"] as? Map<*, *>
@@ -376,13 +474,17 @@ internal object Operations {
         val key = text.at("expect", "decrypt_with", "key")
         val policy = JweDecryptOptions(allowedAlgs = strs(decryptWith["allowed_algs"]), allowedEnc = strs(decryptWith["allowed_enc"]))
         val decrypted = check("round trip: the encrypted JWE does not decrypt with decrypt_with") {
-            if (serialization == "compact") jweDecryptCompact(encrypted, key, policy) else jweDecryptJson(encrypted, key, policy)
+            when {
+                keys -> Key.fromJwk(key).use { jweDecryptCompactWithKey(encrypted, it, policy) }
+                serialization == "compact" -> jweDecryptCompact(encrypted, key, policy)
+                else -> jweDecryptJson(encrypted, key, policy)
+            }
         }
         if (!decrypted.plaintext.contentEquals(plaintext)) throw HarnessError("round trip: the decrypted plaintext is not the encrypted one")
         out["decrypt_with"] = decryptWith
     }
 
-    private fun jwtIssue(input: Obj, expect: Obj, text: JsonText, out: Out) {
+    private fun jwtIssue(input: Obj, expect: Obj, text: JsonText, out: Out, keys: Boolean) {
         // Exactly the calls of the mapping table, in order, none of the runner's own (no jwkParse
         // pre-check): jwtSign (which imports `key`, then parses `claims`), then jwtEncryptNested.
         val key = text.at("input", "key")
@@ -396,7 +498,8 @@ internal object Operations {
             val typ = input["typ"]
             if (typ == null) options.omitTyp = true else options.typ = str(typ)
         }
-        var token = lib { jwtSign(claims, key, options) }
+        // Key mode: jwtSignWithKey; the nested encryption keeps JWK text (conformance/README.md "Key mode").
+        var token = if (keys) key(key).use { k -> lib { jwtSignWithKey(claims, k, options) } } else lib { jwtSign(claims, key, options) }
         var parts = 3
         if (encrypt != null && encryptKey != null) {
             val signed = token
@@ -409,7 +512,7 @@ internal object Operations {
         if (validate is Map<*, *>) {
             // Round trip (Rust `check_jwt_issue_round_trip`): validates, with the issued alg and claims (note 10).
             val verified = try {
-                jwtValidate(obj(validate), listOf("input", "validate"), token, text)
+                jwtValidate(obj(validate), listOf("input", "validate"), token, text, keys)
             } catch (e: LibraryError) {
                 throw HarnessError("round trip: the issued token does not validate with `validate` (${e.code})")
             }
@@ -426,11 +529,12 @@ internal object Operations {
      * (Rust `jwt_validation` + `jwt_verify`): the four forms are chosen by `decrypt` and by `key`
      * vs `jwks` (ADR 0030 §4). A nested JWT's result is its inner JWT.
      */
-    private fun jwtValidate(source: Obj, base: List<Any>, token: String, text: JsonText): JwtVerified {
+    private fun jwtValidate(source: Obj, base: List<Any>, token: String, text: JsonText, keyMode: Boolean): JwtVerified {
         val options = jwtVerifyOptions(source)
         val decrypt = source["decrypt"] as? Map<*, *>
         val jwks = text.opt(*(base + "jwks").toTypedArray())
         val keys = jwks ?: text.at(*(base + "key").toTypedArray())
+        if (keyMode) return jwtValidateWithKeys(decrypt, base, token, text, jwks, keys, options)
         if (decrypt != null) {
             val decryptKey = text.at(*(base + listOf("decrypt", "key")).toTypedArray())
             val decryptOptions = jweDecryptOptions(obj(decrypt))
@@ -444,6 +548,43 @@ internal object Operations {
         }
         return lib { if (jwks == null) jwtVerify(token, keys, options) else jwtVerifyWithJwks(token, keys, options) }
     }
+
+    /**
+     * The key mode of [jwtValidate] (conformance/README.md "Key mode"): the decrypt key first, then
+     * the verify key or set, as key objects, each refusal the outcome; the `…WithKey` and
+     * `…WithKeySet` twins of the four forms.
+     */
+    private fun jwtValidateWithKeys(
+        decrypt: Map<*, *>?,
+        base: List<Any>,
+        token: String,
+        text: JsonText,
+        jwks: String?,
+        keys: String,
+        options: JwtVerifyOptions,
+    ): JwtVerified {
+        if (decrypt != null) {
+            val decryptOptions = jweDecryptOptions(obj(decrypt))
+            return key(text.at(*(base + listOf("decrypt", "key")).toTypedArray())).use { decryptKey ->
+                if (jwks == null) {
+                    key(keys).use { k -> lib { jwtDecryptNestedWithKey(token, decryptKey, decryptOptions, k, options) } }
+                } else {
+                    keySet(keys).use { set -> lib { jwtDecryptNestedWithKeySet(token, decryptKey, decryptOptions, set, options) } }
+                }
+            }.inner
+        }
+        return if (jwks == null) {
+            key(keys).use { k -> lib { jwtVerifyWithKey(token, k, options) } }
+        } else {
+            keySet(keys).use { set -> lib { jwtVerifyWithKeySet(token, set, options) } }
+        }
+    }
+
+    /** A key object from JWK text, as the key mode builds it (unbound, ADR 0075 §1): a refusal is the outcome. */
+    private fun key(jwk: String): Key = lib { Key.fromJwk(jwk) }
+
+    /** A key set object from JWK Set text (ADR 0075 §1): a refusal is the outcome. */
+    private fun keySet(jwks: String): KeySet = lib { KeySet.fromJwks(jwks) }
 
     /** The decrypt options of `jwe.decrypt` and of a nested JWT's `decrypt` (Rust `jwe_policy`). */
     private fun jweDecryptOptions(source: Obj): JweDecryptOptions =

@@ -1,5 +1,6 @@
 package dev.polyjose
 
+import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.polyjose.mldsa.MlDsaChecks
 import org.junit.Assert.fail
@@ -15,7 +16,9 @@ class MlDsaInstrumentedTest {
     fun everyMlDsaCheckPasses() {
         val assets = InstrumentationRegistry.getInstrumentation().context.assets
         val read = { path: String -> assets.open("conformance/vectors/$path").use { String(it.readBytes(), Charsets.UTF_8) } }
-        val failures = MlDsaChecks.all(read).mapNotNull { (name, check) ->
+        // Logged under the tag scripts/run-instrumented.sh prints after the run, so its output shows
+        // the 512 KiB thread.
+        val failures = MlDsaChecks.all(read) { Log.i("polyjose-t04", it) }.mapNotNull { (name, check) ->
             try {
                 check()
                 null

@@ -9,6 +9,10 @@ import XCTest
 /// - and to standard output as one line, prefixed `POLYJOSE-CONFORMANCE-RESULTS `, which the
 ///   simulator driver extracts (feature 0009 T03), since a simulator has no checkout to write to.
 ///
+/// Each passing vector with a key-object form also runs with key objects, and must give the same
+/// outcome (conformance/README.md "Key mode"); that run is compared here, prints
+/// `key mode: <N> vectors, all equal`, and adds nothing to the document.
+///
 /// The vectors are the test bundle's copy (`Bundle.module`, Resources/vectors), and
 /// `vectors_digest` is computed over those bundled bytes, the very bytes parsed (ADR 0060 §2), so
 /// parity proves the bundle matches the checkout. An empty corpus fails and writes nothing (ADR
@@ -68,6 +72,21 @@ final class ConformanceTests: XCTestCase {
             "conformance (\(Self.runnerName ?? "swift")): \(results.count - failed.count - skipped) passed, "
                 + "\(failed.count) failed, \(skipped) skipped of \(results.count); vectors_digest \(digest)")
         for failure in failed { XCTFail("FAIL \(failure.reason ?? failure.id)") }
+
+        // The key mode (conformance/README.md "Key mode"; ADR 0075 §2): every passing vector with
+        // a key-object form gives the same outcome through key objects. Not in the document.
+        var keyModeEqual = 0
+        for result in results {
+            switch result.keyMode {
+            case .equal?: keyModeEqual += 1
+            case .differs(let message)?: XCTFail("KEY MODE \(result.id): \(message)")
+            case nil: break
+            }
+        }
+        XCTAssertGreaterThan(keyModeEqual, 0, "key mode: no vector has a key-object form")
+        if !results.contains(where: { if case .differs? = $0.keyMode { return true } else { return false } }) {
+            print("conformance (\(Self.runnerName ?? "swift")): key mode: \(keyModeEqual) vectors, all equal")
+        }
     }
 
     /// Every expected error code of a vector is one of the binding's `errorCodes()` (ADR 0030 §5).

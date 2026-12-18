@@ -73,6 +73,38 @@ const SECRET_INPUTS: &[(&str, &[&str])] = &[
     ("jwt_sign_with_platform_key", &["claims"]),
     ("jwt_decrypt_nested_with_platform_key", &["key"]),
     ("jwt_decrypt_nested_with_platform_key_and_jwks", &["jwks"]),
+    // key objects (ADR 0075 §2): the key was parsed once, its secret never crosses again, so a
+    // `Key` or `KeySet` argument is not a secret input; it is taken from its handle with `get()`
+    ("jws_sign_compact_with_key", &["payload"]),
+    ("jws_verify_compact_with_key", &["options"]),
+    ("jws_verify_json_with_key", &["options"]),
+    ("jwe_encrypt_compact_with_key", &["plaintext", "options"]),
+    ("jwe_decrypt_compact_with_key", &[]),
+    ("jwe_decrypt_json_with_key", &[]),
+    ("jwt_sign_with_key", &["claims"]),
+    ("jwt_verify_with_key", &[]),
+    ("jwt_verify_with_key_set", &[]),
+    ("jwt_decrypt_nested_with_key", &[]),
+    ("jwt_decrypt_nested_with_key_set", &[]),
+];
+
+/// The key-object arguments of the `…_with_key` exports, each of which must be taken from its
+/// handle with `get()` (the release check, ADR 0076 §3) by a leading conversion.
+const KEY_OBJECT_INPUTS: &[(&str, &[&str])] = &[
+    ("jws_sign_compact_with_key", &["key"]),
+    ("jws_verify_compact_with_key", &["key"]),
+    ("jws_verify_json_with_key", &["key"]),
+    ("jwe_encrypt_compact_with_key", &["key"]),
+    ("jwe_decrypt_compact_with_key", &["key"]),
+    ("jwe_decrypt_json_with_key", &["key"]),
+    ("jwt_sign_with_key", &["key"]),
+    ("jwt_verify_with_key", &["key"]),
+    ("jwt_verify_with_key_set", &["key_set"]),
+    ("jwt_decrypt_nested_with_key", &["decrypt_key", "key"]),
+    (
+        "jwt_decrypt_nested_with_key_set",
+        &["decrypt_key", "key_set"],
+    ),
 ];
 
 /// One exported function: its source file, parameter names and body.
@@ -126,7 +158,8 @@ fn squash(text: &str) -> String {
 
 /// The argument a leading statement converts, if it is one of the allowed conversions: a move
 /// into `Zeroizing`, a `From` conversion into a surface record, the element-wise conversion of
-/// a list of records, or the wrapping of a host platform key as the surface trait (ADR 0071 §5).
+/// a list of records, the wrapping of a host platform key as the surface trait (ADR 0071 §5), or
+/// taking a key object's key from its handle (`key.get()?`, ADR 0076 §3).
 fn converted_argument(statement: &str) -> Option<String> {
     let s = squash(statement);
     let rest = s.strip_prefix("let")?;
@@ -136,6 +169,7 @@ fn converted_argument(statement: &str) -> Option<String> {
         format!("Zeroizing::new({name})"),
         format!("{name}.into_iter().map(Into::into).collect()"),
         format!("HostKey({name})"),
+        format!("{name}.get()?"),
     ];
     let is_from = rhs.starts_with("surface::") && rhs.ends_with(&format!("::from({name})"));
     (allowed.contains(&rhs.to_owned()) || is_from).then_some(name)
@@ -219,6 +253,37 @@ fn every_secret_input_is_wrapped_by_a_leading_conversion() {
 }
 
 #[test]
+fn every_key_object_is_taken_from_its_handle_by_a_leading_conversion() {
+    let exports = exports();
+    let with_key: Vec<&str> = exports
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.contains("_with_key"))
+        .collect();
+    let mut listed: Vec<&str> = KEY_OBJECT_INPUTS.iter().map(|(name, _)| *name).collect();
+    listed.sort_unstable();
+    assert_eq!(with_key, listed);
+    for (name, objects) in KEY_OBJECT_INPUTS {
+        let export = &exports[*name];
+        let taken: Vec<String> = export
+            .body
+            .split(';')
+            .map(str::trim)
+            .take_while(|s| s.starts_with("let "))
+            .filter(|s| squash(s).ends_with(".get()?"))
+            .filter_map(converted_argument)
+            .collect();
+        for object in *objects {
+            assert!(
+                taken.iter().any(|t| t == object),
+                "{}.rs {name}: key object {object} is not taken from its handle with get()",
+                export.file
+            );
+        }
+    }
+}
+
+#[test]
 fn the_scan_rejects_a_body_that_does_more_than_convert() {
     // The scan's own negative cases: anything but a conversion of an argument is refused.
     for statement in [
@@ -228,6 +293,8 @@ fn the_scan_rejects_a_body_that_does_more_than_convert() {
         "let n = 3",
         "let alg = String::from(\"HS256\")",
         "let key = HostKey(other)",
+        "let key = other.get()?",
+        "let key = key.get().unwrap()",
     ] {
         assert_eq!(converted_argument(statement), None, "{statement} accepted");
     }
@@ -245,6 +312,10 @@ fn the_scan_rejects_a_body_that_does_more_than_convert() {
     assert_eq!(
         converted_argument("let key = HostKey(key)").as_deref(),
         Some("key")
+    );
+    assert_eq!(
+        converted_argument("let key_set = key_set.get()?").as_deref(),
+        Some("key_set")
     );
 }
 
