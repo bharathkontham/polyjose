@@ -8,7 +8,8 @@
  *
  * - **No input in errors** (ADR 0030 §5: error messages never carry input or key material): a
  *   failing call with secret material (a private JWK's `d`/`k`, a payload) rejects with a
- *   `PolyjoseError` whose `message`, `String(err)` and `stack` hold none of it.
+ *   `PolyjoseError` whose `message`, `String(err)`, `stack` and `JSON.stringify(err)` hold none of
+ *   it, an AKP `priv` (RFC 9964 §4) included.
  * - **Missing allow-lists** (RFC 8725 §3.1, §3.2; ADR 0031 §1: a missing allow-list becomes
  *   `[]`): a verify or decrypt whose options lack `allowedAlgs` (or `allowedEnc`) is
  *   `AlgorithmNotAllowed`, as are `[]` and `["none"]`. The vectors can't express a missing
@@ -18,6 +19,7 @@
  *   `ready()`, ADR 0031 §3) the call starts before the WebAssembly module is instantiated.
  */
 import type { PolyjoseApi } from "../js/src/api.js";
+import { mlDsaChecks } from "./ml-dsa-checks.js";
 import type { ProbeCheck, ProbeReport } from "./results.js";
 
 /** Valid base64url, so it gets past the decoder and into key and payload handling. */
@@ -25,6 +27,8 @@ export const MARKER = "polyjoseSecretMarker7f3a";
 /** Not base64url ('!'), so the decoder itself rejects it. */
 export const BAD_MARKER = "polyjose!Secret!Marker!7f3a";
 const MARKERS = [MARKER, BAD_MARKER];
+/** 43 base64url characters, so 32 octets (an ML-DSA seed, RFC 9964 §4), that hold {@link MARKER}. */
+const MARKER_SEED = `${MARKER}polyjoseSecretMarkA`;
 
 /** RFC 7515 Appendix A.1's HMAC key: no API call is needed to make it, so a cold check stays cold. */
 const RFC7515_A1_KEY = {
@@ -47,12 +51,12 @@ async function rejectsClean(api: PolyjoseApi, codes: readonly string[], what: st
       return { what, ok: false, detail: `not a PolyjoseError: ${describe(e)}` };
     }
     if (!codes.includes(e.code)) return { what, ok: false, detail: `code ${e.code} is not in errorCodes()` };
-    for (const text of [e.message, String(e), e.stack ?? ""]) {
+    for (const text of [e.message, String(e), e.stack ?? "", JSON.stringify(e)]) {
       for (const marker of MARKERS) {
         if (text.includes(marker)) return { what, ok: false, detail: `the error text holds the input marker: ${text}` };
       }
     }
-    return { what, ok: true, detail: `PolyjoseError code=${e.code}, no marker in message, String() or stack` };
+    return { what, ok: true, detail: `PolyjoseError code=${e.code}, no marker in message, String(), stack or JSON.stringify` };
   }
   return { what, ok: false, detail: "resolved; expected a rejection" };
 }
@@ -93,6 +97,20 @@ export async function noInputInErrors(api: PolyjoseApi): Promise<ProbeCheck[]> {
           allowedAlgs: ["dir"],
           allowedEnc: ["A256GCM"],
         }),
+      ),
+    );
+  }
+
+  // An AKP private key (RFC 9964 §4) whose `priv` holds the marker: 18 octets (InvalidKey), not
+  // base64url, and 32 octets that don't derive the key's `pub` (InvalidKey after the seed is
+  // expanded, ADR 0078 §2), imported and used to sign.
+  const akp = await api.jwkGenerateForAlg("ML-DSA-44");
+  for (const priv of [MARKER, BAD_MARKER, MARKER_SEED]) {
+    const which = priv === MARKER ? "marker" : priv === BAD_MARKER ? "bad marker" : "32-octet marker";
+    checks.push(await rejectsClean(api, codes, `jwkParse AKP priv=${which}`, () => api.jwkParse({ ...akp, priv })));
+    checks.push(
+      await rejectsClean(api, codes, `jwsSignCompact with an AKP priv=${which}`, () =>
+        api.jwsSignCompact(enc.encode(MARKER), { ...akp, priv }, { protectedHeader: { alg: "ML-DSA-44" } }),
       ),
     );
   }
@@ -152,7 +170,7 @@ export const COLD_COPY = "mutating the payload after the first jwsSignCompact st
 export const WARM_COPY = "mutating the payload after jwsSignCompact starts doesn't change what is signed (warm)";
 
 /**
- * Every check above, for the Chrome page and the worker. `cold` says whether this is the
+ * Every check above, then the ML-DSA checks of `ml-dsa-checks.ts`, for the Chrome page and the worker. `cold` says whether this is the
  * runtime's first API call (the caller knows; the facade does not expose it): the input-copy check
  * then runs first, before anything else instantiates the module. A caller that is not cold gets
  * a failing cold check, so a reordering can't silently turn the cold case warm.
@@ -163,6 +181,7 @@ export async function securityReport(api: PolyjoseApi, cold: boolean): Promise<P
   checks.push(...(await noInputInErrors(api)));
   checks.push(...(await missingAllowLists(api)));
   checks.push(await payloadCopy(api, WARM_COPY));
+  checks.push(...(await mlDsaChecks(api)));
   return { ok: checks.every((c) => c.ok), checks };
 }
 

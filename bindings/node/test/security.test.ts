@@ -20,6 +20,7 @@ import {
   jweEncryptCompact,
   jwkFromDer,
   jwkGenerateEc,
+  jwkGenerateForAlg,
   jwkGenerateOct,
   jwkParse,
   jwkThumbprint,
@@ -71,8 +72,9 @@ function vectorInput(name: string): Record<string, unknown> {
 
 /**
  * `call` returns a Promise that rejects with a PolyjoseError of `code` (ADR 0030 §5, ADR 0031 §1),
- * and none of `secrets` appears in the error's message, `String(err)`, `err.stack` or its
- * `util.inspect` form, which also shows its own properties (ADR 0030 §5, "No input in errors").
+ * and none of `secrets` appears in the error's message, `String(err)`, `err.stack`, its
+ * `util.inspect` form, which also shows its own properties, or `JSON.stringify(err)` (ADR 0030 §5,
+ * "No input in errors").
  * The assertion messages name the view, never the text, so a failure prints no secret.
  */
 async function rejectsWithoutSecrets(
@@ -98,6 +100,7 @@ async function rejectsWithoutSecrets(
     "String(err)": String(caught),
     "err.stack": stack,
     "util.inspect(err)": util.inspect(caught),
+    "JSON.stringify(err)": JSON.stringify(caught),
   };
   for (const [view, text] of Object.entries(views)) {
     secrets.forEach((secret, i) => {
@@ -222,6 +225,37 @@ test("a failing call of every family keeps the secrets that hold a marker out of
     "DecryptionFailed",
     secrets,
   );
+});
+
+test("an AKP private key whose priv holds a marker keeps it out of every error (RFC 9964 §4, ADR 0078 §6)", async () => {
+  // `priv` forms that all hold MARKER_32's base64url: 32 octets that don't derive the key's `pub`
+  // (InvalidKey after the seed is expanded, ADR 0078 §2), 33 octets (InvalidKey) and not base64url.
+  const seed = await base64urlEncode(ascii(MARKER_32));
+  const longer = await base64urlEncode(ascii(`${MARKER_32}!`));
+  const key = await jwkGenerateForAlg("ML-DSA-65");
+  const payload = ascii(`payload holding ${MARKER_32}`);
+  const secrets = [MARKER_32, seed, longer.slice(0, 40)];
+  const cases: [string, (typeof ERROR_CODES)[number]][] = [
+    [seed, "InvalidKey"],
+    [longer, "InvalidKey"],
+    [`${seed}!`, "InvalidBase64"],
+  ];
+  for (const [priv, code] of cases) {
+    const bad = { ...key, priv };
+    secrets.push(JSON.stringify(bad));
+    await rejectsWithoutSecrets(`jwkParse AKP (${code})`, () => jwkParse(bad), code, secrets);
+    await rejectsWithoutSecrets(`jwkToPublic AKP (${code})`, () => jwkToPublic(bad), code, secrets);
+    await rejectsWithoutSecrets(`jwkThumbprint AKP (${code})`, () => jwkThumbprint(bad), code, secrets);
+    await rejectsWithoutSecrets(
+      `jwsSignCompact AKP (${code})`,
+      () => jwsSignCompact(payload, bad, { protectedHeader: { alg: "ML-DSA-65" } }),
+      code,
+      secrets,
+    );
+    await rejectsWithoutSecrets(`jwtSign AKP (${code})`, () => jwtSign({ sub: MARKER_32 }, bad, { alg: "ML-DSA-65" }), code, secrets);
+    // A set skips the member it can't import (ADR 0054 §3), so selecting it is no match.
+    await rejectsWithoutSecrets("jwksSelect skipped AKP member", () => jwksSelect({ keys: [{ ...bad, kid: "a" }] }, { kid: "a" }), "NoMatchingKey", secrets);
+  }
 });
 
 test("a failing unverified decode keeps a JWS payload that holds a marker out of the error (ADR 0069 §5)", async () => {

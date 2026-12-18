@@ -82,12 +82,19 @@ type Outcome = { ok: true; out: Out } | { ok: false; error: string };
 
 type Members = Readonly<Record<string, readonly string[]>>;
 
-/** The members a generated private key has (RFC 7518 §6.2.1-§6.2.2, RFC 8037 §2, RFC 7518 §6.4.1), plus `alg`. */
+/**
+ * The members a generated private key has (RFC 7518 §6.2.1-§6.2.2, RFC 8037 §2, RFC 7518 §6.4.1), plus `alg`;
+ * for AKP, `kty`, `alg`, `pub` and `priv` (RFC 9964 §3-§4).
+ */
 const GENERATED_MEMBERS: Members = {
   EC: ["alg", "crv", "d", "kty", "x", "y"],
   OKP: ["alg", "crv", "d", "kty", "x"],
   oct: ["alg", "k", "kty"],
+  AKP: ["alg", "kty", "priv", "pub"],
 };
+
+/** The octet length of an AKP key's `pub` per `alg` (FIPS 204 Table 2; RFC 9964 §3). Its `priv`, the seed, has 32 (RFC 9964 §4). */
+const AKP_PUB_OCTETS: Readonly<Record<string, number>> = { "ML-DSA-44": 1312, "ML-DSA-65": 1952, "ML-DSA-87": 2592 };
 
 /** {@link GENERATED_MEMBERS} of a key bound to no algorithm (`jwkGenerateOct`, `Ec`, `Okp`): no `alg`. */
 const UNBOUND_MEMBERS: Members = {
@@ -680,19 +687,31 @@ function imported(jwk: JsonObject): JsonObject {
 /** Rust `generated_shape`: private, exactly the RFC members of `members`, imports back unchanged; then the shape. */
 async function generatedShape(api: PolyjoseApi, jwk: JsonObject, members: Members): Promise<Out> {
   const kty = typeof jwk["kty"] === "string" ? jwk["kty"] : "";
-  const isPrivate = kty === "oct" || Object.hasOwn(jwk, "d");
+  // RFC 7518 §6.4.1 (`oct` is always secret), §6.2.2.1 and RFC 8037 §2 (`d`), RFC 9964 §4 (`priv`).
+  const isPrivate = kty === "oct" || Object.hasOwn(jwk, kty === "AKP" ? "priv" : "d");
   if (!isPrivate) throw new HarnessError("generate_for returned a public key");
   const names = Object.keys(jwk).sort();
   const expected = Object.hasOwn(members, kty) ? members[kty] : undefined;
   if (expected === undefined || !jsonEqual(names, [...expected])) {
     throw new HarnessError(`generate_for returned a JWK with members ${JSON.stringify(names)}`);
   }
+  if (kty === "AKP") await checkAkpLengths(api, jwk);
   const again = await check(api, "the generated JWK does not import", () => api.jwkParse(JSON.stringify(jwk)));
   if (!jsonEqual(again, jwk)) throw new HarnessError("the generated JWK imports as a different key");
   const shape = rec<Out>({});
   for (const name of ["kty", "crv", "alg"]) if (Object.hasOwn(jwk, name)) shape[name] = jwk[name];
   if (typeof jwk["k"] === "string") shape["k_octets"] = (await decode(api, jwk["k"], "the generated k")).length;
   return shape;
+}
+
+/** Rust `check_akp_lengths`: what a shape can't say of a generated AKP key, its `pub` and `priv` lengths (README `keys.generate_for`). */
+async function checkAkpLengths(api: PolyjoseApi, jwk: JsonObject): Promise<void> {
+  const alg = jwk["alg"];
+  const pubOctets = typeof alg === "string" && Object.hasOwn(AKP_PUB_OCTETS, alg) ? AKP_PUB_OCTETS[alg] : undefined;
+  if (pubOctets === undefined) throw new HarnessError("generated an AKP key with an unexpected alg");
+  const pub = await decode(api, str(jwk["pub"]), "the generated pub");
+  const priv = await decode(api, str(jwk["priv"]), "the generated priv");
+  if (pub.length !== pubOctets || priv.length !== 32) throw new HarnessError("generated an AKP key with a wrong pub or priv length");
 }
 
 /** Runs the expectation's `use_with` round trip on `jwk`, if it has one, and echoes it back as an output, as `verify_with` is. */

@@ -74,14 +74,32 @@ const MARKER: &str = "POLYJOSE-CONFORMANCE-RESULTS ";
 const DEFLATE: &str = "deflate";
 
 /// The members a generated private key has (RFC 7518 §6.2.1–§6.2.2, RFC 8037 §2,
-/// RFC 7518 §6.4.1), plus `alg` (RFC 7517 §4.4), sorted.
+/// RFC 7518 §6.4.1), plus `alg` (RFC 7517 §4.4); for AKP, `kty`, `alg`, `pub` and `priv`
+/// (RFC 9964 §3–§4). Sorted.
 fn generated_members(kty: &str) -> Option<&'static [&'static str]> {
     match kty {
         "EC" => Some(&["alg", "crv", "d", "kty", "x", "y"]),
         "OKP" => Some(&["alg", "crv", "d", "kty", "x"]),
         "oct" => Some(&["alg", "k", "kty"]),
+        "AKP" => Some(&["alg", "kty", "priv", "pub"]),
         _ => None,
     }
+}
+
+/// What a shape can't say of a generated AKP key (README `keys.generate_for`): `pub` has the
+/// length of its `alg`'s parameter set (FIPS 204 Table 2; RFC 9964 §3), and `priv`, the seed,
+/// 32 octets (RFC 9964 §4). The Rust runner's `check_akp_lengths`.
+fn check_akp_lengths(jwk: &JsValue) -> Step<()> {
+    let pub_len = match get(jwk, "alg").and_then(|a| a.as_string()).as_deref() {
+        Some("ML-DSA-44") => 1312,
+        Some("ML-DSA-65") => 1952,
+        Some("ML-DSA-87") => 2592,
+        _ => return harness("generated an AKP key with an unexpected alg"),
+    };
+    if decode_member(jwk, "pub")?.len() != pub_len || decode_member(jwk, "priv")?.len() != 32 {
+        return harness("generated an AKP key with a wrong pub or priv length");
+    }
+    Ok(())
 }
 
 /// [`generated_members`] of a key bound to no algorithm (`jwkGenerateOct`, `jwkGenerateEc`,
@@ -1239,7 +1257,14 @@ fn generated_shape(
     let kty = get(&jwk, "kty")
         .and_then(|k| k.as_string())
         .unwrap_or_default();
-    if kty != "oct" && !has(&jwk, "d") {
+    // RFC 7518 §6.4.1 (`oct` is always secret), §6.2.2.1 and RFC 8037 §2 (`d`), RFC 9964 §4
+    // (`priv`).
+    let private = match kty.as_str() {
+        "oct" => true,
+        "AKP" => has(&jwk, "priv"),
+        _ => has(&jwk, "d"),
+    };
+    if !private {
         return harness("generate_for returned a public key");
     }
     let mut names = member_names(&jwk);
@@ -1249,6 +1274,9 @@ fn generated_shape(
         return harness(format!(
             "generate_for returned a JWK with members {names:?}"
         ));
+    }
+    if kty == "AKP" {
+        check_akp_lengths(&jwk)?;
     }
     let again = checked(
         "the generated JWK does not import",
