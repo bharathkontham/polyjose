@@ -108,6 +108,20 @@ fiat-crypto
 rsa
 crypto-primes
 
+# group: ml-dsa
+# ML-DSA-44/65/87 (FIPS 204) for JWS (RFC 9964 §5) and AKP keys (RFC 9964 §3-§4), ADR 0077: the
+# RustCrypto ml-dsa crate with only `alloc`, `zeroize` and `rand_core` (no `getrandom`, no `pkcs8`),
+# and its own tree (ADR 0016 §1). ml-dsa is the FIPS 204 algorithms; module-lattice the module-lattice
+# arithmetic under it (polynomials, vectors and the NTT); shake SHAKE128 and SHAKE256 (FIPS 202),
+# which FIPS 204 uses for every expansion and hash; keccak the Keccak-f[1600] permutation under them;
+# sponge-cursor the sponge's input and output buffer. The rest of its tree (signature, hybrid-array,
+# crypto-common, digest, ctutils, rand_core, zeroize) is listed above, at the same versions.
+ml-dsa
+module-lattice
+shake
+keccak
+sponge-cursor
+
 # group: dalek-proc-macro
 # Guarded (ADR 0025, kept by ADR 0042 §1): curve25519-dalek's code generator for its SIMD backends,
 # a proc-macro that runs at compile time on x86_64 targets and links nothing into the artifact.
