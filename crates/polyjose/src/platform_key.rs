@@ -399,7 +399,7 @@ impl PublicView {
             KeyMaterial::Okp(_) => return Err(Error::UnsupportedAlgorithm),
             KeyMaterial::Ec(ec) => DecryptKind::Ec(ec.crv()),
             KeyMaterial::Rsa(_) => DecryptKind::Rsa,
-            KeyMaterial::Oct(_) => return Err(Error::KeyAlgorithmMismatch),
+            KeyMaterial::Oct(_) | KeyMaterial::Akp(_) => return Err(Error::KeyAlgorithmMismatch),
         };
         let jwk_alg_ok = self
             .jwk

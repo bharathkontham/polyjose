@@ -655,13 +655,14 @@ const KEYS_GENERATE_FOR_INPUT: Shape = Shape {
     rules: &[],
 };
 /// What a generated key is, without its random material: `kty`, `crv`
-/// (EC and OKP), the `alg` it is bound to (RFC 7517 §4.4) and the length
-/// of `k` in octets (`oct`). Compared as a JSON value, so a member the
-/// generated key has and the vector omits fails too.
+/// (EC and OKP), the `alg` it is bound to (RFC 7517 §4.4; for AKP it also
+/// names the parameter set, RFC 9964 §3) and the length of `k` in octets
+/// (`oct`). Compared as a JSON value, so a member the generated key has and
+/// the vector omits fails too.
 const KEYS_GENERATED_SHAPE: Shape = Shape {
     def: "keys_generated_shape",
     members: &[
-        req("kty", Kind::Enum(&["EC", "OKP", "oct"])),
+        req("kty", Kind::Enum(&["EC", "OKP", "oct", "AKP"])),
         opt("crv", Kind::String),
         req("alg", Kind::String),
         opt("k_octets", Kind::Count),
@@ -2224,14 +2225,39 @@ fn jose_alg(name: &str) -> JoseAlg {
 
 /// The members a generated private key has: those RFC 7518 §6.2.1–§6.2.2
 /// (EC), RFC 8037 §2 (OKP) or RFC 7518 §6.4.1 (oct) define, plus the `alg`
-/// it is bound to (RFC 7517 §4.4). Sorted.
+/// it is bound to (RFC 7517 §4.4); for AKP, `kty`, `alg`, `pub` and `priv`
+/// (RFC 9964 §3–§4). Sorted.
 fn generated_members(kty: &str) -> Option<&'static [&'static str]> {
     match kty {
         "EC" => Some(&["alg", "crv", "d", "kty", "x", "y"]),
         "OKP" => Some(&["alg", "crv", "d", "kty", "x"]),
         "oct" => Some(&["alg", "k", "kty"]),
+        "AKP" => Some(&["alg", "kty", "priv", "pub"]),
         _ => None,
     }
+}
+
+/// The octet lengths of an AKP key's `pub` for its `alg` (FIPS 204 Table 2;
+/// RFC 9964 §3) and of its `priv`, the seed (RFC 9964 §4), which a shape
+/// cannot say.
+fn check_akp_lengths(jwk: &Object) -> Result<(), String> {
+    let octets = |name: &str| {
+        jwk.get(name)
+            .and_then(Value::as_str)
+            .map(|v| b64url_decode(v).map(|b| b.len()))
+            .transpose()
+            .map_err(|e| format!("generated {name}: {}", e.code()))
+    };
+    let pub_len = match jwk.get("alg").and_then(Value::as_str) {
+        Some("ML-DSA-44") => 1312,
+        Some("ML-DSA-65") => 1952,
+        Some("ML-DSA-87") => 2592,
+        _ => return Err("generated an AKP key with an unexpected alg".to_owned()),
+    };
+    if octets("pub")? != Some(pub_len) || octets("priv")? != Some(32) {
+        return Err("generated an AKP key with a wrong pub or priv length".to_owned());
+    }
+    Ok(())
 }
 
 /// [`generated_members`] for a key bound to no algorithm (`keys::generate`):
@@ -2272,6 +2298,9 @@ fn shape_of(
                 "generate_for returned a JWK with members {names:?}"
             ));
         }
+    }
+    if kty == "AKP" {
+        check_akp_lengths(&jwk)?;
     }
     let again = Jwk::from_object(&jwk)
         .map_err(|e| format!("the generated JWK does not import ({})", e.code()))?;

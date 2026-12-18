@@ -3,7 +3,8 @@
 //!
 //! # The family contract
 //!
-//! Each family module (`hmac`, `rsa`, `ecdsa`, `eddsa`) provides exactly:
+//! Each family module (`hmac`, `rsa`, `ecdsa`, `eddsa`, `mldsa`) provides
+//! exactly:
 //!
 //! ```text
 //! pub(crate) fn sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<Vec<u8>>;
@@ -28,8 +29,9 @@
 //!   ([`Error::InvalidSignature`]).
 //! - **Errors.** `verify` returns only [`Error::InvalidSignature`] or
 //!   [`Error::InvalidKey`]. `sign` returns only [`Error::InvalidKey`] or,
-//!   for ECDSA and RSA (whose blinding and PSS salt need randomness,
-//!   ADR 0005, ADR 0067 §2), [`Error::RandomnessUnavailable`]. No error
+//!   for ECDSA, RSA and ML-DSA (whose blinding, PSS salt and hedged `rnd`
+//!   need randomness, ADR 0005, ADR 0067 §2, ADR 0078 §5),
+//!   [`Error::RandomnessUnavailable`]. No error
 //!   carries key material or input (ADR 0007).
 //!
 //! # The test seam
@@ -45,7 +47,7 @@ use crate::error::{Error, Result};
 use crate::jwa::SigningAlg;
 use crate::jwk::{Jwk, KeyAlg, KeyMaterial, KeyOp, RSA_MODULUS_BITS};
 
-use super::{ecdsa, eddsa, hmac, rsa};
+use super::{ecdsa, eddsa, hmac, mldsa, rsa};
 
 /// A family `sign` function (see the module docs for the contract).
 pub(crate) type SignFn = fn(&SigningAlg, &Jwk, &[u8]) -> Result<Vec<u8>>;
@@ -72,7 +74,7 @@ pub(crate) const FAMILIES: Families = Families {
 };
 
 /// The JWS algorithm families (RFC 7518 §3.1, RFC 8037 §3.1,
-/// RFC 8812 §3.2, RFC 9864 §2.2).
+/// RFC 8812 §3.2, RFC 9864 §2.2, RFC 9964 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
     /// HS256, HS384, HS512 (RFC 7518 §3.2).
@@ -83,6 +85,8 @@ pub(crate) enum Family {
     Ecdsa,
     /// EdDSA (RFC 8037 §3.1) and Ed25519 (RFC 9864 §2.2), Ed25519 keys only.
     EdDsa,
+    /// ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9964 §5), AKP keys only.
+    MlDsa,
 }
 
 /// The family of `alg`, or `None` for `none` (RFC 7518 §3.6) and unknown
@@ -94,6 +98,7 @@ pub(crate) fn family(alg: &SigningAlg) -> Option<Family> {
         A::RS256 | A::RS384 | A::RS512 | A::PS256 | A::PS384 | A::PS512 => Some(Family::Rsa),
         A::ES256 | A::ES384 | A::ES512 | A::ES256K => Some(Family::Ecdsa),
         A::EdDSA | A::Ed25519 => Some(Family::EdDsa),
+        A::MlDsa44 | A::MlDsa65 | A::MlDsa87 => Some(Family::MlDsa),
         A::None | A::Unknown(_) => None,
     }
 }
@@ -143,7 +148,8 @@ pub(crate) enum Operation {
 /// 3. → [`Error::InvalidKey`] for weak material: an HMAC key shorter than
 ///    the hash output, on sign **and** verify (RFC 7518 §3.2), or an RSA
 ///    modulus outside 2048..=8192 bits (RFC 7518 §3.3, §3.5). EC and
-///    Ed25519 checks need the curve arithmetic and are the family's.
+///    Ed25519 checks need the curve arithmetic and are the family's; an
+///    AKP key has no strength parameter beyond its `alg` (RFC 9964 §3).
 pub(crate) fn bind_key(alg: &SigningAlg, key: &Jwk, op: Operation) -> Result<()> {
     family(alg).ok_or_else(|| unserved(alg))?;
     let jwk_alg_ok = key
@@ -192,7 +198,7 @@ fn check_strength(alg: &SigningAlg, material: &KeyMaterial) -> Result<()> {
                 Err(Error::InvalidKey("RSA modulus must be 2048 to 8192 bits"))
             }
         }
-        KeyMaterial::Ec(_) | KeyMaterial::Okp(_) => Ok(()),
+        KeyMaterial::Ec(_) | KeyMaterial::Okp(_) | KeyMaterial::Akp(_) => Ok(()),
     }
 }
 
@@ -202,6 +208,7 @@ fn dispatch_sign(alg: &SigningAlg, key: &Jwk, signing_input: &[u8]) -> Result<Ve
         Some(Family::Rsa) => rsa::sign(alg, key, signing_input),
         Some(Family::Ecdsa) => ecdsa::sign(alg, key, signing_input),
         Some(Family::EdDsa) => eddsa::sign(alg, key, signing_input),
+        Some(Family::MlDsa) => mldsa::sign(alg, key, signing_input),
         None => Err(unserved(alg)),
     }
 }
@@ -217,6 +224,7 @@ fn dispatch_verify(
         Some(Family::Rsa) => rsa::verify(alg, key, signing_input, signature),
         Some(Family::Ecdsa) => ecdsa::verify(alg, key, signing_input, signature),
         Some(Family::EdDsa) => eddsa::verify(alg, key, signing_input, signature),
+        Some(Family::MlDsa) => mldsa::verify(alg, key, signing_input, signature),
         None => Err(unserved(alg)),
     }
 }
@@ -453,6 +461,76 @@ mod tests {
         assert_eq!(bind_key(&A::HS256, &verify_only, Verify), Ok(()));
     }
 
+    /// An AKP key of `alg` (RFC 9964 §3) for the 32-octet seed `seed`,
+    /// private or public, with `extra` members appended.
+    fn akp(alg: crate::jwk::AkpAlg, private: bool, extra: &str) -> Jwk {
+        let seed = [0x42u8; 32];
+        let public = crate::jwk::akp_public_key_of_seed(alg, &seed);
+        let private = if private {
+            format!(r#","priv":"{}""#, b64url_encode(&seed))
+        } else {
+            String::new()
+        };
+        keys::jwk(&format!(
+            r#"{{"kty":"AKP","alg":"{}","pub":"{}"{private}{extra}}}"#,
+            alg.as_str(),
+            b64url_encode(&public)
+        ))
+    }
+
+    #[test]
+    fn ml_dsa_binds_only_the_akp_key_of_its_alg() {
+        // RFC 9964 §3, §5 and ADR 0078 §3 (ADR 0026 §2 step 8 amended):
+        // each ML-DSA algorithm takes the AKP key whose `alg` names it, with
+        // `use`/`key_ops` as for every key and a private key to sign.
+        use crate::jwk::AkpAlg as K;
+        let all = [
+            (A::MlDsa44, K::MlDsa44),
+            (A::MlDsa65, K::MlDsa65),
+            (A::MlDsa87, K::MlDsa87),
+        ];
+        for (alg, kind) in all.clone() {
+            assert_eq!(bind_key(&alg, &akp(kind, true, ""), Sign), Ok(()), "{alg}");
+            assert_eq!(
+                bind_key(&alg, &akp(kind, false, ""), Verify),
+                Ok(()),
+                "{alg}"
+            );
+            assert_eq!(
+                bind_key(&alg, &akp(kind, false, ""), Sign),
+                MISMATCH,
+                "{alg}"
+            );
+            for (other, other_kind) in all.clone() {
+                if other != alg {
+                    assert_eq!(bind_key(&other, &akp(kind, true, ""), Sign), MISMATCH);
+                    assert_eq!(bind_key(&other, &akp(kind, false, ""), Verify), MISMATCH);
+                    assert_eq!(
+                        bind_key(&alg, &akp(other_kind, false, ""), Verify),
+                        MISMATCH
+                    );
+                }
+            }
+            for key in [
+                keys::oct(64, ""),
+                keys::p256_private(""),
+                keys::ed25519_private(""),
+            ] {
+                assert_eq!(bind_key(&alg, &key, Sign), MISMATCH, "{alg}");
+                assert_eq!(bind_key(&alg, &key, Verify), MISMATCH, "{alg}");
+            }
+            assert_eq!(bind_key(&A::ES256, &akp(kind, true, ""), Sign), MISMATCH);
+            for extra in [r#","use":"enc""#, r#","key_ops":["encrypt"]"#] {
+                let key = akp(kind, true, extra);
+                assert_eq!(bind_key(&alg, &key, Sign), MISMATCH, "{alg} {extra}");
+                assert_eq!(bind_key(&alg, &key, Verify), MISMATCH, "{alg} {extra}");
+            }
+            let sign_only = akp(kind, true, r#","key_ops":["sign"]"#);
+            assert_eq!(bind_key(&alg, &sign_only, Sign), Ok(()));
+            assert_eq!(bind_key(&alg, &sign_only, Verify), MISMATCH);
+        }
+    }
+
     #[test]
     fn binding_refuses_a_public_key_for_signing() {
         assert_eq!(bind_key(&A::ES256, &keys::p256(""), Sign), MISMATCH);
@@ -558,6 +636,9 @@ mod tests {
             (A::ES256K, F::Ecdsa),
             (A::EdDSA, F::EdDsa),
             (A::Ed25519, F::EdDsa),
+            (A::MlDsa44, F::MlDsa),
+            (A::MlDsa65, F::MlDsa),
+            (A::MlDsa87, F::MlDsa),
         ];
         for (alg, fam) in &expected {
             assert_eq!(family(alg), Some(*fam), "{alg}");

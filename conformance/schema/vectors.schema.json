@@ -974,19 +974,19 @@
       }
     },
     "keys_generated_shape": {
-      "description": "What a generated key is, without its random material: kty, crv (EC and OKP only), the alg the key is bound to (RFC 7517 §4.4) and the length of k in octets (oct only). Compared as a JSON value, so a member the generated key has and the shape omits fails too.",
+      "description": "What a generated key is, without its random material: kty, crv (EC and OKP only), the alg the key is bound to (RFC 7517 §4.4; for AKP the alg also names the parameter set, RFC 9964 §3) and the length of k in octets (oct only). An AKP shape is exactly kty and alg. Compared as a JSON value, so a member the generated key has and the shape omits fails too.",
       "type": "object",
       "required": ["kty", "alg"],
       "additionalProperties": false,
       "properties": {
-        "kty": { "enum": ["EC", "OKP", "oct"] },
+        "kty": { "enum": ["EC", "OKP", "oct", "AKP"] },
         "crv": { "type": "string" },
         "alg": { "type": "string" },
         "k_octets": { "$ref": "#/$defs/count" }
       }
     },
     "keys_generate_for_ok": {
-      "description": "Generated keys are random, so only their shape is expected. The runner also checks that the key is private, has exactly the members RFC 7518 §6.2.1-§6.2.2 (EC), RFC 8037 §2 (OKP) or RFC 7518 §6.4.1 (oct) define plus alg, and imports back unchanged; any failure there fails the vector.",
+      "description": "Generated keys are random, so only their shape is expected. The runner also checks that the key is private, has exactly the members RFC 7518 §6.2.1-§6.2.2 (EC), RFC 8037 §2 (OKP) or RFC 7518 §6.4.1 (oct) define plus alg, or for AKP exactly kty, alg, pub and priv (RFC 9964 §3-§4) with pub of the parameter set's length (1312, 1952 or 2592 octets for ML-DSA-44, -65, -87) and priv of 32 octets, and imports back unchanged; any failure there fails the vector.",
       "type": "object",
       "required": ["ok", "shape"],
       "additionalProperties": false,

@@ -251,7 +251,8 @@ impl Jwk {
     pub fn to_der(&self, format: KeyFormat) -> Result<Zeroizing<Vec<u8>>> {
         let private_format = matches!(format, KeyFormat::Pkcs8 | KeyFormat::Sec1);
         match (self.material(), format) {
-            (KeyMaterial::Oct(_), _) => Err(Error::UnsupportedAlgorithm),
+            // ADR 0078 §9: no PEM/DER form of an AKP (ML-DSA) key.
+            (KeyMaterial::Oct(_) | KeyMaterial::Akp(_), _) => Err(Error::UnsupportedAlgorithm),
             (KeyMaterial::Rsa(_) | KeyMaterial::Okp(_), KeyFormat::Sec1)
             | (KeyMaterial::Ec(_) | KeyMaterial::Okp(_), KeyFormat::Pkcs1) => {
                 Err(Error::UnsupportedAlgorithm)

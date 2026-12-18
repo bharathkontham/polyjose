@@ -113,10 +113,16 @@ fn kty_is_required_case_sensitive_and_supported() {
         );
     }
     // RFC 7517 §4.1: case-sensitive, so these are unknown key types.
-    for kty in ["OCT", "ec", "rsa", "okp", "AKP", "", " oct"] {
+    for kty in ["OCT", "ec", "rsa", "okp", "akp", "Akp", "", " oct"] {
         let json = format!(r#"{{"kty":"{kty}","k":"AAEC"}}"#);
         assert_eq!(err(&json), Some(Error::UnsupportedAlgorithm), "{json}");
     }
+    // RFC 9964 §3: `AKP` is supported, and its `alg` is REQUIRED, so an AKP
+    // key without one is malformed (ADR 0078 §2 step 1).
+    assert_eq!(
+        err(r#"{"kty":"AKP","k":"AAEC"}"#),
+        Some(Error::InvalidKey("alg is missing"))
+    );
 }
 
 #[test]

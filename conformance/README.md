@@ -84,6 +84,8 @@ Imports `jwk` and computes its JWK Thumbprint (RFC 7638 §3) and JWK Thumbprint 
 | `jwk` | The key, as a JSON object. Its members are unconstrained: invalid keys are under test. |
 | `hash` | Optional, any string. Absent means the core default, SHA-256 (RFC 9278 §5); a runner passes no name rather than supplying one. The accepted names are exactly `sha-256`, `SHA-256`, `sha256` and the 384 and 512 forms, case-sensitive (ADR 0054 §8.2). Any other name, the empty string included, is a vector outcome (`UnsupportedAlgorithm`), never a schema error. |
 
+The RFC 9964 Appendix A.1 private AKP keys (`jwk-thumbprint/rfc9964-a1-ml-dsa-*.json`) expect their printed `kid`: an AKP thumbprint covers `alg`, `kty` and `pub` (RFC 9964 §6), the only key type whose `alg` is a required member.
+
 `thumbprint_uri` always carries the IANA Hash Name String (`sha-256`, `sha-384` or `sha-512`, RFC 9278 §4), whatever spelling `hash` uses. The SHA-384, SHA-512 and hash-name vectors (`jwk-thumbprint/sha384-*`, `sha512-*`, `hash-*`) come from [`tools/jwk-oracle/thumbprints.mjs`](tools/jwk-oracle/README.md).
 
 **Error order (ADR 0057 §2).** A runner imports `jwk` first and parses `hash` second, so the outcome is:
@@ -211,18 +213,18 @@ A generated key is random, so there is no exact output. A success vector expects
 
 | `shape` member | Meaning |
 |---|---|
-| `kty` | `"EC"`, `"OKP"` or `"oct"` |
+| `kty` | `"EC"`, `"OKP"`, `"oct"` or `"AKP"` (RFC 9964 §3) |
 | `crv` | EC and OKP only: the curve, for example `"P-256"` or `"Ed25519"` |
-| `alg` | The `alg` member the key is bound to (RFC 7517 §4.4): the requested name |
+| `alg` | The `alg` member the key is bound to (RFC 7517 §4.4): the requested name. For `AKP` it also names the parameter set (RFC 9964 §3), so an `AKP` shape is exactly `{ "kty", "alg" }` |
 | `k_octets` | `oct` only: the length of `k` in octets |
 
 The runner builds the generated key's shape and compares it with `shape` as a JSON value. A member the key has and the vector omits fails, so an EC vector must name `crv` and an `oct` vector `k_octets`. Before that the runner checks what a shape can't say, and any failure there fails the vector:
 
 - the key is private;
-- its members are exactly those RFC 7518 §6.2.1–§6.2.2 (EC: `kty`, `crv`, `x`, `y`, `d`), RFC 8037 §2 (OKP: `kty`, `crv`, `x`, `d`) or RFC 7518 §6.4.1 (`oct`: `kty`, `k`) define, plus `alg`;
+- its members are exactly those RFC 7518 §6.2.1–§6.2.2 (EC: `kty`, `crv`, `x`, `y`, `d`), RFC 8037 §2 (OKP: `kty`, `crv`, `x`, `d`) or RFC 7518 §6.4.1 (`oct`: `kty`, `k`) define, plus `alg`; for `AKP` exactly `kty`, `alg`, `pub` and `priv` (RFC 9964 §3–§4), with `pub` of the parameter set's length (1312, 1952 or 2592 octets for `ML-DSA-44`, `-65`, `-87`, FIPS 204 Table 2) and `priv`, the seed, of 32 octets;
 - it imports back with the library's JWK import to the same JWK.
 
-The expected shapes are the RFC sizes and curves per algorithm: HMAC keys the size of the hash output (RFC 7518 §3.2), AES key wrap and AES-GCM keys their AES key size (§4.4, §4.7, §5.3), AES-CBC-HMAC keys both halves (§5.2.3–§5.2.5), ECDSA keys their curve (§3.4, RFC 8812 §3.2) and EdDSA keys Ed25519 (RFC 8037 §3.1, ADR 0006).
+The expected shapes are the RFC sizes and curves per algorithm: HMAC keys the size of the hash output (RFC 7518 §3.2), AES key wrap and AES-GCM keys their AES key size (§4.4, §4.7, §5.3), AES-CBC-HMAC keys both halves (§5.2.3–§5.2.5), ECDSA keys their curve (§3.4, RFC 8812 §3.2), EdDSA keys Ed25519 (RFC 8037 §3.1, ADR 0006) and ML-DSA keys an `AKP` key of the requested `alg` (RFC 9964 §3, ADR 0078 §7; `keys/generate-for-ml-dsa-*.json`, each with a `use_with` round trip).
 
 The failures are:
 
@@ -646,7 +648,7 @@ Points the sections above imply but that are easy to get wrong in a binding runn
 
   `source` names the RFC, OpenSSL for a generated key, or `polyjose` for a rule the description cites. `crates/polyjose/tests/data/keys/regen/make-keys-vectors.py` writes them all (`python3 -I`); edit the script, not the files. **Every binding runner (WASM, Node, Kotlin and Swift, 0006–0009) runs `keys.*` (see [Binding runners](#binding-runners)), and the never-skip rule above applies to each.**
 - JWE vectors live under `jwe/`, one directory per task and kind: `jwe/compact/` (RFC 7516 Appendix A, RFC 7520 §5.6 and §5.8, round trips), `jwe/negative-structure/` (the error contract, one vector per rule; `source` "polyjose" or the RFC whose vector is refused), and the per-family and JSON directories of the later JWE tasks. RFC 7520 values are generated from the vendored ietf-jose cookbook (`crates/polyjose/tests/third_party/ietf-jose-cookbook/`), not transcribed.
-- JWS vectors are grouped by origin: `jws-rfc7515/` (RFC 7515 Appendix A and F; `source` "RFC 7515 App. A.x" or "RFC 7515 App. F"), `jws-rfc7797/`, `jws-rfc8037/`, `jws-oracle/` (generated independently of polyjose; `source` names the tool and its versions), `jws-negative/` (`source` names the RFC section, CVE or ADR enforced), `jws-limits/` (the default ADR 0026 §7 limits, at and just over each), and `third_party/rfc7520/jws/` (the RFC 7520 §4 cookbook).
+- JWS vectors are grouped by origin: `jws-rfc7515/` (RFC 7515 Appendix A and F; `source` "RFC 7515 App. A.x" or "RFC 7515 App. F"), `jws-rfc7797/`, `jws-rfc8037/`, `jws-rfc9964/` (RFC 9964 Appendix A.1, Figures 3–5: the three ML-DSA JWSs verified with their printed public keys; `source` "RFC 9964 App. A.1"; hedged signing is random, so the exact A.1 signatures are reproduced only by the Rust tests with the `insecure-test-vectors` fixed RNG), `jws-oracle/` (generated independently of polyjose; `source` names the tool and its versions), `jws-negative/` (`source` names the RFC section, CVE or ADR enforced), `jws-limits/` (the default ADR 0026 §7 limits, at and just over each), and `third_party/rfc7520/jws/` (the RFC 7520 §4 cookbook).
 - Check every expected value against the RFC text yourself. If the RFC doesn't print the value, derive it independently of polyjose (for example with Python's `hashlib` over the hand-built input) and say so in `description`.
 - **Deterministic algorithms** (HMAC, EdDSA, RS\*) also have `sign` vectors with an exact expected output (RS256: RFC 7515 A.2, RFC 7520 §4.1). **Randomized ones** (ECDSA, PS\*, JWE) are checked by round trip (`verify_with`, `decrypt_with`) plus a `verify`/`decrypt` vector of the RFC's or an oracle's output (ADR 0067).
 - **Negative vectors are mandatory:** tampered signatures, `alg: none`, alg/key mismatch, wrong `crit`, expired JWTs, invalid curve points, non-canonical encodings.
