@@ -16,7 +16,9 @@ reviews, not audits, and polyjose does not present them as audits.
 ## Primitive crates
 
 One row per primitive crate: every crate that `crates/polyjose` depends on directly, plus the
-arithmetic crates beneath the curves and RSA (`curve25519-dalek`, `crypto-bigint`). The version is
+arithmetic crates beneath the curves and RSA (`curve25519-dalek`, `crypto-bigint`).
+`curve25519-dalek` is now also a direct dependency, used only for the EdDSA s < L check
+(`Scalar::from_canonical_bytes`, RFC 8032 §5.1.7). The version is
 the one `Cargo.lock` resolves: the version polyjose tests and ships in its prebuilt packages (npm,
 Maven, Swift). A Rust project that builds polyjose from source can resolve a later compatible
 release (see below). "None known" means that no published independent audit of the crate was

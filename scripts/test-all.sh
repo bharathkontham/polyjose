@@ -366,6 +366,13 @@ run_platform() {
       # the cargo steps below.
       if have cargo; then run_ffi_generated_names
       else record "api-names: ffi-generated" "SKIPPED (cargo missing)"; fi
+      # EdDSA verify checks s < L itself (RFC 8032 §5.1.7), whatever features another crate in an
+      # application turns on for ed25519-dalek: run the EdDSA unit tests and the whole vector
+      # directory with its `legacy_compatibility`, which on its own accepts s + L (0034 T02). It
+      # runs before the `rust` step because `conformance_vectors` also writes rust-core.json, the
+      # parity reference, which the default build below then writes last.
+      if have cargo; then run rust-ed25519-legacy cargo test -p polyjose --lib --test conformance --locked --features ed25519-dalek/legacy_compatibility -- jws::eddsa conformance_vectors
+      else record rust-ed25519-legacy "SKIPPED (cargo missing)"; fi
       if have cargo; then run rust bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'
       else record rust "SKIPPED (cargo missing)"; fi
       # The workspace run above uses default features; this one also covers polyjose's

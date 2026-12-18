@@ -581,8 +581,9 @@ part of the core crate; they are listed separately under [Binding frameworks](#b
   ([crates.io](https://crates.io/crates/curve25519-dalek))
 - **License:** BSD-3-Clause
 - **Version:** 5.1.0
-- **Used for:** not used directly. The Curve25519 group and field arithmetic under `ed25519-dalek`
-  and `x25519-dalek`. Its build script picks the arithmetic backend from the target and the compiler
+- **Used for:** the Curve25519 group and field arithmetic under `ed25519-dalek` and
+  `x25519-dalek`. Also a direct dependency, for one call: EdDSA verification checks
+  s < L itself with `Scalar::from_canonical_bytes` (RFC 8032 §5.1.7). Its build script picks the arithmetic backend from the target and the compiler
   version, and on x86_64 it generates its SIMD backends with `curve25519-dalek-derive`.
 - **Audit status:** audited by Quarkslab in 2019 (for Tari): minor issues only. polyjose resolves
   5.1.0, which postdates the audit.
