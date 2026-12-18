@@ -55,11 +55,16 @@ fi
 # The counts are the inventory's operations, records and fields and the core's codes (lib.sh), so
 # the case does not change when the API grows.
 n_codes=$(core_codes | awk 'END { print NR }')
+# The key object classes (ADR 0075 §1) add the objects part of the summary.
+n_objects=$(inventory_count object js)
+n_members=$(inventory_count member js)
+objects_part=""
+[ "$n_objects" -eq 0 ] || objects_part=", $n_objects objects, $n_members members"
 new_case pass
 use_js_modules
 run_check js
 check_last_line "the facade's declarations match the inventory" 0 \
-  "check-binding-api: js: PASS ($(inventory_count op js) operations, $(inventory_count record js) records, $(inventory_count field js) fields, $n_codes codes)"
+  "check-binding-api: js: PASS ($(inventory_count op js) operations, $(inventory_count record js) records, $(inventory_count field js) fields, $n_codes codes$objects_part)"
 dist_ok=1
 [ ! -e "$case_dir/bindings/ts-common/dist" ] || dist_ok=0
 report "the declarations are built in the mode's scratch directory, not bindings/ts-common/dist" "$dist_ok" \
@@ -139,7 +144,7 @@ object Probe only js
   member peek'
 run_check js
 check "a class listed for js, with exactly its public members, passes" 0 \
-  '^check-binding-api: js: PASS \(.*, 1 objects, 3 members\)$'
+  "^check-binding-api: js: PASS \\(.*, $((n_objects + 1)) objects, $((n_members + 3)) members\\)\$"
 
 new_case listed-class-missing-member
 use_js_modules

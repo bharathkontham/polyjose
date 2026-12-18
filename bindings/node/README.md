@@ -86,6 +86,20 @@ console.log(new TextDecoder().decode(decrypted.plaintext)); // "top secret"
 decrypted.plaintext.fill(0); // results are plain data: wipe secret bytes, and never log them
 ```
 
+Reuse a key: parse it once with `Key.fromJwk` and pass the key object wherever a JWK goes. Release
+it with `dispose()`, or let `using` do it, so its secret is wiped; garbage collection alone may
+never run:
+
+```js
+import { Key, jwkGenerateForAlg, jwsSignCompact } from "@polyjose/node";
+
+using key = await Key.fromJwk(await jwkGenerateForAlg("ES256"), "ES256"); // bound to ES256
+for (const payload of payloads) {
+  tokens.push(await jwsSignCompact(payload, key, { protectedHeader: { alg: "ES256" } }));
+}
+// key.dispose() runs here; any later use rejects with PolyjoseError code "InvalidKey"
+```
+
 ## Documentation
 
 - Getting started on Node.js: <https://polyjose.dev/start/node/>

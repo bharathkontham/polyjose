@@ -4,7 +4,7 @@
  * one export list and one set of declarations, which the `types` condition points at
  * (ADR 0047).
  */
-import { createApi } from "./facade/api.js";
+import { createApi, type Key as KeyObject, type KeySet as KeySetObject } from "./facade/api.js";
 import { backend } from "./backend.js";
 
 export const {
@@ -44,7 +44,12 @@ export const {
   jwtDecryptNested,
   jwtDecryptNestedWithJwks,
   PolyjoseError,
+  Key,
+  KeySet,
 } = createApi(backend);
 
 export { ERROR_CODES } from "./facade/api.js";
 export type * from "./facade/api.js";
+// The key object classes are values above and types here (ADR 0075 §1): `let key: Key`.
+export type Key = KeyObject;
+export type KeySet = KeySetObject;

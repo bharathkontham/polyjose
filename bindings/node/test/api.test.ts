@@ -41,29 +41,34 @@ function workspaceVersion(): string {
 }
 
 /**
- * The `op` names of bindings/api-inventory.txt (ADR 0030 §4) that exist in the Node binding, in its
- * order. An op marked `only <mode>...` exists only in those modes (ADR 0071 §5), so one whose modes
- * exclude `node` is skipped, as `scripts/check-binding-api.sh node` does.
+ * The names of `kind` (`op`, `object`) in bindings/api-inventory.txt (ADR 0030 §4) that the package
+ * exports, in its order. The package's API is the facade's (ADR 0031 §1), so an entry marked
+ * `only <mode>...` is exported only when `js` is among its modes (ADR 0071 §5); the adapter-only
+ * key-object operations (`only surface node wasm`, ADR 0075 §2) are not, as
+ * `scripts/check-binding-api.sh node` checks.
  */
-function inventoryOps(): string[] {
+function inventoryNames(kind: "op" | "object"): string[] {
   return fs
     .readFileSync(path.join(repo, "bindings", "api-inventory.txt"), "utf8")
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.startsWith("op "))
-    .map((line) => line.slice(3).trim().split(/\s+/))
-    .filter(([, marker, ...modes]) => marker !== "only" || modes.includes("node"))
+    .filter((line) => line.startsWith(`${kind} `))
+    .map((line) => line.slice(kind.length + 1).trim().split(/\s+/))
+    .filter(([, marker, ...modes]) => marker !== "only" || modes.includes("js"))
     .map(([name]) => name ?? "");
 }
 
-/** Every inventory operation, plus the facade's PolyjoseError and ERROR_CODES (BACKEND.md). */
+const inventoryOps = (): string[] => inventoryNames("op");
+
+/** Every inventory operation and key object class, plus the facade's PolyjoseError and ERROR_CODES (BACKEND.md). */
 function expectedExports(): string[] {
   const ops = inventoryOps();
   assert.equal(ops.length, 35, "ADR 0030 §4 has 32 operations, and ADR 0069 adds 3");
-  return [...ops, "ERROR_CODES", "PolyjoseError"].sort();
+  assert.deepEqual(inventoryNames("object"), ["Key", "KeySet"], "ADR 0075 §1: the key object classes");
+  return [...ops, ...inventoryNames("object"), "ERROR_CODES", "PolyjoseError"].sort();
 }
 
-test("the ESM entry exports every inventory operation, PolyjoseError and ERROR_CODES", () => {
+test("the ESM entry exports every inventory operation, Key, KeySet, PolyjoseError and ERROR_CODES", () => {
   assert.deepEqual(Object.keys(esm).sort(), expectedExports());
   for (const op of inventoryOps()) {
     assert.equal(typeof (esm as unknown as Record<string, unknown>)[op], "function", op);

@@ -21,13 +21,16 @@ import type { PolyjoseApi } from "../js/src/api.js";
 import { errorShapeProbe, resultsDocument, type VectorInput } from "./results.js";
 import { securityReport } from "./security-checks.js";
 
-/** `raw` with every operation call recorded; the error class and constants pass through as they are. */
+/**
+ * `raw` with every operation call recorded; the error class, the key object classes (whose static
+ * factories must stay reachable) and constants pass through as they are.
+ */
 function tracked(target: PolyjoseApi): { api: PolyjoseApi; called: () => boolean } {
   let called = false;
   const api = new Proxy(target, {
     get(t, key, receiver): unknown {
       const value: unknown = Reflect.get(t, key, receiver);
-      if (typeof value !== "function" || key === "PolyjoseError") return value;
+      if (typeof value !== "function" || key === "PolyjoseError" || key === "Key" || key === "KeySet") return value;
       return (...args: unknown[]): unknown => {
         called = true;
         return Reflect.apply(value, t, args);

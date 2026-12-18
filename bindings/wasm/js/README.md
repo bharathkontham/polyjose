@@ -76,6 +76,20 @@ decrypted.plaintext.fill(0); // results are plain data: wipe secret bytes, and n
 
 In a browser, serve `polyjose_wasm_bg.wasm` byte for byte, and allow `script-src 'wasm-unsafe-eval'` in a Content Security Policy. Heavy calls, such as PBES2 with a high iteration count, run on the calling thread, so call them from a Web Worker.
 
+Reuse a key: parse it once with `Key.fromJwk` and pass the key object wherever a JWK goes. Release
+it with `dispose()`, or let `using` do it, so its secret is wiped; garbage collection alone may
+never run:
+
+```js
+import { Key, jwkGenerateForAlg, jwsSignCompact } from "@polyjose/wasm";
+
+using key = await Key.fromJwk(await jwkGenerateForAlg("ES256"), "ES256"); // bound to ES256
+for (const payload of payloads) {
+  tokens.push(await jwsSignCompact(payload, key, { protectedHeader: { alg: "ES256" } }));
+}
+// key.dispose() runs here; any later use rejects with PolyjoseError code "InvalidKey"
+```
+
 ## Documentation
 
 - Getting started on the web: <https://polyjose.dev/start/web/>

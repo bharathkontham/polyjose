@@ -24,7 +24,7 @@
 import { crypto, fs, path, process } from "../node/builtins.js";
 import type { PolyjoseApi } from "../src/api.js";
 import { add } from "./own.js";
-import { runVectors, vectorsDigest, type DigestInput, type Sha256, type VectorFile, type VectorResult } from "./runner.js";
+import { runVectorsReport, vectorsDigest, type DigestInput, type Sha256, type VectorFile, type VectorResult } from "./runner.js";
 
 /** `node:crypto`'s SHA-256, the Node path's digest (ADR 0060 §5); never polyjose. */
 const nodeSha256: Sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest();
@@ -71,6 +71,8 @@ export interface ConformanceSummary {
   readonly skipped: number;
   /** One message per failing vector. */
   readonly failures: readonly string[];
+  /** The passing vectors whose key mode gave the text-mode outcome (conformance/README.md "Key mode"). */
+  readonly keyModeEqual: number;
 }
 
 /** A file-name suffix: lowercase target-triple characters, never a path. */
@@ -125,8 +127,9 @@ export async function runConformance(api: PolyjoseApi, options: ConformanceOptio
   if (read.length === 0) throw new Error(`${vectorsDir}: no vector file could be read`);
   const digest = await vectorsDigest(read, nodeSha256);
   const features = [...(options.features ?? [])];
+  const run = await runVectorsReport(api, files, { schema, features });
   const results = [
-    ...(await runVectors(api, files, { schema, features })),
+    ...run.results,
     ...unreadable,
     ...links.map(
       (name): VectorResult => ({ id: `${name}#0`, op: "unknown", status: "fail", reason: `${name}: symbolic links are not allowed` }),
@@ -154,6 +157,7 @@ export async function runConformance(api: PolyjoseApi, options: ConformanceOptio
     failed: failures.length,
     skipped: results.filter((r) => r.status === "skipped").length,
     failures,
+    keyModeEqual: run.keyModeEqual,
   };
 }
 
@@ -170,5 +174,7 @@ export async function main(api: PolyjoseApi, options: ConformanceOptions): Promi
   process.stdout.write(
     `conformance (${options.runner}): ${summary.passed} passed, ${summary.failed} failed, ${summary.skipped} skipped of ${summary.total}; wrote ${summary.file}\n`,
   );
+  // A key-mode difference is a failing vector above (README "Key mode").
+  if (summary.failed === 0) process.stdout.write(`conformance (${options.runner}): key mode: ${summary.keyModeEqual} vectors, all equal\n`);
   return summary.failed === 0 ? 0 : 1;
 }

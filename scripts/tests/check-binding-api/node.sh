@@ -146,7 +146,10 @@ check_diffs "a required field made optional fails" \
   'extra in node (not in the inventory): field JwsVerified.signatureIndex?'
 
 node_case flag-required
-edit $pkg/binding.d.ts '  compress?:' '  compress:'
+# JweEncryptOptions' compress, its last field (JweEncryptWithKeyOptions has one too, not last).
+edit $pkg/binding.d.ts '  compress?: boolean
+}' '  compress: boolean
+}'
 fresh
 run_check node
 check_diffs "a flag must be optional in binding.d.ts (napi-rs Option<bool>)" \

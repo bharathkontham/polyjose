@@ -7,11 +7,17 @@
 //! `Zeroizing` task fields on the JS thread (ADR 0030 §7). `now` comes from the facade
 //! (ADR 0028 §4); the adapter passes whatever arrives, and reads no clock.
 
+use std::sync::Arc;
+
 use napi::bindgen_prelude::{AsyncTask, Object};
 use napi_derive::napi;
+use polyjose_surface::SurfaceResult;
 use polyjose_surface::jwt as op;
+use polyjose_surface::key_object::{Key, KeySet};
 use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
+
+use crate::key_object::{KeyHandle, KeySetHandle, with};
 
 use crate::records::{JweDecryptOptions, JweEncryptOptions, JwtSignOptions, JwtVerifyOptions};
 use crate::task::surface_task;
@@ -188,6 +194,166 @@ pub fn jwt_decrypt_nested_with_jwks(
         decrypt_key: Zeroizing::new(decrypt_key),
         decrypt_options: decrypt_options.into(),
         jwks: Zeroizing::new(jwks),
+        verify_options: verify_options.into(),
+    })
+}
+
+surface_task! {
+    /// `jwtSignWithKey`: `jwtSign` with a key object (ADR 0075 §2).
+    JwtSignWithKeyTask {
+        claims: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JwtSignOptions,
+    } -> String
+        = |t| with(&t.key, |key| op::jwt_sign_with_key(&t.claims, key, &t.options))
+}
+
+/// Issues a signed JWT with the key object `key` (RFC 7519 §7.1; ADR 0027 §8, ADR 0075 §2).
+/// Resolves to the compact token.
+#[napi]
+pub fn jwt_sign_with_key(
+    claims: String,
+    key: &KeyHandle,
+    options: JwtSignOptions,
+) -> AsyncTask<JwtSignWithKeyTask> {
+    AsyncTask::new(JwtSignWithKeyTask {
+        claims: Zeroizing::new(claims),
+        key: key.take(),
+        options: options.into(),
+    })
+}
+
+surface_task! {
+    /// `jwtVerifyWithKey`: `jwtVerify` with a key object (ADR 0075 §2).
+    JwtVerifyWithKeyTask {
+        token: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JwtVerifyOptions,
+    } -> surface::JwtVerified
+        = |t| with(&t.key, |key| op::jwt_verify_with_key(&t.token, key, &t.options))
+}
+
+/// Verifies and validates a signed JWT with the key object `key` under `options.allowedAlgs`
+/// (RFC 7519 §7.2, RFC 8725 §3.1; ADR 0027, ADR 0075 §2, §3). Resolves like [`jwt_verify`].
+#[napi]
+pub fn jwt_verify_with_key(
+    token: String,
+    key: &KeyHandle,
+    options: JwtVerifyOptions,
+) -> AsyncTask<JwtVerifyWithKeyTask> {
+    AsyncTask::new(JwtVerifyWithKeyTask {
+        token: Zeroizing::new(token),
+        key: key.take(),
+        options: options.into(),
+    })
+}
+
+surface_task! {
+    /// `jwtVerifyWithKeySet`: `jwtVerifyWithJwks` with a key set object (ADR 0075 §2).
+    JwtVerifyWithKeySetTask {
+        token: Zeroizing<String>,
+        key_set: SurfaceResult<Arc<KeySet>>,
+        options: surface::JwtVerifyOptions,
+    } -> surface::JwtVerified
+        = |t| with(&t.key_set, |set| op::jwt_verify_with_key_set(&t.token, set, &t.options))
+}
+
+/// Verifies and validates a signed JWT with the key set object `key_set` (RFC 7517 §5,
+/// RFC 7519 §7.2; ADR 0029 selection, ADR 0075 §2). Resolves like [`jwt_verify_with_jwks`].
+#[napi]
+pub fn jwt_verify_with_key_set(
+    token: String,
+    key_set: &KeySetHandle,
+    options: JwtVerifyOptions,
+) -> AsyncTask<JwtVerifyWithKeySetTask> {
+    AsyncTask::new(JwtVerifyWithKeySetTask {
+        token: Zeroizing::new(token),
+        key_set: key_set.take(),
+        options: options.into(),
+    })
+}
+
+surface_task! {
+    /// `jwtDecryptNestedWithKey`: `jwtDecryptNested` with key objects (ADR 0075 §2).
+    JwtDecryptNestedWithKeyTask {
+        token: Zeroizing<String>,
+        decrypt_key: SurfaceResult<Arc<Key>>,
+        decrypt_options: surface::JweDecryptOptions,
+        key: SurfaceResult<Arc<Key>>,
+        verify_options: surface::JwtVerifyOptions,
+    } -> surface::JwtNestedVerified
+        = |t| with(&t.decrypt_key, |decrypt_key| {
+            with(&t.key, |key| {
+                op::jwt_decrypt_nested_with_key(
+                    &t.token,
+                    decrypt_key,
+                    &t.decrypt_options,
+                    key,
+                    &t.verify_options,
+                )
+            })
+        })
+}
+
+/// Decrypts the nested JWT `token` with the key object `decrypt_key`, then verifies and validates
+/// the inner JWT with the key object `key` (RFC 7519 §5.2, §7.2 step 8; ADR 0075 §2). Resolves
+/// like [`jwt_decrypt_nested`].
+#[napi]
+pub fn jwt_decrypt_nested_with_key(
+    token: String,
+    decrypt_key: &KeyHandle,
+    decrypt_options: JweDecryptOptions,
+    key: &KeyHandle,
+    verify_options: JwtVerifyOptions,
+) -> AsyncTask<JwtDecryptNestedWithKeyTask> {
+    AsyncTask::new(JwtDecryptNestedWithKeyTask {
+        token: Zeroizing::new(token),
+        decrypt_key: decrypt_key.take(),
+        decrypt_options: decrypt_options.into(),
+        key: key.take(),
+        verify_options: verify_options.into(),
+    })
+}
+
+surface_task! {
+    /// `jwtDecryptNestedWithKeySet`: `jwtDecryptNestedWithJwks` with a key object and a key set
+    /// object (ADR 0075 §2).
+    JwtDecryptNestedWithKeySetTask {
+        token: Zeroizing<String>,
+        decrypt_key: SurfaceResult<Arc<Key>>,
+        decrypt_options: surface::JweDecryptOptions,
+        key_set: SurfaceResult<Arc<KeySet>>,
+        verify_options: surface::JwtVerifyOptions,
+    } -> surface::JwtNestedVerified
+        = |t| with(&t.decrypt_key, |decrypt_key| {
+            with(&t.key_set, |set| {
+                op::jwt_decrypt_nested_with_key_set(
+                    &t.token,
+                    decrypt_key,
+                    &t.decrypt_options,
+                    set,
+                    &t.verify_options,
+                )
+            })
+        })
+}
+
+/// Decrypts the nested JWT `token` with the key object `decrypt_key`, then verifies and validates
+/// the inner JWT with the key set object `key_set` (RFC 7517 §5, RFC 7519 §7.2 step 8; ADR 0029,
+/// ADR 0075 §2). Resolves like [`jwt_decrypt_nested_with_jwks`].
+#[napi]
+pub fn jwt_decrypt_nested_with_key_set(
+    token: String,
+    decrypt_key: &KeyHandle,
+    decrypt_options: JweDecryptOptions,
+    key_set: &KeySetHandle,
+    verify_options: JwtVerifyOptions,
+) -> AsyncTask<JwtDecryptNestedWithKeySetTask> {
+    AsyncTask::new(JwtDecryptNestedWithKeySetTask {
+        token: Zeroizing::new(token),
+        decrypt_key: decrypt_key.take(),
+        decrypt_options: decrypt_options.into(),
+        key_set: key_set.take(),
         verify_options: verify_options.into(),
     })
 }

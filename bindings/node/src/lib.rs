@@ -8,7 +8,10 @@
 //!
 //! - [`util`]: `version` and `errorCodes` (synchronous), `base64urlEncode`, `base64urlDecode`;
 //! - [`jwk`], [`keys`], [`jws`], [`jwe`], [`jwt`]: the operations, each returning a Promise from
-//!   an `AsyncTask` that runs on the libuv pool (ADR 0031 §2, 0007 research §3);
+//!   an `AsyncTask` that runs on the libuv pool (ADR 0031 §2), with the
+//!   `…WithKey` twins that take a key object (ADR 0075 §2);
+//! - [`key_object`]: `keyFromJwk`, `keySetFromJwks` and the `KeyHandle`/`KeySetHandle` classes
+//!   the facade's `Key` and `KeySet` hold (ADR 0075 §1, ADR 0076);
 //! - [`records`]: the `#[napi(object)]` mirrors of the surface records, converted with `From`;
 //! - [`error`]: [`error::Code`], the stable code on every rejected Promise (ADR 0030 §5).
 //!
@@ -67,6 +70,7 @@ pub mod jwe;
 pub mod jwk;
 pub mod jws;
 pub mod jwt;
+pub mod key_object;
 pub mod keys;
 pub mod records;
 mod task;
@@ -84,7 +88,7 @@ pub(crate) mod tests {
     pub(crate) fn wipes_on_drop<T: ZeroizeOnDrop>(_value: &T) {}
 
     /// Every source file of the crate, for the source checks below.
-    const SOURCES: [(&str, &str); 11] = [
+    const SOURCES: [(&str, &str); 12] = [
         ("lib.rs", include_str!("lib.rs")),
         ("error.rs", include_str!("error.rs")),
         ("task.rs", include_str!("task.rs")),
@@ -92,6 +96,7 @@ pub(crate) mod tests {
         ("util.rs", include_str!("util.rs")),
         ("jwk.rs", include_str!("jwk.rs")),
         ("keys.rs", include_str!("keys.rs")),
+        ("key_object.rs", include_str!("key_object.rs")),
         ("jws.rs", include_str!("jws.rs")),
         ("jwe.rs", include_str!("jwe.rs")),
         ("jwt.rs", include_str!("jwt.rs")),
@@ -108,7 +113,7 @@ pub(crate) mod tests {
     /// are wiped too. `ToJs for String` and the JWT records move every string into a `Zeroizing`
     /// owner and copy it into V8 from the borrow, so no task hands napi an owned `String`
     /// (`no_task_resolves_with_an_owned_string`).
-    const NON_SECRET_TASKS: [&str; 16] = [
+    const NON_SECRET_TASKS: [&str; 25] = [
         "JwkToPublicTask",
         "JwkThumbprintTask",
         "JwkThumbprintUriTask",
@@ -129,6 +134,18 @@ pub(crate) mod tests {
         // (ADR 0069 §5), wiped by the adapter all the same.
         "DecodeProtectedHeaderUnverifiedTask",
         "DecodeJwtUnverifiedTask",
+        // The key objects: an opaque handle that owns the key in Rust; no key member reaches JS
+        // (ADR 0076 §1, §5).
+        "KeyFromJwkTask",
+        "KeySetFromJwksTask",
+        // The key-object twins of the tasks above (ADR 0075 §2): the same results.
+        "JwsSignCompactWithKeyTask",
+        "JweEncryptCompactWithKeyTask",
+        "JwtSignWithKeyTask",
+        "JwtVerifyWithKeyTask",
+        "JwtVerifyWithKeySetTask",
+        "JwtDecryptNestedWithKeyTask",
+        "JwtDecryptNestedWithKeySetTask",
     ];
 
     /// The result types a secret-output task may resolve through: each builds its JS value by
@@ -259,6 +276,7 @@ pub(crate) mod tests {
             "JwsVerifyOptions",
             "JweRecipient",
             "JweEncryptOptions",
+            "JweEncryptWithKeyOptions",
         ] {
             let declaration = concat!(
                 "#[napi(object, object_to_js = false, ",
@@ -355,8 +373,8 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(
-            functions, 8,
-            "the sign, verify and encrypt functions that take a record"
+            functions, 12,
+            "the sign, verify and encrypt functions that take a record, and their key-object twins"
         );
     }
 
@@ -403,8 +421,9 @@ pub(crate) mod tests {
     #[test]
     fn secret_outputs_never_resolve_as_a_plain_string() {
         let tasks = declared_tasks();
-        // 34 operations plus the test task of task.rs; version and errorCodes are synchronous.
-        assert_eq!(tasks.len(), 35, "{tasks:?}");
+        // 34 operations, the 2 key-object constructors and the 11 key-object operations (ADR 0075),
+        // plus the test task of task.rs; version and errorCodes are synchronous.
+        assert_eq!(tasks.len(), 48, "{tasks:?}");
         for (name, out) in &tasks {
             if NON_SECRET_TASKS.contains(&name.as_str()) {
                 continue;

@@ -141,24 +141,25 @@ enum PlatformKeyError only surface kotlin swift
 ## decryptKey and verifyKey of jwtDecryptNested; decryptKey, and jwks (a KeySet) of
 ## jwtDecryptNestedWithJwks; jwks (a KeySet) of jwtVerifyWithJwks; and the key of the only recipient
 ## of jweEncryptCompact, when recipients holds exactly one entry.
-op keyFromJwk only surface
-op keySetFromJwks only surface
-op jwsSignCompactWithKey only surface
-op jwsVerifyCompactWithKey only surface
-op jwsVerifyJsonWithKey only surface
-op jweEncryptCompactWithKey only surface
-op jweDecryptCompactWithKey only surface
-op jweDecryptJsonWithKey only surface
-op jwtSignWithKey only surface
-op jwtVerifyWithKey only surface
-op jwtVerifyWithKeySet only surface
-op jwtDecryptNestedWithKey only surface
-op jwtDecryptNestedWithKeySet only surface
+op keyFromJwk only surface node wasm
+op keySetFromJwks only surface node wasm
+op jwsSignCompactWithKey only surface node wasm
+op jwsVerifyCompactWithKey only surface node wasm
+op jwsVerifyJsonWithKey only surface node wasm
+op jweEncryptCompactWithKey only surface node wasm
+op jweDecryptCompactWithKey only surface node wasm
+op jweDecryptJsonWithKey only surface node wasm
+op jwtSignWithKey only surface node wasm
+op jwtVerifyWithKey only surface node wasm
+op jwtVerifyWithKeySet only surface node wasm
+op jwtDecryptNestedWithKey only surface node wasm
+op jwtDecryptNestedWithKeySet only surface node wasm
 
 # Members return public data only: the bound alg (or none), kty, crv, kid, whether it holds secret
 # material, the public JWK (JSON text; JS: an object) and the RFC 7638 thumbprint (hash optional, as
 # for jwkThumbprint). No member returns private key material (ADR 0076 §5).
-object Key only surface
+object Key only surface js
+  member fromJwk only js
   member alg
   member kty
   member crv
@@ -166,8 +167,11 @@ object Key only surface
   member isPrivate
   member publicJwk
   member thumbprint
+  member dispose only js
 
-object KeySet only surface
+object KeySet only surface js
+  member fromJwks only js
+  member dispose only js
 
 object KeyHandle only surface
   member new
@@ -223,7 +227,7 @@ record JweRecipient
 
 # The options of jweEncryptCompactWithKey (ADR 0075 §2): JweEncryptOptions for exactly one recipient,
 # whose key and alg are arguments, with that recipient's other JweRecipient members.
-record JweEncryptWithKeyOptions only surface
+record JweEncryptWithKeyOptions only surface node
   field enc
   field protectedHeader?
   field sharedUnprotectedHeader?

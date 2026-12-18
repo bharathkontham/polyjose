@@ -15,6 +15,10 @@
  *   rejected with an object whose `code` is one of `errorCodes()` (ADR 0030 §5).
  * - `version()` and `errorCodes()` are synchronous; `ready()` is optional and awaited once,
  *   lazily, before the first call (WASM initialisation without top-level await).
+ * - Key objects (ADR 0075, ADR 0076): `keyFromJwk` and `keySetFromJwks` return a handle
+ *   ({@link BackendKey}, {@link BackendKeySet}) that owns the parsed key in Rust; the `…WithKey`
+ *   operations take it in place of the JWK text. The facade's `Key` and `KeySet` hold the handles
+ *   and never give them to the caller.
  */
 
 /** A value or a Promise of it. */
@@ -144,6 +148,44 @@ export interface BackendJwtUnverified {
   claims: string;
 }
 
+/** The options of `jweEncryptCompactWithKey`: one recipient, whose key and `alg` are arguments (ADR 0075 §2). */
+export interface BackendJweEncryptWithKeyOptions {
+  enc: string;
+  protectedHeader?: string;
+  sharedUnprotectedHeader?: string;
+  aad?: Uint8Array;
+  compress?: boolean;
+  header?: string;
+  apu?: Uint8Array;
+  apv?: Uint8Array;
+  p2c?: number;
+  p2sLen?: number;
+}
+
+/**
+ * A key object's handle (ADR 0075 §1, ADR 0076 §1): the backend's `KeyHandle` class. Every member
+ * is synchronous and returns public data only (ADR 0076 §5). `release()` drops the handle's
+ * reference and is idempotent (ADR 0076 §3); afterwards every other member, and every `…WithKey`
+ * operation given the handle, fails with `InvalidKey`.
+ */
+export interface BackendKey {
+  alg(): string | null | undefined;
+  kty(): string;
+  crv(): string | null | undefined;
+  kid(): string | null | undefined;
+  isPrivate(): boolean;
+  /** The public JWK as JSON text. */
+  publicJwk(): string;
+  /** `hash` is `undefined` when the caller gave none: the core default, SHA-256 (ADR 0054 §9). */
+  thumbprint(hash: string | undefined): string;
+  release(): void;
+}
+
+/** A key set object's handle (ADR 0075 §1): the backend's `KeySetHandle` class. */
+export interface BackendKeySet {
+  release(): void;
+}
+
 /** The functions a native layer provides (BACKEND.md). */
 export interface Backend {
   /** Optional one-time initialisation, awaited lazily before the first call. */
@@ -200,6 +242,40 @@ export interface Backend {
     decryptKey: string,
     decryptOptions: BackendJweDecryptOptions,
     jwks: string,
+    verifyOptions: BackendJwtVerifyOptions,
+  ): MaybePromise<BackendJwtNestedVerified>;
+
+  // Key objects (ADR 0075 §1-§2): the constructors, then each operation's `…WithKey` twin, with
+  // the twin's arguments but the handle in place of the JWK or JWK Set text.
+  /** `alg` is `undefined` when the caller gave none: the key is bound to its family (ADR 0075 §3). */
+  keyFromJwk(jwk: string, alg: string | undefined): MaybePromise<BackendKey>;
+  keySetFromJwks(jwks: string): MaybePromise<BackendKeySet>;
+  jwsSignCompactWithKey(payload: Uint8Array, key: BackendKey, options: BackendJwsSignOptions): MaybePromise<string>;
+  jwsVerifyCompactWithKey(token: string, key: BackendKey, options: BackendJwsVerifyOptions): MaybePromise<BackendJwsVerified>;
+  jwsVerifyJsonWithKey(jws: string, key: BackendKey, options: BackendJwsVerifyOptions): MaybePromise<BackendJwsVerified>;
+  jweEncryptCompactWithKey(
+    plaintext: Uint8Array,
+    key: BackendKey,
+    alg: string,
+    options: BackendJweEncryptWithKeyOptions,
+  ): MaybePromise<string>;
+  jweDecryptCompactWithKey(token: string, key: BackendKey, options: BackendJweDecryptOptions): MaybePromise<BackendJweDecrypted>;
+  jweDecryptJsonWithKey(jwe: string, key: BackendKey, options: BackendJweDecryptOptions): MaybePromise<BackendJweDecrypted>;
+  jwtSignWithKey(claims: string, key: BackendKey, options: BackendJwtSignOptions): MaybePromise<string>;
+  jwtVerifyWithKey(token: string, key: BackendKey, options: BackendJwtVerifyOptions): MaybePromise<BackendJwtVerified>;
+  jwtVerifyWithKeySet(token: string, keySet: BackendKeySet, options: BackendJwtVerifyOptions): MaybePromise<BackendJwtVerified>;
+  jwtDecryptNestedWithKey(
+    token: string,
+    decryptKey: BackendKey,
+    decryptOptions: BackendJweDecryptOptions,
+    key: BackendKey,
+    verifyOptions: BackendJwtVerifyOptions,
+  ): MaybePromise<BackendJwtNestedVerified>;
+  jwtDecryptNestedWithKeySet(
+    token: string,
+    decryptKey: BackendKey,
+    decryptOptions: BackendJweDecryptOptions,
+    keySet: BackendKeySet,
     verifyOptions: BackendJwtVerifyOptions,
   ): MaybePromise<BackendJwtNestedVerified>;
 }

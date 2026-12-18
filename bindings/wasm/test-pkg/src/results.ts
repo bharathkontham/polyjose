@@ -14,7 +14,7 @@
  */
 import type { PolyjoseApi } from "../js/src/api.js";
 import {
-  runVectors,
+  runVectorsReport,
   subtleSha256,
   vectorsDigest,
   type DigestInput,
@@ -47,6 +47,15 @@ export interface ResultsDocument {
   readonly results: readonly VectorResult[];
 }
 
+/**
+ * What a runtime returns to the host: the results document, and how many passing vectors gave the
+ * same outcome with key objects (conformance/README.md "Key mode"), which the host prints and
+ * leaves out of the results file.
+ */
+export interface RuntimeResults extends ResultsDocument {
+  readonly keyModeEqual: number;
+}
+
 /** The bytes of standard base64 text (RFC 4648 §4). */
 function fromBase64(text: string): Uint8Array {
   const binary = atob(text);
@@ -61,7 +70,7 @@ function fromBase64(text: string): Uint8Array {
  * runner as node-main's `Buffer.toString("utf8")` does: a BOM is kept (`ignoreBOM`), not
  * stripped (ADR 0060 §2: no conversion). No file read means no digest: it throws (ADR 0060 §3).
  */
-export async function resultsDocument(api: PolyjoseApi, runner: string, input: VectorInput): Promise<ResultsDocument> {
+export async function resultsDocument(api: PolyjoseApi, runner: string, input: VectorInput): Promise<RuntimeResults> {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const read: DigestInput[] = [];
   const files: VectorFile[] = [];
@@ -72,7 +81,8 @@ export async function resultsDocument(api: PolyjoseApi, runner: string, input: V
   }
   const digest = await vectorsDigest(read, subtleSha256);
   const features: string[] = [];
-  const results = [...(await runVectors(api, files, { schema: input.schema, features })), ...input.failures].sort(
+  const run = await runVectorsReport(api, files, { schema: input.schema, features });
+  const results = [...run.results, ...input.failures].sort(
     (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   );
   return {
@@ -82,6 +92,7 @@ export async function resultsDocument(api: PolyjoseApi, runner: string, input: V
     features,
     error_codes: [...(await api.errorCodes())],
     results,
+    keyModeEqual: run.keyModeEqual,
   };
 }
 

@@ -96,7 +96,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use js_sys::{Array, JsString, Object, Reflect, Uint8Array, Uint32Array};
-use polyjose_wasm::{jwe, jwk, jws, jwt, keys, util};
+use polyjose_wasm::{jwe, jwk, jws, jwt, key_object, keys, util};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::{console_log, wasm_bindgen_test};
 use zeroize::Zeroize;
@@ -1468,6 +1468,71 @@ fn ml_dsa() {
         let (m, token) = measure(|| js(jwt::jwt_sign(s(&c.text), s(&key.jwk), &sign_options)));
         let case = format!("jwtSign({alg})");
         r.check(&case, &m, &key.with(&[&c.sub, &c.sub_b64u]));
+        key.mask(&token).each(|y| r.check(&case, &m, &[y]));
+    }
+    r.finish();
+}
+
+/// Key objects (ADR 0075, ADR 0076): one measured call builds a key object from a private JWK
+/// (`keyFromJwk`, which takes the JWK by value into `Zeroizing`, ADR 0031 §3), signs with it, for
+/// ML-DSA also verifies twice, then releases and drops it. Afterwards no copy of the secret is left
+/// (ADR 0076 §2: the key is wiped when the last reference drops): P-256 `d`; the ML-DSA seed and,
+/// in Node, rho' and K; the payload; and the signature's mask y, scanned as for the JWK path
+/// ([`ml_dsa`]). The cases are those whose JWK-text twins leave nothing, so any copy is the key
+/// object's own. Named to run last (the harness runs tests in reverse name order), so the heap
+/// layout that [`KNOWN`]'s JWT claims counts depend on is unchanged for the other tests.
+#[wasm_bindgen_test]
+fn a_released_key_object_leaves_no_copy() {
+    let mut r = Report::new();
+    let key = p256_jwk();
+    let d = private(&key, "d");
+    let message = payload();
+    let options = object(&[("protectedHeader", protected("ES256"))]);
+    let (m, _) = measure(|| {
+        let handle = ok(key_object::key_from_jwk(s(&key), None));
+        let token = js(jws::jws_sign_compact_with_key(
+            b(&message.raw.bytes),
+            &handle,
+            &options,
+        ));
+        handle.release();
+        drop(handle);
+        token
+    });
+    r.check(
+        "keyObject(ES256): keyFromJwk, jwsSignCompactWithKey, release, drop",
+        &m,
+        &[&message.raw, &message.text, &d.raw, &d.text],
+    );
+
+    for alg in ML_DSA_ALGS {
+        let key = MlDsaKey::new(alg);
+        let payload = payload();
+        let options = object(&[("protectedHeader", protected(alg))]);
+        let policy = verify_options(alg);
+        let (m, token) = measure(|| {
+            let handle = ok(key_object::key_from_jwk(s(&key.jwk), None));
+            let token = js(jws::jws_sign_compact_with_key(
+                b(&payload.raw.bytes),
+                &handle,
+                &options,
+            ));
+            for _ in 0..2 {
+                let out = ok(jws::jws_verify_compact_with_key(
+                    s(&token),
+                    &handle,
+                    &policy,
+                ));
+                assert!(bytes_equal(&get(&out, "payload"), &payload.raw.bytes));
+            }
+            handle.release();
+            drop(handle);
+            token
+        });
+        let case = format!(
+            "keyObject({alg}): keyFromJwk, jwsSignCompactWithKey, verify twice, release, drop"
+        );
+        r.check(&case, &m, &key.with(&[&payload.raw, &payload.text]));
         key.mask(&token).each(|y| r.check(&case, &m, &[y]));
     }
     r.finish();
