@@ -19,7 +19,8 @@
 //   both directions) uses a key pair jose generated; polyjose imports its exported private JWK.
 // - RSA-OAEP (SHA-1), RSA-OAEP-384/512: jose 6 supports them; polyjose does not (ADR 0022, ADR 0067
 //   §3: RSA-OAEP-256 only). RSA1_5 (RFC 7518 §4.2): neither (RFC 8725 §3.2 advice; jose 6 has none).
-// - ML-DSA-44/65/87: jose 6 only; polyjose 0.1.0 has no ML-DSA.
+// - ML-DSA-44/65/87 (RFC 9964) JWS JSON serializations and JWK Sets: covered by the compact JWS and
+//   JWT cases below (both ways); the other forms are polyjose's own vectors (feature 0036).
 // - Ed448, X448 (RFC 8037): neither library.
 // - zip: "DEF" (RFC 7516 §4.1.3): the bindings build without polyjose's `deflate` feature.
 // - Unencoded payloads, b64: false (RFC 7797): jose rejects them in the compact form (research.md
@@ -117,6 +118,77 @@ for (const alg of [...BOTH_WAYS_JWS, ...RSA_JWS]) {
     assert.deepEqual(out.payload, PAYLOAD);
     assert.deepEqual(out.protectedHeader, header);
     await polyjoseRejects(pj.jwsVerifyCompact(flipBit(token, 2), asPj(verifyJwk), { allowedAlgs: [alg] }), "InvalidSignature");
+  });
+}
+
+// --- ML-DSA (RFC 9964 §2-§4; feature 0036, ADR 0078) -----------------------------------------------
+
+const ML_DSA = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
+
+/**
+ * Why jose can't run an ML-DSA case on this Node, or undefined when it can: jose 6 does ML-DSA
+ * through Node's WebCrypto, which has it from Node 24.7. A case that can't run is SKIPPED with this
+ * reason, never passed.
+ */
+async function joseMlDsaGap(alg: string): Promise<string | undefined> {
+  try {
+    await jose.generateKeyPair(alg, { extractable: true });
+    return undefined;
+  } catch (e) {
+    return `jose cannot generate ${alg} on this Node: ${String((e as { code?: unknown }).code ?? e)}`;
+  }
+}
+
+for (const alg of ML_DSA) {
+  test(`JWS ${alg}: polyjose generates and signs, jose imports the public AKP JWK and verifies`, async (t) => {
+    const gap = await joseMlDsaGap(alg);
+    if (gap !== undefined) return t.skip(gap);
+    const priv = await pj.jwkGenerateForAlg(alg);
+    const pub = await pj.jwkToPublic(priv);
+    assert.equal(pub["alg"], alg, "polyjose always writes alg (jose >= 6.2.18 requires it on AKP keys)");
+    const key = await jose.importJWK(asJwk(pub), alg);
+    const header = { alg, kid: `pj-${alg}` };
+    const token = await pj.jwsSignCompact(PAYLOAD, priv, { protectedHeader: header });
+
+    const out = await jose.compactVerify(token, key, { algorithms: [alg] });
+    assert.deepEqual(out.payload, PAYLOAD);
+    assert.deepEqual(out.protectedHeader, header);
+    await joseRejects(jose.compactVerify(flipBit(token, 2), key, { algorithms: [alg] }), "ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
+    // The same through a JWT (RFC 7519 §7.1): polyjose issues, jose validates.
+    const jwt = await pj.jwtSign(CLAIMS, priv, { alg });
+    const claims = await jose.jwtVerify(jwt, key, { algorithms: [alg], currentDate: new Date(NOW * 1000) });
+    assert.deepEqual(claims.payload, CLAIMS);
+    await joseRejects(jose.jwtVerify(flipBit(jwt, 2), key, { algorithms: [alg], currentDate: new Date(NOW * 1000) }), "ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
+  });
+
+  test(`JWS ${alg}: jose generates, polyjose signs with its private AKP JWK and verifies jose's JWS`, async (t) => {
+    const gap = await joseMlDsaGap(alg);
+    if (gap !== undefined) return t.skip(gap);
+    const pair = await jose.generateKeyPair(alg, { extractable: true });
+    const privJwk = await jose.exportJWK(pair.privateKey);
+    const pubJwk = await jose.exportJWK(pair.publicKey);
+    assert.equal(privJwk.kty, "AKP");
+    // polyjose imports jose's private JWK (RFC 9964 §4: priv is the seed, checked against pub).
+    const imported = await pj.jwkParse(asPj(privJwk));
+    assert.equal(imported["pub"], privJwk["pub"]);
+    const header = { alg, kid: `pj-${alg}` };
+    const token = await pj.jwsSignCompact(PAYLOAD, asPj(privJwk), { protectedHeader: header });
+    const out = await jose.compactVerify(token, pair.publicKey, { algorithms: [alg] });
+    assert.deepEqual(out.payload, PAYLOAD);
+    await joseRejects(jose.compactVerify(flipBit(token, 2), pair.publicKey, { algorithms: [alg] }), "ERR_JWS_SIGNATURE_VERIFICATION_FAILED");
+
+    // jose signs (a JWS and a JWT), polyjose verifies with jose's exported public JWK.
+    const joseHeader = { alg, kid: `jose-${alg}` };
+    const joseToken = await new jose.CompactSign(PAYLOAD).setProtectedHeader(joseHeader).sign(pair.privateKey);
+    const verified = await pj.jwsVerifyCompact(joseToken, asPj(pubJwk), { allowedAlgs: [alg] });
+    assert.equal(verified.alg, alg);
+    assert.deepEqual(verified.payload, PAYLOAD);
+    assert.deepEqual(verified.protectedHeader, joseHeader);
+    await polyjoseRejects(pj.jwsVerifyCompact(flipBit(joseToken, 2), asPj(pubJwk), { allowedAlgs: [alg] }), "InvalidSignature");
+    const joseJwt = await new jose.SignJWT(CLAIMS).setProtectedHeader({ alg }).sign(pair.privateKey);
+    const claims = await pj.jwtVerify(joseJwt, asPj(pubJwk), { allowedAlgs: [alg], audiences: ["interop"], now: NOW });
+    assert.deepEqual(claims.claims, CLAIMS);
+    await polyjoseRejects(pj.jwtVerify(flipBit(joseJwt, 2), asPj(pubJwk), { allowedAlgs: [alg], audiences: ["interop"], now: NOW }), "InvalidSignature");
   });
 }
 

@@ -4,10 +4,12 @@
 //!
 //! Every secret-bearing export runs with fresh random secrets: keys, payloads, plaintext, `aad`,
 //! DER and PEM imports and exports, the PBES2 password, and the private JWKs that the exports
-//! generate or return. Then the whole `wasm_bindgen::memory()` buffer is scanned for each secret
-//! in the forms it takes there: the raw octets, and the base64url text of a JWK member or a token
-//! segment (RFC 7515 §2, RFC 7517 §4), and for a JWE recipient's EC private key also the
-//! little-endian and Montgomery forms the curve crates hold it in (`scalarLe`, `scalarMont`;
+//! generate or return. An ML-DSA key (RFC 9964 §4) is scanned for its seed and, in Node, for the
+//! seed's secret expansions rho' and K (FIPS 204 Algorithm 6; [`MlDsaKey`]). Then the whole
+//! `wasm_bindgen::memory()` buffer is scanned for each secret in the forms it takes there: the
+//! raw octets, and the base64url text of a JWK member or a token segment (RFC 7515 §2,
+//! RFC 7517 §4), and for a JWE recipient's EC private key also the little-endian and Montgomery
+//! forms the curve crates hold it in (`scalarLe`, `scalarMont`;
 //! issue #31). The adapter's claim (ADR 0030 §7.1–§7.3, `src/lib.rs`) is
 //! **no copy on the Rust heap**. Every exception is an entry of [`KNOWN`], with its exact count
 //! and its reason. Anything else fails the test, a copy on the shadow stack included, and so does
@@ -28,8 +30,9 @@
 //!   the primitives and the framework make.
 //! - **Snapshots.** Each call runs between two JS-side copies of the whole buffer
 //!   (`memory.buffer.slice(0)`, [`measure`]):
-//!   - Before the first copy, the test zeroes 192 KiB of shadow stack below its frame
-//!     ([`scrub_stack`]). Earlier setup steps then leave no fragments, and a stack hit belongs to
+//!   - Before the first copy, the test zeroes 576 KiB of shadow stack below its frame
+//!     ([`scrub_stack`]), more than the deepest measured call reaches (ML-DSA-87), which
+//!     [`measure`] checks. Earlier setup steps then leave no fragments, and a stack hit belongs to
 //!     the measured call.
 //!   - The call runs below a 16 KiB zeroed pad ([`padded`]). The second snapshot is then taken
 //!     from frames that lie inside the pad, not over the call's own dead frames, which would
@@ -188,6 +191,28 @@ export function bytesEqual(a, b) {
   return a instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]);
 }
 export function snapshot(memory) { return new Uint8Array(memory.buffer.slice(0)); }
+// The lowest address below `limit` whose byte differs between two snapshots, or -1.
+export function lowestChange(a, b, limit) {
+  for (let i = 0; i < limit; i++) if (a[i] !== b[i]) return i;
+  return -1;
+}
+// An ML-DSA private AKP JWK (RFC 9964 §3-§4) made from a seed made here, with Node's crypto
+// (OpenSSL): a seed-only PKCS #8 key (RFC 9881 §6, the `seed` CHOICE of the private key)
+// exported as a JWK. Also the seed's secret expansions (FIPS 204 Algorithm 6,
+// ML-DSA.KeyGen_internal, line 1): (rho, rho', K) = H(seed || k || l, 128), of which rho' (64
+// octets) and K (32 octets) are secret; the expanded signing key holds K (FIPS 204 Algorithm 24).
+// Undefined where there is no node:crypto (Chrome): the test then makes the key with polyjose.
+const ML_DSA = { "ML-DSA-44": [0x11, 4, 4], "ML-DSA-65": [0x12, 6, 5], "ML-DSA-87": [0x13, 8, 7] };
+export function akpFromSeed(alg, seed) {
+  const crypto = globalThis.process?.getBuiltinModule?.("node:crypto");
+  if (crypto === undefined) return undefined;
+  const [oid, k, l] = ML_DSA[alg];
+  const der = cat(Uint8Array.from([0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86,
+    0x48, 0x01, 0x65, 0x03, 0x04, 0x03, oid, 0x04, 0x22, 0x80, 0x20]), seed);
+  const jwk = crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({ format: "jwk" });
+  const h = crypto.createHash("shake256", { outputLength: 128 }).update(cat(seed, Uint8Array.of(k, l))).digest();
+  return [JSON.stringify(jwk), Uint8Array.from(h.subarray(32, 96)), Uint8Array.from(h.subarray(96, 128))];
+}
 function find(mem, pat) {
   const out = [];
   const last = mem.length - pat.length;
@@ -242,6 +267,10 @@ extern "C" {
     #[wasm_bindgen(js_name = bytesEqual)]
     fn bytes_equal(a: &JsValue, b: &Uint8Array) -> bool;
     fn snapshot(memory: &JsValue) -> Uint8Array;
+    #[wasm_bindgen(js_name = lowestChange)]
+    fn lowest_change(a: &Uint8Array, b: &Uint8Array, limit: u32) -> i32;
+    #[wasm_bindgen(js_name = akpFromSeed)]
+    fn akp_from_seed(alg: &str, seed: &Uint8Array) -> JsValue;
     fn scan(memory: &Uint8Array, secret: &Uint8Array) -> Uint32Array;
 }
 
@@ -345,6 +374,10 @@ const KNOWN: &[Known] = &[
     known("jwtDecryptNested", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     known("jwtDecryptNestedWithJwks", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     known("jwtSign(HS512)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
+    // 0036 T03: the same claims copy as jwtSign(HS512); the key's seed, rho' and K leave none.
+    known("jwtSign(ML-DSA-44)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
+    known("jwtSign(ML-DSA-65)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
+    known("jwtSign(ML-DSA-87)", "claims sub", r(0, 0, 1), r(0, 0, 1), JWT_CLAIMS),
     known("jwtVerify(HS512)", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     known("jwtVerifyWithJwks(HS512)", "claims sub", r(0, 0, 2), r(0, 0, 2), JWT_CLAIMS),
     // On the shadow stack.
@@ -427,8 +460,12 @@ const KNOWN: &[Known] = &[
 static DATA_ANCHOR: [u8; 8] = *b"F03-data";
 
 /// How much shadow stack below the test's frame [`scrub_stack`] zeroes: more than [`PAD_BYTES`]
-/// plus the deepest stack hit measured (about 70 KiB below the stack top in the dev profile).
-const SCRUB_BYTES: usize = 192 * 1024;
+/// plus the deepest write of any measured call. That is ML-DSA-87 (feature 0036 T03, measured by
+/// painting the stack): 502 KiB in the dev profile and 309 KiB at opt-level z for
+/// `jwsSignCompact`, `jwtSign`, `jwkParse` and `jwkGenerateForAlg`, most of it the core's own
+/// dead-stack wipe after the key is built (`crates/polyjose/src/jwk.rs`, `wipe`). [`measure`]
+/// fails if a call writes below the scrubbed region.
+const SCRUB_BYTES: usize = 576 * 1024;
 
 /// The zeroed pad between the snapshots' frames and the measured call's frames ([`padded`]).
 const PAD_BYTES: usize = 16 * 1024;
@@ -548,12 +585,29 @@ struct Measured {
     after: Uint8Array,
 }
 
+/// The address of a local of the caller's frame.
+#[inline(never)]
+fn stack_address() -> usize {
+    let local = core::hint::black_box(0u8);
+    core::ptr::addr_of!(local) as usize
+}
+
 /// Runs `call` between two snapshots of linear memory, on a scrubbed shadow stack, below a pad.
+/// Fails if `call` changed a byte below the scrubbed region: a fragment of an earlier step there
+/// could then sit where this call left a copy, and hide it (only new addresses count).
 fn measure<R>(call: impl FnOnce() -> R) -> (Measured, R) {
+    let floor = u32::try_from(stack_address() - SCRUB_BYTES).unwrap();
     scrub_stack();
     let before = snapshot(&wasm_bindgen::memory());
     let out = padded(call);
     let after = snapshot(&wasm_bindgen::memory());
+    let deepest = lowest_change(&before, &after, floor);
+    assert!(
+        deepest < 0,
+        "the measured call wrote at {deepest:#x}, below the {} KiB scrubbed under {floor:#x}: \
+         raise SCRUB_BYTES",
+        SCRUB_BYTES / 1024
+    );
     (Measured { before, after }, out)
 }
 
@@ -1157,6 +1211,118 @@ fn jws_sign_and_verify() {
     ]);
     let (m, _) = measure(|| ok(jws::jws_verify_compact(s(&token), s(&key), &policy)));
     r.check("jwsVerifyCompact(HS512, detached)", &m, &all);
+    r.finish();
+}
+
+// --- ML-DSA (RFC 9964) -------------------------------------------------------------------------
+
+const ML_DSA_ALGS: [&str; 3] = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
+
+/// A private AKP key (RFC 9964 §3–§4) and the forms its secrets take: the seed (`priv`), raw and
+/// base64url, and, where Node's crypto made the key, the seed's expansions rho' and K (FIPS 204
+/// Algorithm 6), raw.
+struct MlDsaKey {
+    jwk: JsValue,
+    seed: Octets,
+    expanded: Vec<Secret>,
+}
+
+impl MlDsaKey {
+    /// A key from a fresh seed made in JS ([`akp_from_seed`]), so the test puts no copy of it into
+    /// wasm memory. Without Node's crypto (Chrome) the key comes from `jwkGenerateForAlg` in setup,
+    /// a call [`ml_dsa`] measures to leave no copy (or its [`KNOWN`] entry), and the expansions
+    /// are not scanned.
+    fn new(alg: &str) -> Self {
+        let seed = rand(32);
+        let made = akp_from_seed(alg, &seed);
+        // The Node runs (dev and release) always have it, so they always scan the expansions.
+        assert!(
+            cfg!(feature = "browser") || !made.is_undefined(),
+            "no node:crypto in a Node run"
+        );
+        if made.is_undefined() {
+            let jwk = js(keys::jwk_generate_for_alg(alg));
+            let seed = Octets::member("seed", "seed (base64url)", &jwk, "priv");
+            return Self {
+                jwk,
+                seed,
+                expanded: Vec::new(),
+            };
+        }
+        let parts = Array::from(&made);
+        let jwk = parts.get(0);
+        assert!(bytes_equal(&unb64u(&member(&jwk, "priv")).into(), &seed));
+        let octets = |i: u32| parts.get(i).dyn_into::<Uint8Array>().unwrap();
+        Self {
+            jwk,
+            seed: Octets::of("seed", "seed (base64url)", seed),
+            expanded: vec![Secret::new("rho'", octets(1)), Secret::new("K", octets(2))],
+        }
+    }
+
+    /// Every secret of the key, then `others`.
+    fn with<'a>(&'a self, others: &[&'a Secret]) -> Vec<&'a Secret> {
+        let mut all = vec![&self.seed.raw, &self.seed.text];
+        all.extend(self.expanded.iter());
+        all.extend_from_slice(others);
+        all
+    }
+}
+
+/// ML-DSA (RFC 9964) generation, import, signing and verification. Every signing call gets a
+/// key of its own, so a copy left by an earlier call can't hide one of this call's.
+#[wasm_bindgen_test]
+fn ml_dsa() {
+    let mut r = Report::new();
+    for alg in ML_DSA_ALGS {
+        let (m, jwk) = measure(|| js(keys::jwk_generate_for_alg(alg)));
+        let seed = Octets::member("seed", "seed (base64url)", &jwk, "priv");
+        r.check(
+            &format!("jwkGenerateForAlg({alg})"),
+            &m,
+            &[&seed.raw, &seed.text],
+        );
+
+        let key = MlDsaKey::new(alg);
+        let (m, _) = measure(|| js(jwk::jwk_parse(s(&key.jwk))));
+        r.check(&format!("jwkParse({alg})"), &m, &key.with(&[]));
+
+        let key = MlDsaKey::new(alg);
+        let payload = payload();
+        let options = object(&[("protectedHeader", protected(alg))]);
+        let (m, token) = measure(|| {
+            js(jws::jws_sign_compact(
+                b(&payload.raw.bytes),
+                s(&key.jwk),
+                &options,
+            ))
+        });
+        r.check(
+            &format!("jwsSignCompact({alg})"),
+            &m,
+            &key.with(&[&payload.raw, &payload.text]),
+        );
+
+        let public = JsValue::from(ok(jwk::jwk_to_public(s(&key.jwk))));
+        let policy = verify_options(alg);
+        let (m, out) = measure(|| ok(jws::jws_verify_compact(s(&token), s(&public), &policy)));
+        assert!(bytes_equal(&get(&out, "payload"), &payload.raw.bytes));
+        r.check(
+            &format!("jwsVerifyCompact({alg})"),
+            &m,
+            &[&payload.raw, &payload.text],
+        );
+
+        let key = MlDsaKey::new(alg);
+        let c = fresh_claims();
+        let sign_options = object(&[("alg", alg.into())]);
+        let (m, _) = measure(|| js(jwt::jwt_sign(s(&c.text), s(&key.jwk), &sign_options)));
+        r.check(
+            &format!("jwtSign({alg})"),
+            &m,
+            &key.with(&[&c.sub, &c.sub_b64u]),
+        );
+    }
     r.finish();
 }
 
