@@ -18,7 +18,11 @@ import org.junit.jupiter.api.TestFactory
  * The key objects (ADR 0075, ADR 0076, ADR 0080 §5) on the host JVM against the release-built host
  * library: every check of the shared [KeyObjectChecks], as one JUnit test each. The native byte
  * count of the GC check is the C allocator's own: `malloc_zone_statistics` on macOS, `mallinfo2`
- * on Linux (glibc), which count the Rust heap and not the Java heap.
+ * on Linux (glibc 2.33 or later), which count the Rust heap and not the Java heap. Windows (the
+ * `win32-x86-64` host of binding-android.yml) has no such figure: the Rust heap there is the
+ * process heap, which `HeapWalk` counts only slowly and the process memory counters only coarsely
+ * (freed pages stay committed), so on Windows alone the GC check runs without the byte bound and
+ * its name and log line say so. Any other host fails.
  */
 class KeyObjectTest {
     @TestFactory
@@ -27,7 +31,7 @@ class KeyObjectTest {
             System.getProperty("polyjose.vectors") ?: error("system property polyjose.vectors is not set (bindings/kotlin/jvm/build.gradle.kts)"),
         )
         val read = { path: String -> String(Files.readAllBytes(vectors.resolve(path)), Charsets.UTF_8) }
-        return KeyObjectChecks.all(read, ::mallocBytesInUse).map { (name, check) -> DynamicTest.dynamicTest(name) { check() } }
+        return KeyObjectChecks.all(read, nativeBytes()).map { (name, check) -> DynamicTest.dynamicTest(name) { check() } }
     }
 
     /**
@@ -94,9 +98,14 @@ class KeyObjectTest {
         @JvmStatic external fun mallinfo2(): MallInfo2
     }
 
-    private fun mallocBytesInUse(): Long = when {
-        Platform.isMac() -> MallocStatistics().also { LibSystem.malloc_zone_statistics(null, it) }.sizeInUse
-        Platform.isLinux() -> Glibc.mallinfo2().let { it.uordblks + it.hblkhd }
+    /**
+     * The host's native-bytes reading for the GC check: `null` (no byte bound) on Windows only, by
+     * name; a host that is none of macOS, Linux and Windows fails rather than skipping the bound.
+     */
+    private fun nativeBytes(): (() -> Long)? = when {
+        Platform.isMac() -> { -> MallocStatistics().also { LibSystem.malloc_zone_statistics(null, it) }.sizeInUse }
+        Platform.isLinux() -> { -> Glibc.mallinfo2().let { it.uordblks + it.hblkhd } }
+        Platform.isWindows() -> null.also { println("key objects: Windows has no allocator statistics; the GC check runs without its native-bytes bound") }
         else -> error("no allocator statistics on ${System.getProperty("os.name")}")
     }
 }

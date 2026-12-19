@@ -53,8 +53,11 @@ allow-lists, use after `close()` of every member and operation (`InvalidKey`), d
 during 8 concurrent threads (100 rounds), 10,000 unclosed and temporary keys under `System.gc()`
 pressure (every wrapper and handle collected, native memory flat, so the cleaner freed them), the
 RFC 9964 A.1 AKP keys, a platform key's public JWK as a `Key`, and no secret in any printed key or
-error. `nativeBytes` is the host's native heap count. Hosts:
-`jvm/src/test/kotlin/dev/polyjose/KeyObjectTest.kt` (the C allocator's statistics) and
+error. `nativeBytes` is the host's native heap count, or `null` where the allocator gives none (the
+JVM on Windows: the GC check then checks the collection only, and its name and log line say the
+freed bytes were not measured). Hosts:
+`jvm/src/test/kotlin/dev/polyjose/KeyObjectTest.kt` (the C allocator's statistics on macOS and
+glibc Linux, none on Windows) and
 `android/src/androidTest/kotlin/dev/polyjose/KeyObjectInstrumentedTest.kt`
 (`Debug.getNativeHeapAllocatedSize()`).
 
