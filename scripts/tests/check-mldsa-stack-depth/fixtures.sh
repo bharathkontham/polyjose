@@ -17,7 +17,16 @@
 #      on x86_64 a tail jump through a register loaded from d's GOT slot (256 + 8 bytes);
 #   8. root call sites: on x86_64 a call through a register loaded from the root's GOT slot is a
 #      call site (its wipe is checked), and a read of that slot that is not called fails; a root's
-#      address in a relocated slot on aarch64, and a root reached by a branch, fail.
+#      address in a relocated slot on aarch64, arm and i686 (REL: the addend in the slot's dumped
+#      contents, with the Thumb bit on arm), and a root reached by a branch, fail; so do a REL
+#      slot with no contents and an arm conditional call to the root with no wipe after it;
+#   9. arm: a conditional call to a deep callee is counted (over 75%), a call with no symbol and a
+#      conditional branch into another function fail, lld's 0xd4d4 padding (bmi to its address -
+#      0x54) ending a function passes; x86: register state does not carry into a second function
+#      of the same name; a locally defined memcpy is followed through memcpy@plt (over 75%); and
+#      INDIRECT_OK does not waive an indirect jump in the signing step.
+# Optional variables for one dump: extra (lines after b's body, may start new functions), rinj
+# (lines added to every signing root), nocont (no .contents file).
 set -uo pipefail
 script=$(cd "$(dirname "$0")/../.." && pwd -P)/check-mldsa-stack-depth.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/mldsa-stack-depth-test.XXXXXX") || exit 2
@@ -36,11 +45,12 @@ check() { # <name> <want exit> <dir> <pattern>...: runs the script, checks its e
 # follow: how each root's caller calls it: wipe (then calls wipe_stack), tail (aarch64: wipe_stack
 # by a tail branch after a 32-byte epilogue), other (then calls "other"), gotreg (x86_64: through
 # r14 loaded from the root's GOT slot), gotleak (x86_64: also reads that slot and stores it), slot
-# (the root's address in a relocated slot), branch (a tail branch to the root).
+# (the root's address in a relocated slot), branch (a tail branch to the root), condcall (arm:
+# also a second call site, `blne` to the root followed by a call to "other").
 # inject: lines added to callee b, or "noframe" for roots with no prologue.
 dump() {
   local arch=$1 dir=$2 words=$3 skip=${4:-} follow=${5:-wipe} inj=${6:-} p r k=0 at=$((0x10000)) root slot pro sub call tail plt rt
-  local wipe="polyjose::jwk::wipe_stack::<$words>" rel=$work/rel
+  local wipe="polyjose::jwk::wipe_stack::<$words>" rel=$work/rel cont=$work/contents
   mkdir -p "$dir"
   case $arch in
     aarch64) pro=$'stp\tx29, x30, [sp, #-0x10]!' sub=$'sub\tsp, sp, #0x' call=bl tail=b plt=$'br\tx17' rt=R_AARCH64_RELATIVE ;;
@@ -52,9 +62,19 @@ dump() {
   fn() { hdr "${3:-$at}" "$1"; printf ' 1:\t%s\n 1:\t%s%s\n' "$pro" "$sub" "$2"; [ -n "${3:-}" ] || at=$((at + 0x1000)); }
   ins() { printf ' 1:\t%s\n' "$@"; }                 # one instruction per argument
   to() { printf ' 1:\t%s\t0x1 <%s>\n' "$1" "$2"; }   # a direct call or branch to a function
-  printf '%016x %s *ABS*+0x5000\n' $((0x8ff000)) "$rt" >"$rel"     # d's GOT slot
+  reloc() { # <slot> <target>: a RELATIVE record; REL targets (arm, i686) keep the addend in the slot
+    local v=$(($2 | ($([ "$arch" = arm ] && echo 1 || echo 0))))   # bit 0: a Thumb function
+    case $arch in
+      arm | i686) printf '%08x %s           *ABS*\n' "$1" "$rt" >>"$rel"
+        printf ' %x %02x%02x%02x%02x                             ....\n' "$1" $((v & 255)) $((v >> 8 & 255)) $((v >> 16 & 255)) $((v >> 24 & 255)) >>"$cont" ;;
+      *) printf '%016x %s *ABS*+0x%x\n' "$1" "$rt" "$2" >>"$rel" ;;
+    esac
+  }
+  : >"$rel"; echo "Contents of section .data.rel.ro:" >"$cont"
+  reloc $((0x8ff000)) $((0x5000))     # d's GOT slot
   { fn a 800; to "$call" b; if [ "$arch" = arm ]; then to bl __ThumbV7PILongThunk_memcpy; else to "$call" memcpy@plt; fi
     fn b 1000; case $inj in "" | noframe) ;; *) while IFS= read -r l; do ins "$l"; done <<<"$inj" ;; esac
+    [ -z "${extra:-}" ] || printf '%s\n' "$extra"
     fn c 1400; fn d 100 $((0x5000))
     hdr $((0x6000)) memcpy@plt; ins "$plt"
     [ "$arch" = arm ] && { hdr $((0x6100)) __ThumbV7PILongThunk_memcpy; ins $'bx\tr12'; }
@@ -68,6 +88,7 @@ dump() {
         [ "$r" = "$skip" ] && continue
         k=$((k + 1)) root=$at slot=$(printf '0x%x' $((0x900000 + 8 * k)))
         if [ "$inj" = noframe ]; then hdr "$at" "$r"; ins nop; at=$((at + 0x1000)); else fn "$r" ff0; fi
+        case $r in *signed*) [ -z "${rinj:-}" ] || while IFS= read -r l; do ins "$l"; done <<<"$rinj" ;; esac
         to "$call" a; to "$call" c
         hdr "$at" "caller $p ${r%%::<*}"; at=$((at + 0x1000))
         case $follow in
@@ -75,13 +96,16 @@ dump() {
           gotreg) ins $'mov\tr14, qword ptr [rip + 0x10] # '"$slot" $'call\tr14'; to call "$wipe" ;;
           gotleak) to call "$r"; to call "$wipe"; ins $'mov\trax, qword ptr [rip + 0x10] # '"$slot" $'mov\tqword ptr [rdi], rax' ;;
           branch) to "$tail" "$r" ;;
+          condcall) to bl "$r"; to bl "$wipe"; to blne "$r"; to bl other ;;
           other) to "$call" "$r"; to "$call" other ;;
           *) to "$call" "$r"; to "$call" "$wipe" ;;
         esac
-        case $follow in gotreg | gotleak | slot) printf '%016x %s *ABS*+0x%x\n' "$slot" "$rt" "$root" >>"$rel" ;; esac
+        case $follow in gotreg | gotleak | slot) reloc "$slot" "$root" ;; esac
       done
     done; } >"$dir/lib.$arch.s"
   mv "$rel" "$dir/lib.$arch.rel"
+  case $arch in arm | i686) [ -n "${nocont:-}" ] || mv "$cont" "$dir/lib.$arch.contents" ;; esac
+  rm -f "$cont"
 }
 for kib in 16 12; do
   for c in SIGN_ CLONE_ ""; do for p in 44 65 87; do echo "    pub(super) const ${c}ML_DSA_$p: usize = pick(999, $kib);"; done; done >"$work/akp-$kib.rs"
@@ -125,4 +149,19 @@ dump x86_64 "$work/gotregow" 1024 "" gotreg; check "that call site's wipe is che
 dump x86_64 "$work/gotleak" 2048 "" gotleak; check "root's GOT slot read and not called fails (x86_64)" 1 "$work/gotleak" "FAIL .*caller 44 .* reads the root's address from 0x900008 and does not call it"
 dump aarch64 "$work/slot" 2048 "" slot; check "root's address in a relocated slot fails (aarch64)" 1 "$work/slot" "FAIL .*the root's address is in the relocated slot 0x900008; calls through it are not followed on aarch64"
 dump aarch64 "$work/branch" 2048 "" branch; check "root reached by a branch fails" 1 "$work/branch" "FAIL .*reaches the root by a branch, not a call"
+# 8 (REL) and 9
+dump arm "$work/armslot" 2048 "" slot; check "root's address in a REL slot fails (arm, Thumb bit)" 1 "$work/armslot" "FAIL .*the root's address is in the relocated slot 0x900008; calls through it are not followed on arm"
+dump i686 "$work/x86slot" 2048 "" slot; check "root's address in a REL slot fails (i686)" 1 "$work/x86slot" "FAIL .*the root's address is in the relocated slot 0x900008; calls through it are not followed on i686"
+nocont=1 dump arm "$work/nocont" 2048 "" slot; check "REL slots with no section contents fail closed" 1 "$work/nocont" "FAIL lib: 13 relocated slots have no addend and no section contents"
+dump arm "$work/condcall" 2048 "" condcall; check "arm conditional call to the root is a call site" 1 "$work/condcall" "FAIL .*the call in caller 44 .* is not followed by wipe_stack \(next: other\)"
+extra=$'0000000000005400 <deep>:\n 1:\tpush\t{r4, lr}\n 1:\tsub\tsp, #0x3000' dump arm "$work/blne" 2048 "" wipe $'blne\t0x1 <deep>'
+check "arm conditional call to a deep callee is counted" 1 "$work/blne" "FAIL .*signed +ML-DSA-44.*over 75%"
+dump arm "$work/nosym" 2048 "" wipe $'bl\t0x1234'; check "arm call with no symbol fails closed" 1 "$work/nosym" "FAIL .*b: call with no symbol: bl 0x1234"
+dump arm "$work/bne" 2048 "" wipe $'bne\t0xdead0000 <c+0x4>'; check "arm conditional branch into another function fails closed" 1 "$work/bne" "FAIL .*b: unresolved branch target: bne 0xdead0000 <c\+0x4>"
+extra=$' 5900:\tbmi\t0x58ac <c+0x2>\n 5902:\tbmi\t0x58ae <c+0x4>' dump arm "$work/pad" 2048; check "arm lld padding after a function passes" 0 "$work/pad" "^OK"
+extra=$'0000000000005800 <b>:\n 1:\tjmp\tr14' dump x86_64 "$work/dup" 2048 "" wipe $'mov\tr14, qword ptr [rip + 0x10] # 0x8ff000'
+check "x86_64 register state does not carry into a second function of the same name" 1 "$work/dup" "FAIL .*b: indirect jump: jmp r14"
+extra=$'0000000000005800 <memcpy>:\n 1:\tstp\tx29, x30, [sp, #-0x10]!\n 1:\tsub\tsp, sp, #0x3000' dump aarch64 "$work/localplt" 2048
+check "a PLT stub of a locally defined function is followed" 1 "$work/localplt" "FAIL .*signed +ML-DSA-44.*over 75%"
+rinj=$'br\tx8' dump aarch64 "$work/okjump" 2048; check "INDIRECT_OK does not waive an indirect jump" 1 "$work/okjump" "FAIL .*signed::<ml_dsa::MlDsa44.*: indirect jump: br x8"
 completed=1; exit "$failed"
