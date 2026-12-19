@@ -13,24 +13,37 @@
 # 3. Finds the roots for ML-DSA-44/65/87: akp::signed (signing), akp::encoded (a generated key's
 #    `pub`), jwk::cloned (cloning) and jwk::in_own_frame (import), and computes each one's static
 #    worst-case depth: its frame plus the deepest callee, recursively (aarch64, x86_64, i686,
-#    arm). x86_64 calls through the GOT, direct or through a register loaded from it, are
-#    resolved from the dynamic relocations.
+#    arm). Callees are the targets of calls and of branches out of the function, conditional ones
+#    included. x86_64 calls and jumps through the GOT, direct or through a register loaded from
+#    it, are resolved from the dynamic relocations, and so are a root's own call sites.
 # 4. Takes each root's wipe from the binary: the first call after the root's call site in its
 #    caller must be jwk::wipe_stack::<WORDS>, WORDS × 8 bytes, and that must equal the optimized
 #    figure of the matching `pick(_, optimized)` in akp.rs. A wipe reached by a tail branch after
 #    the caller's epilogue starts above the caller's frame, so that frame is subtracted.
 # 5. Fails (exit 1) when a root's depth exceeds 75% of its effective wipe, and fails closed when
-#    a root is missing for a parameter set in a library, a root's call site has no following
-#    wipe_stack, a root's frame reads as empty, or a root's call tree has a recursive cycle, an
-#    indirect call or a dynamic stack adjustment that INDIRECT_OK below does not list.
+#    a root is missing for a parameter set in a library; a root's call site has no following
+#    wipe_stack, or is a branch rather than a call; a root's frame reads as empty; the root's
+#    address is taken in code, or sits in a relocated slot that no resolved call goes through (on
+#    x86_64) or at all (elsewhere); or a root's call tree has a recursive cycle, an unresolved
+#    callee (a name or address that is no function of the disassembly), or an indirect call,
+#    indirect jump or dynamic stack adjustment that INDIRECT_OK below does not list. An aarch64
+#    `br` after LLVM's jump-table sequence (an indexed load added to a base) is not an indirect jump.
 # 6. Prints one line per library, root and parameter set (72): depth, wipe, effective wipe, %.
 #
-# Counted as 0: external calls (libc, the allocator behind __rust_alloc), and the panic entry
-# points and _Unwind_Resume (NORETURN below): they never return, so on that path no wipe runs at
-# all (a panic unwinds past it). Known limits: allocator and libc frames are not seen; register
-# jumps (jump tables) are not followed; "the first call after the root's call" is read in address
-# order; Linux, Windows and iOS libraries are not built locally (the Android builds of the same
-# architectures stand in for them).
+# Counted as 0: external calls (PLT stubs, Mach-O __stubs, linker thunks to them and GOT entries
+# bound to another library: libc, the allocator behind __rust_alloc), and the panic entry points
+# and _Unwind_Resume (NORETURN below): they never return, so on that path no wipe runs at all (a
+# panic unwinds past it). Known limits: allocator and libc frames are not seen; register values
+# are tracked in address order, not per path; calls through a register are resolved only on
+# x86_64 and only from a GOT load (x86 jump tables fail as indirect jumps; arm tbb, tbh and
+# `add pc` tables are not followed); aarch64 jump-table targets are taken to stay in the
+# function; a root's address computed in aarch64, arm or i686 code (adrp/add, literal pools,
+# GOT-relative lea), or stored in data of a host Mach-O library (no relocations are dumped), is
+# not seen; on arm a conditional
+# branch into the middle of another function is taken for a literal pool read as code and
+# ignored; "the first call after the root's call" is read in address order; Linux, Windows and
+# iOS libraries are not built locally (the Android builds of the same architectures stand in
+# for them).
 #
 # Usage: scripts/check-mldsa-stack-depth.sh [work-dir]
 #        scripts/check-mldsa-stack-depth.sh --dumps <dir> [akp.rs]   (analysis only, of prepared
@@ -76,7 +89,7 @@ else
 fi
 
 python3 -I - "$akp" "$dumps" <<'PY'
-import glob, os, re, sys
+import bisect, glob, os, re, sys
 sys.setrecursionlimit(100000)
 akp, dumps = sys.argv[1], sys.argv[2]
 LIMIT = 0.75
@@ -84,8 +97,10 @@ LIMIT = 0.75
 NORETURN = re.compile(r"^(core::panicking::|core::(option|result)::(unwrap|expect)_failed"
                       r"|core::slice::index::\w+_fail|alloc::alloc::handle_alloc_error|alloc::raw_vec::handle_error"
                       r"|alloc::raw_vec::capacity_overflow|std::process::abort|__rustc::rust_begin_unwind|_Unwind_Resume$)")
-# Functions whose indirect calls or dynamic stack adjustments are accepted, each with its reason.
-# Keys are regexes over "<arch>:<function>".
+# Stubs that jump to another library's function (ELF PLT entries, Mach-O __stubs): external.
+EXTERNAL = re.compile(r"(.*@plt|\.plt|__stubs|__stub_helper)$")
+# Functions whose indirect calls, indirect jumps or dynamic stack adjustments are accepted, each
+# with its reason. Keys are regexes over "<arch>:<function>". An unresolved callee is never accepted.
 GETRANDOM = ("getrandom 0.4 calls libc's getrandom(2) through the pointer dlsym returned (Android,"
              " ADR 0005): an external call, counted 0")
 INDIRECT_OK = {r"\w+:getrandom::backends::linux_android_with_fallback::init$": GETRANDOM,
@@ -100,125 +115,222 @@ def die(msg): print("ERROR: " + msg, file=sys.stderr); sys.exit(2)
 if len(picks) != 9: die("found %d of the 9 ML-DSA pick(...) constants in %s" % (len(picks), akp))
 if not glob.glob(os.path.join(dumps, "*.s")): die("no disassembly in " + dumps)
 
+# x86 general-purpose registers: every name (eax, ax, al, r14d, ...) -> its 64-bit register.
+X86 = {}
+for r in "abcd": X86.update({n: "r%sx" % r for n in ("r%sx" % r, "e%sx" % r, r + "x", r + "l", r + "h")})
+for r in ("si", "di", "bp", "sp"): X86.update({n: "r" + r for n in ("r" + r, "e" + r, r, r + "l")})
+for r in range(8, 16): X86.update({"r%d%s" % (r, s): "r%d" % r for s in ("", "d", "w", "b")})
+CALLER_SAVED = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")    # clobbered by a call
+X86_READ = re.compile(r"(call|j\w+|push|cmp|test|bt|nop\w*|ud2|int3|hlt|ret\w*|endbr\d+|[lms]fence|prefetch\w*|u?comis[sd])$")
+X86_IMPLICIT = {"mul": "rax rdx", "div": "rax rdx", "idiv": "rax rdx", "cqo": "rdx", "cdq": "rdx", "cwd": "rdx",
+                "cdqe": "rax", "cwde": "rax", "cbw": "rax", "cpuid": "rax rbx rcx rdx", "rdtsc": "rax rdx",
+                "rdtscp": "rax rcx rdx", "xgetbv": "rax rdx", "syscall": "rax rcx r11", "leave": "rbp rsp",
+                "cmpxchg": "rax", "cmpxchg8b": "rax rdx", "cmpxchg16b": "rax rdx"}
+X86_STRING = re.compile(r"(rep\w*|movs[bwdq]?|stos[bwdq]|lods[bwdq]|scas[bwdq]|cmps[bwdq])$")   # rax rcx rsi rdi
+RIP = re.compile(r"\[rip \+ 0x[0-9a-f]+\]\s*# 0x([0-9a-f]+)")
+DIRECT = re.compile(r"(?:[^<]*?, )?(?:0x)?([0-9a-f]+) <(.*)>$")
+ARM_COND = re.compile(r"b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(\.w|\.n)?$")
+
 def imm(s):
     s = s.strip().lstrip("#$")
     return int(s, 16) if s.lower().lstrip("-").startswith("0x") else int(s)
 
 def load(path, relpath, arch):
-    funcs, addr, cur = {}, {}, None
+    funcs, starts, spans, cur = {}, {}, [], None
     hdr, ins = re.compile(r"^([0-9a-f]+) <(.*)>:$"), re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
     for line in open(path, errors="replace"):
         m = hdr.match(line.rstrip("\n"))
         if m:
-            cur = m.group(2); funcs.setdefault(cur, []); addr[int(m.group(1), 16)] = cur; continue
+            cur = m.group(2); funcs.setdefault(cur, []); a = int(m.group(1), 16)
+            starts[a] = cur; spans.append([a, a, cur]); continue
         m = ins.match(line)
         if m and cur is not None:
             ops = m.group(3) if arch in ("x86_64", "i686") else re.sub(r"\s+(//|;|@)(\s.*)?$", "", m.group(3))
-            funcs[cur].append((m.group(2), ops))
-    got = {}
+            funcs[cur].append((int(m.group(1), 16), m.group(2), ops)); spans[-1][1] = int(m.group(1), 16)
+    got = {}           # relocated slot -> function, "EXT:<symbol>", or None (not a function start)
     if os.path.exists(relpath):
         for line in open(relpath):
             f = line.split()
             if len(f) == 3 and f[1].endswith("_RELATIVE") and f[2].startswith("*ABS*+"):
-                got[int(f[0], 16)] = addr.get(int(f[2][6:], 16))   # None: not a function start
+                got[int(f[0], 16)] = starts.get(int(f[2][6:], 16))
             elif len(f) == 3 and re.match(r"R_\w+_(GLOB_DAT|JUMP_SLOT)$", f[1]):
                 got[int(f[0], 16)] = "EXT:" + f[2]
-    return funcs, got
-
-def target(ops, got):
-    m = re.search(r"ptr \[rip \+ 0x[0-9a-f]+\]\s*# (0x[0-9a-f]+)", ops)
-    if m: return got.get(int(m.group(1), 16))         # a call through the GOT
-    m = re.search(r"<(.*)>\s*$", ops)
-    if not m: return None
-    return ("EXT:" + m.group(1)) if re.search(r"\+0x[0-9a-f]+$", m.group(1)) else m.group(1)
-
-def analyze(arch, body, got):
-    """(frame, calls, notes) of one function."""
-    frame, calls, notes, regs = 0, [], [], {}
-    w, sp = (8, "rsp") if arch == "x86_64" else (4, "esp")
-    probe = False      # a probe loop's bound was counted: skip its one `sub sp, 0x1000`
-    prologue, fn = True, {}     # fn: registers holding a function's address, loaded from the GOT
-    for mn, ops in body:
-        call = tail = False
-        if arch == "aarch64":
-            m = re.search(r"\[sp, #-(0x[0-9a-f]+|\d+)\]!", ops)
-            if m and mn in ("stp", "str"): frame += imm(m.group(1))
-            m = re.match(r"(sp|x\d+), sp, #(0x[0-9a-f]+|\d+)(, lsl #12)?$", ops)
-            if mn == "sub" and m and probe and ops == "sp, sp, #0x1, lsl #12": probe = False
-            elif mn == "sub" and m:
-                frame += imm(m.group(2)) << (12 if m.group(3) else 0); probe = m.group(1) != "sp"
-            elif mn == "sub" and ops.startswith("sp, "): notes.append("dynamic sub sp: " + ops)
-            call, tail, ind = mn == "bl", mn == "b", mn == "blr"
-        elif arch in ("x86_64", "i686"):
-            if mn == "push" and prologue: frame += w     # later pushes are call arguments, popped
-            elif mn not in ("push", "mov", "lea", "sub", "endbr64", "endbr32"): prologue = False
-            if not re.match(r"(call|j\w+|push|cmp|test)$", mn):     # an instruction that writes its first operand
-                for r in [r for r in fn if ops.startswith(r)]: del fn[r]
-            m = re.match(r"(r\w+), qword ptr \[rip \+ 0x[0-9a-f]+\]\s*# (0x[0-9a-f]+)", ops)
-            if mn == "mov" and m and got.get(int(m.group(2), 16)): fn[m.group(1)] = got[int(m.group(2), 16)]
-            m = re.match(r"(r\w+), (r\w+)$", ops)
-            if mn == "mov" and m and m.group(2) in fn: fn[m.group(1)] = fn[m.group(2)]
-            if mn == "mov" and re.match(rf"(r11|eax), {sp}$", ops): regs["copy"] = ops.split(",")[0]
-            m = re.match(rf"(?:(r11|eax), \[{sp} - |(r11|eax), )(0x[0-9a-f]+|\d+)\]?$", ops)
-            if m and (mn == "lea" and m.group(1) or mn == "sub" and m.group(2) and regs.get("copy") == m.group(2)):
-                frame += imm(m.group(3)); probe = True       # a probe loop's bound: sp - N
-            m = re.match(rf"{sp}, (0x[0-9a-f]+|\d+)$", ops)
-            if mn == "sub" and m and probe and imm(m.group(1)) == 0x1000: probe = False
-            elif mn == "sub" and m: frame += imm(m.group(1))
-            elif mn == "sub" and ops.startswith(sp + ",") and not (regs.get("probed") and ops[-2:] == "ax"):
-                notes.append("dynamic sub sp: " + ops)
-            m = re.match(r"(eax|rax), (0x[0-9a-f]+|\d+)$", ops)
-            if mn == "mov" and m: regs["ax"] = imm(m.group(2))
-            call, tail = mn == "call", mn == "jmp"
-            if call and ops in fn: calls.append(fn[ops]); continue     # a GOT entry loaded earlier
-            t = target(ops, got) if call or tail else None
-            if call and t and re.search(r"probestack|chkstk", t):
-                frame += regs.get("ax", 0); regs["probed"] = 1; continue   # __rust_probestack: the frame is in eax
-            ind = call and t is None
-        else:
-            if mn in ("push", "push.w", "vpush"):
-                for part in re.search(r"\{(.*)\}", ops).group(1).split(","):
-                    a, _, b = part.strip().partition("-")
-                    frame += (int(re.sub(r"\D", "", b)) - int(re.sub(r"\D", "", a)) + 1 if b else 1) * (8 if mn == "vpush" else 4)
-            m = re.match(r"(r\d+|ip|lr), #(0x[0-9a-f]+|\d+)$", ops)
-            if mn in ("movw", "mov", "mov.w", "movs") and m: regs[m.group(1)] = imm(m.group(2))
-            if mn == "movt" and m: regs[m.group(1)] = (regs.get(m.group(1), 0) & 0xFFFF) | imm(m.group(2)) << 16
-            m = re.match(r"(?:sp, )?sp, (?:#(0x[0-9a-f]+|\d+)|(r\d+|ip|lr))$", ops)
-            if mn in ("sub", "sub.w", "subw") and m:
-                if m.group(1): frame += imm(m.group(1))
-                elif m.group(2) in regs: frame += regs[m.group(2)]
-                else: notes.append("dynamic sub sp: " + ops)
-            call, tail, ind = mn in ("bl", "blx"), mn in ("b", "b.w"), mn in ("blx", "bx") and not "<" in ops and ops != "lr"
-        if call or tail:
-            t = target(ops, got)
-            if t: calls.append(t)
-            elif call: ind = True
-        if ind: notes.append("indirect call: %s %s" % (mn, ops))
-    return frame, calls, notes
+    spans.sort()
+    return funcs, starts, spans, got
 
 for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
     label, _, arch = os.path.basename(path)[:-2].rpartition(".")
     if arch not in ("aarch64", "x86_64", "i686", "arm"): die("%s: not <label>.<aarch64|x86_64|i686|arm>.s" % path)
-    funcs, got = load(path, path[:-2] + ".rel", arch)
+    funcs, starts, spans, got = load(path, path[:-2] + ".rel", arch)
+    keys = [s[0] for s in spans]
+
+    def place(a):
+        """The function whose instructions span address a, or None."""
+        k = bisect.bisect_right(keys, a) - 1
+        return spans[k][2] if k >= 0 and a <= spans[k][1] else None
+
+    def branch(kind, mn, ops, f):
+        """A direct branch's (kind, target); None for one inside f; ("bad", why) if unresolved."""
+        m = DIRECT.match(ops)
+        if not m: return ("ind", "indirect %s: %s %s" % ("call" if kind == "call" else "jump", mn, ops))
+        off = re.fullmatch(r"(.*)\+0x[0-9a-f]+", m.group(2))
+        if not off: return (kind, "EXT:" + m.group(2) if EXTERNAL.match(m.group(2)) else m.group(2))
+        o = place(int(m.group(1), 16))
+        if off.group(1) == f or o == f: return None
+        if o and EXTERNAL.match(o): return (kind, "EXT:" + o)      # e.g. a Mach-O stub, labelled <dyld_stub_binder+0x...>
+        if kind == "cond" and arch == "arm": return None           # a literal pool decoded as a branch
+        return ("bad", "unresolved branch target: %s %s" % (mn, ops))
+
+    def jump_table(body, i, reg):
+        """aarch64 `br reg` after `ldr{b,h,sw} T, [base, index...]` and `add reg, A, T...` (LLVM's jump table)."""
+        win = body[max(0, i - 8):i]
+        for k in range(len(win) - 1, -1, -1):
+            m = re.match(rf"{reg}, x(\d+), [xw](\d+)(, \w+( #\d+)?)?$", win[k][2]) if win[k][1] == "add" else None
+            if m:
+                return any(re.match(r"ldr(b|h|sb|sh|sw)?$", mn) and re.match(rf"[xw]({m.group(2)}|{m.group(1)}), \[x\d+, [xw]\d+", ops)
+                           for _, mn, ops in win[:k])
+            if win[k][2].startswith(reg + ","): return False
+        return False
+
+    flows = {}
+    def flow(f):
+        """Per instruction of f: (call|tail|cond, target), (ind|bad, note) or None; and (x86_64) its reads of
+        relocated slots that are not called through, its rip-relative slots, and the functions whose address it takes."""
+        if f in flows: return flows[f]
+        body = funcs[f]; res = [None] * len(body)
+        fn, reads, used, slots, taken = {}, {}, set(), set(), []   # fn: register -> (function, index of its GOT load)
+        for i, (_, mn, ops) in enumerate(body):
+            if arch in ("x86_64", "i686"):
+                while mn in ("lock", "notrack", "data16") and ops: mn, ops = (re.split(r"\s+", ops, 1) + [""])[:2]
+                kind = "call" if mn == "call" else "tail" if mn == "jmp" else "cond" if mn[0] == "j" else None
+                m = RIP.search(ops); slot = int(m.group(1), 16) if m else None
+                if slot is not None: slots.add(slot)
+                if kind:
+                    reg = X86.get(ops)
+                    if slot is not None:                          # through a relocated slot
+                        res[i] = (kind, got[slot]) if got.get(slot) else ("ind", "indirect %s: %s %s" % ("call" if kind == "call" else "jump", mn, ops))
+                    elif reg in fn:                               # through a register loaded from one
+                        res[i] = (kind, fn[reg][0]); used.add(fn[reg][1])
+                    else: res[i] = branch(kind, mn, ops, f)
+                    if kind == "call":
+                        for r in CALLER_SAVED: fn.pop(r, None)
+                    continue
+                if slot is not None:
+                    if slot in got: reads[i] = slot
+                    elif slot in starts: taken.append((i, starts[slot]))
+                if arch == "i686": continue
+                parts, new = ops.split(", "), None
+                if mn == "mov" and len(parts) == 2 and X86.get(parts[0]) == parts[0]:
+                    if slot is not None and got.get(slot): new = (parts[0], (got[slot], i))
+                    elif X86.get(parts[1]) == parts[1] and parts[1] in fn: new = (parts[0], fn[parts[1]])
+                drop = X86_IMPLICIT.get(mn, "").split()
+                if mn == "imul" and len(parts) == 1: drop = ["rax", "rdx"]
+                if X86_STRING.match(mn): drop = ["rax", "rcx", "rsi", "rdi"]
+                if mn in ("xchg", "xadd", "cmpxchg"): drop += [X86[p] for p in parts if p in X86]
+                elif not X86_READ.match(mn) and parts[0] in X86: drop.append(X86[parts[0]])
+                for r in drop: fn.pop(r, None)
+                if new: fn[new[0]] = new[1]
+            elif arch == "aarch64":
+                kind = {"bl": "call", "b": "tail"}.get(mn) or ("cond" if mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz") else None)
+                if kind: res[i] = branch(kind, mn, ops, f)
+                elif mn.startswith("blr"): res[i] = ("ind", "indirect call: %s %s" % (mn, ops))
+                elif (mn == "br" or mn.startswith("bra")) and not jump_table(body, i, ops):
+                    res[i] = ("ind", "indirect jump: %s %s" % (mn, ops))
+            else:
+                kind = ("call" if mn in ("bl", "blx") and "<" in ops else "tail" if mn in ("b", "b.w", "b.n")
+                        else "cond" if ARM_COND.match(mn) or mn in ("cbz", "cbnz") else None)
+                if kind: res[i] = branch(kind, mn, ops, f)
+                elif mn == "blx": res[i] = ("ind", "indirect call: blx " + ops)
+                elif (mn == "bx" and ops != "lr" or mn in ("ldr", "ldr.w", "mov", "mov.w") and ops.startswith("pc,")
+                      and ops not in ("pc, lr", "pc, [sp], #4")):
+                    res[i] = ("ind", "indirect jump: %s %s" % (mn, ops))
+        flows[f] = (res, [(i, s) for i, s in reads.items() if i not in used], slots, taken)
+        return flows[f]
+
+    def analyze(f):
+        """(frame, calls, notes) of one function."""
+        body, res = funcs[f], flow(f)[0]
+        frame, calls, notes, regs = 0, [], [], {}
+        w, sp = (8, "rsp") if arch == "x86_64" else (4, "esp")
+        probe = False      # a probe loop's bound was counted: skip its one `sub sp, 0x1000`
+        prologue = True
+        for i, (_, mn, ops) in enumerate(body):
+            r = res[i]
+            if arch == "aarch64":
+                m = re.search(r"\[sp, #-(0x[0-9a-f]+|\d+)\]!", ops)
+                if m and mn in ("stp", "str"): frame += imm(m.group(1))
+                m = re.match(r"(sp|x\d+), sp, #(0x[0-9a-f]+|\d+)(, lsl #12)?$", ops)
+                if mn == "sub" and m and probe and ops == "sp, sp, #0x1, lsl #12": probe = False
+                elif mn == "sub" and m:
+                    frame += imm(m.group(2)) << (12 if m.group(3) else 0); probe = m.group(1) != "sp"
+                elif mn == "sub" and ops.startswith("sp, "): notes.append(("ind", "dynamic sub sp: " + ops))
+            elif arch in ("x86_64", "i686"):
+                if mn == "push" and prologue: frame += w     # later pushes are call arguments, popped
+                elif mn not in ("push", "mov", "lea", "sub", "endbr64", "endbr32"): prologue = False
+                if mn == "mov" and re.match(rf"(r11|eax), {sp}$", ops): regs["copy"] = ops.split(",")[0]
+                m = re.match(rf"(?:(r11|eax), \[{sp} - |(r11|eax), )(0x[0-9a-f]+|\d+)\]?$", ops)
+                if m and (mn == "lea" and m.group(1) or mn == "sub" and m.group(2) and regs.get("copy") == m.group(2)):
+                    frame += imm(m.group(3)); probe = True       # a probe loop's bound: sp - N
+                m = re.match(rf"{sp}, (0x[0-9a-f]+|\d+)$", ops)
+                if mn == "sub" and m and probe and imm(m.group(1)) == 0x1000: probe = False
+                elif mn == "sub" and m: frame += imm(m.group(1))
+                elif mn == "sub" and ops.startswith(sp + ",") and not (regs.get("probed") and ops[-2:] == "ax"):
+                    notes.append(("ind", "dynamic sub sp: " + ops))
+                m = re.match(r"(eax|rax), (0x[0-9a-f]+|\d+)$", ops)
+                if mn == "mov" and m: regs["ax"] = imm(m.group(2))
+                if r and r[0] == "call" and re.search(r"probestack|chkstk", r[1]):
+                    frame += regs.get("ax", 0); regs["probed"] = 1; continue   # __rust_probestack: the frame is in eax
+            else:
+                if mn in ("push", "push.w", "vpush"):
+                    for part in re.search(r"\{(.*)\}", ops).group(1).split(","):
+                        a, _, b = part.strip().partition("-")
+                        frame += (int(re.sub(r"\D", "", b)) - int(re.sub(r"\D", "", a)) + 1 if b else 1) * (8 if mn == "vpush" else 4)
+                m = re.match(r"(r\d+|ip|lr), #(0x[0-9a-f]+|\d+)$", ops)
+                if mn in ("movw", "mov", "mov.w", "movs") and m: regs[m.group(1)] = imm(m.group(2))
+                if mn == "movt" and m: regs[m.group(1)] = (regs.get(m.group(1), 0) & 0xFFFF) | imm(m.group(2)) << 16
+                m = re.match(r"(?:sp, )?sp, (?:#(0x[0-9a-f]+|\d+)|(r\d+|ip|lr))$", ops)
+                if mn in ("sub", "sub.w", "subw") and m:
+                    if m.group(1): frame += imm(m.group(1))
+                    elif m.group(2) in regs: frame += regs[m.group(2)]
+                    else: notes.append(("ind", "dynamic sub sp: " + ops))
+            if r and r[0] in ("call", "tail", "cond"): calls.append(r[1])
+            elif r: notes.append(r)
+        return frame, calls, notes
+
     info, memo = {}, {}
+    plt = {m.group(1) for m in map(re.compile(r"(.+)@plt$").match, funcs) if m}    # functions behind PLT stubs
     def get(n):
-        if n not in info: info[n] = analyze(arch, funcs[n], got)
+        if n not in info: info[n] = analyze(n)
         return info[n]
-    def depth(n, stack):
-        """Worst-case depth below the caller of n, and the problems in n's call tree."""
+    def depth(n, stack, via="the root"):
+        """Worst-case depth below the caller (via) of n, and the problems in n's call tree."""
         m = re.match(r"__\w+Thunk_(.+)$", n)     # a linker range-extension thunk: its target
-        if m: return depth(m.group(1), stack)
-        if n.startswith("EXT:") or n not in funcs or NORETURN.match(n): return 0, []
+        if m and m.group(1) in funcs: return depth(m.group(1), stack, via)
+        if m and m.group(1) in plt: return 0, []
+        if n.startswith("EXT:") or NORETURN.match(n): return 0, []
+        if m or n not in funcs: return 0, ["%s: unresolved callee %s (not a function of the disassembly)" % (via, n)]
         if n in stack: return 0, ["recursive cycle through " + n]
         if n in memo: return memo[n]
         frame, calls, notes = get(n)
         ok = any(re.match(k, arch + ":" + n) for k in INDIRECT_OK)
-        bad = [] if ok else ["%s: %s" % (n, x) for x in notes]
+        bad = ["%s: %s" % (n, x) for k, x in notes if k == "bad" or not ok]
         best = 0
         for c in dict.fromkeys(calls):
-            d, b = depth(c, stack | {n}); best = max(best, d); bad += b
+            d, b = depth(c, stack | {n}, n); best = max(best, d); bad += b
         memo[n] = (frame + best, bad)
         return memo[n]
+
+    # Every transfer of control to a function, every read of a relocated slot that no call goes
+    # through, and every address taken, in the whole library.
+    sites_of, loose_of, taken_of, code_slots = {}, {}, {}, set()
+    for f in funcs:
+        res, loose, slots, taken = flow(f)
+        code_slots |= slots
+        for i, r in enumerate(res):
+            if r and r[0] in ("call", "tail", "cond"): sites_of.setdefault(r[1], []).append((f, i, r[0]))
+        for i, s in loose: loose_of.setdefault(got[s], []).append((f, s))
+        for i, t in taken: taken_of.setdefault(t, []).append(f)
+
     for kind, prefix, rx in ROOTS:
         for p in ("44", "65", "87"):
             names = [n for n in funcs if re.fullmatch(rx.format(p=p) + ".*", n)]
@@ -228,23 +340,33 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
             root = names[0]; d, bad = depth(root, frozenset()); wipe = picks[prefix + "ML_DSA_" + p]
             fails += ["%s: %s" % (row, b) for b in dict.fromkeys(bad)]
             if get(root)[0] == 0: fails.append("%s: the root's frame reads as empty (unparsed prologue?)" % row)
-            sites = [(f, i) for f, body in funcs.items() for i, (mn, ops) in enumerate(body) if target(ops, got) == root]
+            # Calls through a register are followed only on x86_64, from a GOT load: elsewhere a
+            # relocated slot holding the root, and on x86_64 one that no call goes through, fails.
+            for s in sorted(s for s, v in got.items() if v == root):
+                if arch != "x86_64": fails.append("%s: the root's address is in the relocated slot 0x%x; calls through it are not followed on %s" % (row, s, arch))
+                elif s not in code_slots: fails.append("%s: the root's address is in the relocated slot 0x%x, which no code reads (a function pointer in data?)" % (row, s))
+            for f, s in loose_of.get(root, []): fails.append("%s: %s reads the root's address from 0x%x and does not call it" % (row, f[:80], s))
+            for f in taken_of.get(root, []): fails.append("%s: %s takes the root's address" % (row, f[:80]))
+            sites = sites_of.get(root, [])
             if not sites: fails.append("%s: the root is never called" % row)
             eff = wipe
-            for f, i in sites:
-                follow = []          # the first call, branch out of f, or return after the root's call
-                for mn, ops in funcs[f][i + 1:]:
+            for f, i, how in sites:
+                if how != "call":
+                    fails.append("%s: %s reaches the root by a branch, not a call (no wipe can follow it)" % (row, f[:80])); continue
+                follow, body, res = None, funcs[f], flow(f)[0]  # the first call, branch out of f, or return after the root's call
+                for j in range(i + 1, len(body)):
+                    _, mn, ops = body[j]
                     if mn in ("ret", "retq") or mn in ("pop", "pop.w") and "pc" in ops or mn == "bx" and ops == "lr":
-                        follow = [(mn, "(return)")]; break
-                    t = target(ops, got) if mn in ("bl", "blx", "b", "b.w", "call", "jmp") else ""
-                    if t is None and mn in ("blx", "call"): follow = [(mn, "(indirect)")]; break
-                    if t and not t.startswith(("EXT:" + f + "+", f + "+")): follow = [(mn, t)]; break
-                m = re.fullmatch(r"polyjose::jwk::wipe_stack::<(\d+)>", follow[0][1]) if follow else None
+                        follow = ("ret", "(return)"); break
+                    r = res[j]
+                    if r and r[0] in ("call", "tail"): follow = r; break
+                    if r and r[0] in ("ind", "bad"): follow = (r[0], "(%s)" % r[1]); break
+                m = re.fullmatch(r"polyjose::jwk::wipe_stack::<(\d+)>", follow[1]) if follow else None
                 if not m:
-                    fails.append("%s: the call in %s is not followed by wipe_stack (next: %s)" % (row, f[:80], follow[0][1][:80] if follow else "none")); continue
+                    fails.append("%s: the call in %s is not followed by wipe_stack (next: %s)" % (row, f[:80], follow[1][:80] if follow else "none")); continue
                 if int(m.group(1)) * 8 != wipe:
                     fails.append("%s: wipe_stack::<%s> in %s is %d bytes, akp.rs says %d" % (row, m.group(1), f[:80], int(m.group(1)) * 8, wipe))
-                if follow[0][0] in ("b", "b.w", "jmp"):           # tail branch after the epilogue
+                if follow[0] == "tail":                          # tail branch after the epilogue
                     eff = min(eff, wipe - get(f)[0])
             pct = 100.0 * d / eff if eff > 0 else float("inf")
             print("%s  depth %7d  wipe %7d  effective %7d  %5.1f%%" % (row, d, wipe, eff, pct))
