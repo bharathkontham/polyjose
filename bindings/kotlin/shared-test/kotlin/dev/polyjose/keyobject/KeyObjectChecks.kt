@@ -54,11 +54,14 @@ import org.json.JSONObject
  *
  * [nativeBytes] is the host's count of native heap bytes in use (the JVM asks the C allocator, the
  * emulator `Debug.getNativeHeapAllocatedSize()`), so the GC check can show that the cleaner freed
- * the Rust objects of keys that were never closed; [log] writes a line to the test log (standard
- * output on the JVM, logcat on the device).
+ * the Rust objects of keys that were never closed. It is `null` only on a host whose allocator
+ * gives no statistics (the JVM on Windows): the GC check then shows every wrapper and handle
+ * collected but not the freed bytes, says so in its name and its log line, and passes on the
+ * collection alone. [log] writes a line to the test log (standard output on the JVM, logcat on the
+ * device).
  */
 object KeyObjectChecks {
-    fun all(vectorText: (String) -> String, nativeBytes: () -> Long, log: (String) -> Unit = ::println): List<Pair<String, () -> Unit>> = listOf(
+    fun all(vectorText: (String) -> String, nativeBytes: (() -> Long)?, log: (String) -> Unit = ::println): List<Pair<String, () -> Unit>> = listOf(
         "members of the RFC 7638 and RFC 7517 keys are public data" to ::members,
         "every …WithKey operation gives the result of its JWK-text twin" to ::operationsMatchJwkText,
         "verify and decrypt keep their allow-lists, and none is refused" to ::allowListsStay,
@@ -68,7 +71,13 @@ object KeyObjectChecks {
         "close() during 8 threads of sign and verify, 100 times" to ::closeDuringConcurrentUse,
         "8 threads closing one Key or KeySet together, and a KeySet closed during 8 threads of jwtVerifyWithKeySet" to ::concurrentCloseOfSameObject,
         "the handle is not public API of Key and KeySet" to ::handleIsNotPublic,
-        "10,000 unclosed and temporary keys are collected and freed by the cleaner" to { gcFreesUnclosedKeys(nativeBytes, log) },
+        (
+            if (nativeBytes != null) {
+                "10,000 unclosed and temporary keys are collected and freed by the cleaner"
+            } else {
+                "10,000 unclosed and temporary keys are collected (freed bytes not measured: no allocator statistics on this host)"
+            }
+        ) to { gcFreesUnclosedKeys(nativeBytes, log) },
         "RFC 9964 A.1: ML-DSA key objects verify the RFC signatures and round-trip; AKP is refused for JWE" to { akpKeys(vectorText) },
         "Key.fromJwk(platformKey.publicJwk()) verifies the platform key's signature" to ::platformKeyPublicJwk,
         "no key object or error shows a secret (oct, EC and AKP markers)" to ::noSecretShown,
@@ -402,9 +411,11 @@ object KeyObjectChecks {
      * every handle is cleared; and native memory stays flat, so the handles' cleaner freed the Rust
      * objects (the wrapper never destroys its handle, so `uniffiIsDestroyed` cannot show it). The
      * bound is self-calibrated: the native bytes of 100 live keys give a per-key cost, and what is
-     * left after the 10,000 must be under 10% of what they would hold if none was freed.
+     * left after the 10,000 must be under 10% of what they would hold if none was freed. With no
+     * [nativeBytes] (a host without allocator statistics, see [KeyObjectChecks]) the byte bound is
+     * skipped, and the log line says so; the collection of every wrapper and handle is still checked.
      */
-    private fun gcFreesUnclosedKeys(nativeBytes: () -> Long, log: (String) -> Unit) {
+    private fun gcFreesUnclosedKeys(nativeBytes: (() -> Long)?, log: (String) -> Unit) {
         // An ML-DSA-65 private key holds its expanded signing key (ADR 0078 §6): tens of KiB, so a
         // leak of the 5,000 built here would show far above the allocator's noise.
         val big = jwkGenerateForAlg("ML-DSA-65")
@@ -416,11 +427,17 @@ object KeyObjectChecks {
 
         repeat(500) { Key.fromJwk(big).kty() }
         drain()
-        val baseline = settled(nativeBytes)
-        val held = List(100) { Key.fromJwk(big) }
-        val perKey = (nativeBytes() - baseline) / held.size
-        held.forEach { it.close() }
-        check(perKey > 16 * 1024) { "100 live ML-DSA-65 keys hold only $perKey native bytes each; the check would not see a leak" }
+        // Without allocator statistics there is no baseline: limit stays Long.MAX_VALUE, so only the
+        // collection below decides, and the log line after it names what did not run.
+        var baseline = 0L
+        var perKey = 0L
+        if (nativeBytes != null) {
+            baseline = settled(nativeBytes)
+            val held = List(100) { Key.fromJwk(big) }
+            perKey = (nativeBytes() - baseline) / held.size
+            held.forEach { it.close() }
+            check(perKey > 16 * 1024) { "100 live ML-DSA-65 keys hold only $perKey native bytes each; the check would not see a leak" }
+        }
 
         val wrappers = ArrayList<WeakReference<Any>>(10_000)
         val handles = ArrayList<WeakReference<Any>>(10_000)
@@ -449,14 +466,21 @@ object KeyObjectChecks {
             pressure.join()
         }
         failure?.let { throw AssertionError("making the 10,000 keys failed: $it", it) }
-        val limit = baseline + perKey * 500
+        val limit = if (nativeBytes != null) baseline + perKey * 500 else Long.MAX_VALUE
         var rounds = 0
-        while ((wrappers.any { it.get() != null } || handles.any { it.get() != null } || nativeBytes() > limit) && rounds < 500) {
+        while ((wrappers.any { it.get() != null } || handles.any { it.get() != null } || (nativeBytes != null && nativeBytes() > limit)) && rounds < 500) {
             drain()
             rounds++
         }
         check(wrappers.none { it.get() != null }) { "${wrappers.count { it.get() != null }} of 10,000 wrappers were not collected" }
         check(handles.none { it.get() != null }) { "${handles.count { it.get() != null }} of 10,000 handles were not collected" }
+        if (nativeBytes == null) {
+            log(
+                "key objects: all 10,000 wrappers and handles were collected; the native-bytes bound did NOT run " +
+                    "(no allocator statistics on this host), so the cleaner's frees are not measured here",
+            )
+            return
+        }
         val after = settled(nativeBytes)
         log(
             "key objects: native bytes ${baseline / 1024} KiB before, ${after / 1024} KiB after 10,000 keys " +
