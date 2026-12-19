@@ -82,6 +82,10 @@ fn signatures_are_frozen() {
     let _: fn(&KeyHandle<Key>) -> SurfaceResult<Arc<Key>> = KeyHandle::get;
     let _: fn(&KeyHandle<KeySet>) -> SurfaceResult<Arc<KeySet>> = KeyHandle::get;
     let _: fn(&KeyHandle<Key>) = KeyHandle::release;
+    let _: fn(&KeyHandle<Key>) -> SurfaceResult<KeyHandle<Key>> = KeyHandle::share;
+    let _: fn(&KeyHandle<KeySet>) -> SurfaceResult<KeyHandle<KeySet>> = KeyHandle::share;
+    // The decrypt options check of the adapters' composed nested decrypts.
+    let _: fn(&JweDecryptOptions) -> SurfaceResult<()> = jwe::check_jwe_decrypt_options;
     // The eleven operations (ADR 0075 §2).
     let _: fn(&[u8], &Key, &JwsSignOptions) -> SurfaceResult<String> =
         jws::jws_sign_compact_with_key;
@@ -320,6 +324,24 @@ fn verify_and_decrypt_keep_their_allow_lists_and_refuse_none() {
         jws::jws_verify_compact_with_key(unsecured, &key, &options).unwrap_err(),
         jws::jws_verify_compact(unsecured, OCT, &options).unwrap_err()
     );
+}
+
+#[test]
+fn the_decrypt_options_check_fails_where_the_nested_text_path_fails_first() {
+    // conformance/README.md "Step order": the JWE policy is built before the verify key is read,
+    // so an empty decrypt allow-list wins over a bad verify JWK; the check gives that error.
+    let empty_algs = JweDecryptOptions::new(list(&[]), list(&["A256GCM"]));
+    let empty_enc = JweDecryptOptions::new(list(&["dir"]), list(&[]));
+    let verify = JwtVerifyOptions::new(list(&["HS256"]));
+    for decrypt in [&empty_algs, &empty_enc] {
+        let text =
+            jwt::jwt_decrypt_nested("a.b.c.d.e", OCT, decrypt, r#"{"kty":"bogus"}"#, &verify)
+                .unwrap_err();
+        let check = jwe::check_jwe_decrypt_options(decrypt).unwrap_err();
+        assert_eq!((check.code(), &check), ("AlgorithmNotAllowed", &text));
+    }
+    let fine = JweDecryptOptions::new(list(&["dir", "NOPE"]), list(&["A256GCM"]));
+    jwe::check_jwe_decrypt_options(&fine).unwrap();
 }
 
 // --- Members and printing (ADR 0076 §5, §6) -------------------------------------------------------

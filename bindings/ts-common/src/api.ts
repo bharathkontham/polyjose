@@ -42,8 +42,11 @@ import {
   bare,
   bool,
   bytes,
+  hasMark,
   isAbsent,
   json,
+  KEY_MARK,
+  KEY_SET_MARK,
   list,
   member,
   optBool,
@@ -125,17 +128,15 @@ interface KeyAccess {
   run<T>(call: () => MaybePromise<unknown>, output: (raw: unknown) => T): Promise<T>;
 }
 
-/**
- * The marks every copy of this facade puts on its key objects' prototypes. A copy of
- * `@polyjose/node` and one of `@polyjose/wasm` in one program each have their own `Key` class; a
- * key object of the other one carries the mark, so it is refused as `InvalidKey`, not as a host
- * `TypeError` (ADR 0076 §3).
- */
-const KEY_MARK = Symbol.for("dev.polyjose.Key");
-const KEY_SET_MARK = Symbol.for("dev.polyjose.KeySet");
-
 /** A key object of this facade copy that another `createApi` made: as foreign as another package's. */
 const FOREIGN = Symbol("foreign key object");
+
+/**
+ * The token the key object constructors require, held by this module only. The constructors are
+ * private, so the declarations show no parameter and no backend contract type; a JS caller that
+ * calls one anyway gets a `TypeError`.
+ */
+const CONSTRUCT = Symbol("polyjose key object");
 
 /**
  * Each key object's handle and the API that made it. Kept here, not in private class fields, so
@@ -164,25 +165,6 @@ function keyState(self: object): { readonly handle: BackendKey; readonly access:
   const state = KEYS.get(self);
   if (state === undefined) throw new TypeError("polyjose: not a key object (make one with Key.fromJwk)");
   return state;
-}
-
-/**
- * Whether a prototype of `v` (an API's subclass, then the exported class: at most a few levels)
- * carries `mark` as an own data member. Read with descriptors only, so no caller getter runs.
- */
-function hasMark(v: unknown, mark: symbol): boolean {
-  if (typeof v !== "object" || v === null) return false;
-  try {
-    let proto: unknown = Object.getPrototypeOf(v);
-    for (let depth = 0; depth < 4 && typeof proto === "object" && proto !== null; depth++) {
-      const d = Object.getOwnPropertyDescriptor(proto, mark);
-      if (d !== undefined) return "value" in d && d.value === true;
-      proto = Object.getPrototypeOf(proto);
-    }
-    return false;
-  } catch {
-    return false; // a Proxy whose trap throws is no key object
-  }
 }
 
 /** The refusal of a key object another package or API made (ADR 0076 §3: never a crash). */
@@ -214,7 +196,8 @@ function optOutStr(v: unknown, at: string): string | undefined {
  */
 export class Key {
   /** Key objects are made by the package's `Key.fromJwk` only. */
-  protected constructor(handle: BackendKey, access: KeyAccess) {
+  private constructor(token: symbol, handle: BackendKey, access: KeyAccess) {
+    if (token !== CONSTRUCT) throw new TypeError("polyjose: make a key object with Key.fromJwk");
     KEYS.set(this, { handle, access });
   }
 
@@ -311,7 +294,8 @@ export class Key {
  */
 export class KeySet {
   /** Key set objects are made by the package's `KeySet.fromJwks` only. */
-  protected constructor(handle: BackendKeySet, access: KeyAccess) {
+  private constructor(token: symbol, handle: BackendKeySet, access: KeyAccess) {
+    if (token !== CONSTRUCT) throw new TypeError("polyjose: make a key set object with KeySet.fromJwks");
     KEY_SETS.set(this, { handle, access });
   }
 
@@ -340,6 +324,13 @@ export class KeySet {
     this.dispose();
   }
 }
+
+/**
+ * The private constructors as this module's per-API subclasses see them (`createApi`). Only this
+ * module holds {@link CONSTRUCT}, so only it can make a key object.
+ */
+const KeyBase = Key as unknown as new (token: symbol, handle: BackendKey, access: KeyAccess) => Key;
+const KeySetBase = KeySet as unknown as new (token: symbol, handle: BackendKeySet, access: KeyAccess) => KeySet;
 
 /** `jweEncryptCompact`'s options with exactly one recipient whose `key` is a {@link Key} (ADR 0075 §2). */
 // Written with `Record` rather than an object literal so the declarations print it on one line.
@@ -974,27 +965,27 @@ export function createApi(backend: Backend): PolyjoseApi {
   };
 
   /** This API's `Key`: its `fromJwk` builds through this backend (ADR 0075 §1). */
-  class BoundKey extends Key {
-    static override fromJwk(jwk: Jwk, alg?: string): Promise<Key> {
+  class BoundKey extends KeyBase {
+    static fromJwk(jwk: Jwk, alg?: string): Promise<Key> {
       return run(
         () => {
           const k = json(jwk, "Key.fromJwk: jwk");
           const a = optStr(alg, "Key.fromJwk: alg");
           return () => b.keyFromJwk(k, a);
         },
-        (handle) => new BoundKey(handle as BackendKey, access),
+        (handle) => new BoundKey(CONSTRUCT, handle as BackendKey, access),
       );
     }
   }
   /** This API's `KeySet`. */
-  class BoundKeySet extends KeySet {
-    static override fromJwks(jwks: JwkSet): Promise<KeySet> {
+  class BoundKeySet extends KeySetBase {
+    static fromJwks(jwks: JwkSet): Promise<KeySet> {
       return run(
         () => {
           const s = json(jwks, "KeySet.fromJwks: jwks");
           return () => b.keySetFromJwks(s);
         },
-        (handle) => new BoundKeySet(handle as BackendKeySet, access),
+        (handle) => new BoundKeySet(CONSTRUCT, handle as BackendKeySet, access),
       );
     }
   }
@@ -1026,19 +1017,40 @@ export function createApi(backend: Backend): PolyjoseApi {
   }
 
   /**
-   * For a call that takes two keys and has one key-object twin: each JWK beside a key object
-   * becomes a temporary key, built as `Key.fromJwk` builds one (`keep` records it) and released
-   * when the call settles, so the twin gets two objects.
+   * A nested decrypt with a key object on one side and JWK (or JWK Set) text on the other
+   * (ADR 0075 §2, ADR 0076 §3), giving the text path's result and its first error
+   * (conformance/README.md, "Step order"); the twin gets two handles.
+   *
+   * 1. Synchronously, in the operation call (`invoke` calls this at once, since a key object
+   *    exists only once the backend is ready): each key object's handle is shared, so the call
+   *    holds its own reference and a `dispose()` while it is pending does not end it.
+   * 2. In the text path's order: the decrypt key is imported if it is text; then, if the verify
+   *    side is text, the core checks the decrypt options (the JWE policy comes before the verify
+   *    key import); then the verify key or set is imported. Each import is a temporary handle,
+   *    built as `Key.fromJwk` or `KeySet.fromJwks` builds one.
+   * 3. Every share and temporary is released once the call settles.
    */
-  async function withTemporaries<T>(use: (keep: <H extends { release(): void }>(handle: H) => H) => Promise<T>): Promise<T> {
-    const made: { release(): void }[] = [];
+  async function mixedNested<V extends { share(): V; release(): void }, T>(
+    decryptKey: KeyInput<BackendKey>,
+    decrypt: BackendJweDecryptOptions,
+    verifyKey: KeyInput<V>,
+    importVerify: (text: string) => MaybePromise<V>,
+    call: (decryptHandle: BackendKey, verifyHandle: V) => MaybePromise<T>,
+  ): Promise<T> {
+    const held: { release(): void }[] = [];
+    const keep = <H extends { release(): void }>(handle: H): H => {
+      append(held, handle);
+      return handle;
+    };
     try {
-      return await use((handle) => {
-        append(made, handle);
-        return handle;
-      });
+      const d = decryptKey.text !== undefined ? { text: decryptKey.text } : { shared: keep(decryptKey.handle.share()) };
+      const v = verifyKey.text !== undefined ? { text: verifyKey.text } : { shared: keep(verifyKey.handle.share()) };
+      const dh = "shared" in d ? d.shared : keep(await b.keyFromJwk(d.text, undefined));
+      if (!("shared" in v)) await b.checkJweDecryptOptions(decrypt);
+      const vh = "shared" in v ? v.shared : keep(await importVerify(v.text));
+      return await call(dh, vh);
     } finally {
-      for (const m of made) m.release();
+      for (const h of held) h.release();
     }
   }
 
@@ -1354,15 +1366,14 @@ export function createApi(backend: Backend): PolyjoseApi {
           const k = keyArg(key, "jwtDecryptNested: key");
           const v = withNow(jwtVerifyOptions(verify, "jwtDecryptNested: verifyOptions"));
           if (dk.handle === undefined && k.handle === undefined) return () => b.jwtDecryptNested(t, dk.text, d, k.text, v);
+          if (dk.handle !== undefined && k.handle !== undefined) return () => b.jwtDecryptNestedWithKey(t, dk.handle, d, k.handle, v);
           return () =>
-            withTemporaries(async (keep) =>
-              b.jwtDecryptNestedWithKey(
-                t,
-                dk.handle ?? keep(await b.keyFromJwk(dk.text, undefined)),
-                d,
-                k.handle ?? keep(await b.keyFromJwk(k.text, undefined)),
-                v,
-              ),
+            mixedNested(
+              dk,
+              d,
+              k,
+              (text) => b.keyFromJwk(text, undefined),
+              (dh, kh) => b.jwtDecryptNestedWithKey(t, dh, d, kh, v),
             );
         },
         (r) => jwtNestedVerified(r, "jwtDecryptNested"),
@@ -1376,15 +1387,14 @@ export function createApi(backend: Backend): PolyjoseApi {
           const s = keySetArg(jwks, "jwtDecryptNestedWithJwks: jwks");
           const v = withNow(jwtVerifyOptions(verify, "jwtDecryptNestedWithJwks: verifyOptions"));
           if (dk.handle === undefined && s.handle === undefined) return () => b.jwtDecryptNestedWithJwks(t, dk.text, d, s.text, v);
+          if (dk.handle !== undefined && s.handle !== undefined) return () => b.jwtDecryptNestedWithKeySet(t, dk.handle, d, s.handle, v);
           return () =>
-            withTemporaries(async (keep) =>
-              b.jwtDecryptNestedWithKeySet(
-                t,
-                dk.handle ?? keep(await b.keyFromJwk(dk.text, undefined)),
-                d,
-                s.handle ?? keep(await b.keySetFromJwks(s.text)),
-                v,
-              ),
+            mixedNested(
+              dk,
+              d,
+              s,
+              (text) => b.keySetFromJwks(text),
+              (dh, sh) => b.jwtDecryptNestedWithKeySet(t, dh, d, sh, v),
             );
         },
         (r) => jwtNestedVerified(r, "jwtDecryptNestedWithJwks"),

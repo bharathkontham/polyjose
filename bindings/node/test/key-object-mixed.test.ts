@@ -78,17 +78,47 @@ test("a mixed nested call fails with the text path's code, for each way it can f
     ["none", () => jwtDecryptNested(token, dk, decrypt, vk, { allowedAlgs: ["none"], now: NOW }), () => jwtDecryptNested(token, encKey, decrypt, sigPublic, { allowedAlgs: ["none"], now: NOW })],
     ["not a token", () => jwtDecryptNested("a.b.c.d.e", dk, decrypt, sigPublic, verify), () => jwtDecryptNested("a.b.c.d.e", encKey, decrypt, sigPublic, verify)],
     ["expired", () => jwtDecryptNested(token, dk, decrypt, sigPublic, { allowedAlgs: ["ES256"], now: NOW + 100_000 }), () => jwtDecryptNested(token, encKey, decrypt, sigPublic, { allowedAlgs: ["ES256"], now: NOW + 100_000 })],
+    // Two invalid inputs: the JWE policy is built before the verify key is read (conformance
+    // "Step order"), so an empty decrypt allow-list wins over a bogus verify JWK on both paths.
+    ["empty decrypt allow-list and a bogus verify JWK", () => jwtDecryptNested(token, dk, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify), () => jwtDecryptNested(token, encKey, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify)],
+    ["empty decrypt enc list and a bogus JWK Set", () => jwtDecryptNestedWithJwks(token, dk, { allowedAlgs: ["dir"], allowedEnc: [] }, { keys: "bogus" } as never, verify), () => jwtDecryptNestedWithJwks(token, encKey, { allowedAlgs: ["dir"], allowedEnc: [] }, { keys: "bogus" } as never, verify)],
   ];
   for (const [name, mixed, text] of cases) {
     const want = await codeOf(text());
     assert.notEqual(want, "resolved", `${name}: the text path fails`);
     assert.equal(await codeOf(mixed()), want, name);
   }
+  assert.equal(await codeOf(jwtDecryptNested(token, encKey, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify)), "AlgorithmNotAllowed");
   // A released key object in a mixed call is InvalidKey, and the temporary does not leak a failure.
   const released = await Key.fromJwk(encKey);
   released.dispose();
   assert.equal(await codeOf(jwtDecryptNested(token, released, decrypt, sigPublic, verify)), "InvalidKey");
   assert.equal(await codeOf(jwtDecryptNested(token, encKey, decrypt, released, verify)), "InvalidKey");
+});
+
+test("a dispose() while a mixed nested call is pending does not end it, in all four shapes (ADR 0076 §3)", async () => {
+  const { token, sigPublic, encKey } = await nested();
+  const want = await jwtDecryptNested(token, encKey, decrypt, sigPublic, verify);
+  const wantSet = await jwtDecryptNestedWithJwks(token, encKey, decrypt, { keys: [sigPublic] }, verify);
+  const shapes: [string, (dk: Key, vk: Key, set: KeySet) => Promise<unknown>, unknown][] = [
+    ["decrypt key object, verify JWK", (dk) => jwtDecryptNested(token, dk, decrypt, sigPublic, verify), want],
+    ["decrypt JWK, verify key object", (_dk, vk) => jwtDecryptNested(token, encKey, decrypt, vk, verify), want],
+    ["decrypt key object, JWK Set", (dk) => jwtDecryptNestedWithJwks(token, dk, decrypt, { keys: [sigPublic] }, verify), wantSet],
+    ["decrypt JWK, KeySet", (_dk, _vk, set) => jwtDecryptNestedWithJwks(token, encKey, decrypt, set, verify), wantSet],
+  ];
+  for (const [name, call, expected] of shapes) {
+    const dk = await Key.fromJwk(encKey);
+    const vk = await Key.fromJwk(sigPublic);
+    const set = await KeySet.fromJwks({ keys: [sigPublic] });
+    const pending = call(dk, vk, set);
+    // Released in the same tick, while the temporary for the JWK side is still being built.
+    dk.dispose();
+    vk.dispose();
+    set.dispose();
+    assert.deepEqual(await pending, expected, name);
+    // The caller's key objects stay released.
+    assert.equal(await codeOf(jwtDecryptNested(token, dk, decrypt, sigPublic, verify)), "InvalidKey", name);
+  }
 });
 
 test("hostile key arguments are never accepted and never crash", async () => {
@@ -145,4 +175,41 @@ test("a key object bound to an alg signs and verifies under that alg only, and t
   const bytes = (s: string): Uint8Array => Uint8Array.from(s, (c) => c.charCodeAt(0));
   const forged = `${await base64urlEncode(bytes('{"alg":"none"}'))}.${await base64urlEncode(bytes("x"))}.`;
   assert.equal(await codeOf(jwsVerifyCompact(forged, family, { allowedAlgs: ["HS256", "none"] })), "AlgorithmNotAllowed");
+});
+
+test("a dispose() of both key objects while a nested call is pending does not end it (ADR 0076 §3)", async () => {
+  const { token, sigPublic, encKey } = await nested();
+  const want = await jwtDecryptNested(token, encKey, decrypt, sigPublic, verify);
+  const wantSet = await jwtDecryptNestedWithJwks(token, encKey, decrypt, { keys: [sigPublic] }, verify);
+  const dk = await Key.fromJwk(encKey);
+  const vk = await Key.fromJwk(sigPublic);
+  const set = await KeySet.fromJwks({ keys: [sigPublic] });
+  const a = jwtDecryptNested(token, dk, decrypt, vk, verify);
+  const b = jwtDecryptNestedWithJwks(token, dk, decrypt, set, verify);
+  dk.dispose();
+  vk.dispose();
+  set.dispose();
+  assert.deepEqual(await a, want);
+  assert.deepEqual(await b, wantSet);
+});
+
+test("a key object cannot be forged, subclassed or constructed by a caller", async () => {
+  const jwk = await jwkGenerateOct(32);
+  using real = await Key.fromJwk(jwk);
+  const Ctor = Key as unknown as new (...args: unknown[]) => Key;
+  for (const args of [[], [Symbol("polyjose key object"), {}, {}], [Symbol.for("polyjose key object"), {}, {}]]) {
+    assert.throws(() => new Ctor(...args), TypeError);
+  }
+  const Sub = class extends Ctor {};
+  assert.throws(() => new Sub(), TypeError);
+  const RealCtor = real.constructor as unknown as new (...args: unknown[]) => Key;
+  assert.throws(() => new RealCtor(Symbol("x"), {}, {}), TypeError);
+  const KSCtor = KeySet as unknown as new (...args: unknown[]) => KeySet;
+  assert.throws(() => new KSCtor(), TypeError);
+  // An instance made without a constructor is no key.
+  const forged = Object.create(Object.getPrototypeOf(real) as object) as Key;
+  assert.equal(await codeOf(jwsSignCompact(PAYLOAD, forged, { protectedHeader: { alg: "HS256" } })), "InvalidKey");
+  // A Key given where only JWK text goes is a TypeError that names where key objects go.
+  await assert.rejects(jwtEncryptNested("a.b.c", { enc: "A128GCM", recipients: [{ alg: "dir", key: real as never }] }), TypeError);
+  await assert.rejects(jwkToPublic(real as never), /does not take a Key/);
 });

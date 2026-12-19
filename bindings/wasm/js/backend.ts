@@ -178,6 +178,7 @@ function keyHandle(h: glue.KeyHandle): BackendKey {
     isPrivate: guarded(() => h.isPrivate()),
     publicJwk: guarded(() => h.publicJwk()),
     thumbprint: guarded((hash: string | undefined) => h.thumbprint(hash)),
+    share: guarded(() => keyHandle(h.share())),
     release: guarded(() => h.release()),
   });
   glueKeys.set(out, h);
@@ -185,7 +186,10 @@ function keyHandle(h: glue.KeyHandle): BackendKey {
 }
 
 function keySetHandle(h: glue.KeySetHandle): BackendKeySet {
-  const out: BackendKeySet = Object.freeze({ release: guarded(() => h.release()) });
+  const out: BackendKeySet = Object.freeze({
+    share: guarded(() => keySetHandle(h.share())),
+    release: guarded(() => h.release()),
+  });
   glueKeySets.set(out, h);
   return out;
 }
@@ -260,6 +264,7 @@ const operations: Operations = {
 
   keyFromJwk: (jwk, alg) => keyHandle(glue.keyFromJwk(jwk, alg)),
   keySetFromJwks: (jwks) => keySetHandle(glue.keySetFromJwks(jwks)),
+  checkJweDecryptOptions: (options) => glue.checkJweDecryptOptions(options),
   jwsSignCompactWithKey: (payload, key, options) => glue.jwsSignCompactWithKey(payload, glueKey(key), options),
   jwsVerifyCompactWithKey: (token, key, options) => glue.jwsVerifyCompactWithKey(token, glueKey(key), options) as BackendJwsVerified,
   jwsVerifyJsonWithKey: (jws, key, options) => glue.jwsVerifyJsonWithKey(jws, glueKey(key), options) as BackendJwsVerified,

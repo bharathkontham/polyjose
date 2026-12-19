@@ -18,6 +18,10 @@
  *   `JSON.stringify` hold no secret.
  * - **Not this package's key (ADR 0076 §3):** an object made from `Key.prototype` without a key is
  *   `InvalidKey`, never a crash.
+ * - **A dispose in flight (ADR 0076 §3):** a nested decrypt with a key object on one side and a JWK
+ *   (or JWK Set) on the other resolves with the text path's result when the key objects are
+ *   disposed in the tick that started it, in all four shapes; an empty decrypt allow-list beside a
+ *   bogus verify JWK is `AlgorithmNotAllowed` on both paths.
  */
 import type { JwkObject, PolyjoseApi } from "../js/src/api.js";
 import type { ProbeCheck } from "./results.js";
@@ -176,6 +180,44 @@ export async function keyObjectChecks(api: PolyjoseApi): Promise<ProbeCheck[]> {
         for (const text of shown) need(!text.includes(marker as string), `${member}: the secret appears`);
       }
       return "k, d, priv: none shown";
+    }),
+  );
+
+  checks.push(
+    await probe("a mixed nested decrypt survives a dispose() in flight in all four shapes; errors in the text path's order", async () => {
+      const sigPrivate = await api.jwkGenerateForAlg("ES256");
+      const sigPublic = await api.jwkToPublic(sigPrivate);
+      const encKey = await api.jwkGenerateOct(16);
+      const now = 1_700_000_000;
+      const jwt = await api.jwtSign({ sub: "mixed", exp: now + 600 }, sigPrivate, { alg: "ES256" });
+      const token = await api.jwtEncryptNested(jwt, { enc: "A128GCM", recipients: [{ alg: "dir", key: encKey }] });
+      const decrypt = { allowedAlgs: ["dir"], allowedEnc: ["A128GCM"] };
+      const verify = { allowedAlgs: ["ES256"], now };
+      const want = JSON.stringify(await api.jwtDecryptNested(token, encKey, decrypt, sigPublic, verify));
+      const wantSet = JSON.stringify(await api.jwtDecryptNestedWithJwks(token, encKey, decrypt, { keys: [sigPublic] }, verify));
+      type K = Awaited<ReturnType<typeof api.Key.fromJwk>>;
+      type S = Awaited<ReturnType<typeof api.KeySet.fromJwks>>;
+      const shapes: [string, (dk: K, vk: K, set: S) => Promise<unknown>, string][] = [
+        ["decrypt key object, verify JWK", (dk) => api.jwtDecryptNested(token, dk, decrypt, sigPublic, verify), want],
+        ["decrypt JWK, verify key object", (_dk, vk) => api.jwtDecryptNested(token, encKey, decrypt, vk, verify), want],
+        ["decrypt key object, JWK Set", (dk) => api.jwtDecryptNestedWithJwks(token, dk, decrypt, { keys: [sigPublic] }, verify), wantSet],
+        ["decrypt JWK, KeySet", (_dk, _vk, set) => api.jwtDecryptNestedWithJwks(token, encKey, decrypt, set, verify), wantSet],
+      ];
+      for (const [name, call, expected] of shapes) {
+        const dk = await api.Key.fromJwk(encKey);
+        const vk = await api.Key.fromJwk(sigPublic);
+        const set = await api.KeySet.fromJwks({ keys: [sigPublic] });
+        const pending = call(dk, vk, set);
+        dk.dispose();
+        vk.dispose();
+        set.dispose();
+        need(JSON.stringify(await pending) === expected, `${name}: the result differs from the text path's`);
+      }
+      const empty = { allowedAlgs: [] as string[], allowedEnc: ["A128GCM"] };
+      using dk = await api.Key.fromJwk(encKey);
+      await rejects(api, "AlgorithmNotAllowed", () => api.jwtDecryptNested(token, encKey, empty, { kty: "bogus" }, verify));
+      await rejects(api, "AlgorithmNotAllowed", () => api.jwtDecryptNested(token, dk, empty, { kty: "bogus" }, verify));
+      return "four shapes resolved; AlgorithmNotAllowed first on both paths";
     }),
   );
 

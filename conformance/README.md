@@ -647,7 +647,7 @@ Reusable key objects (ADR 0075, ADR 0076) must give exactly the results of JWK t
 - **Calls.** The text-mode call with the key object instead of the text, through its `…_with_key` twin: `jws_sign_compact_with_key`, `jws_verify_compact_with_key`, `jws_verify_json_with_key`, `jwe_decrypt_compact_with_key`, `jwe_decrypt_json_with_key`, `jwt_sign_with_key`, `jwt_verify_with_key`, `jwt_verify_with_key_set`, `jwt_decrypt_nested_with_key`, `jwt_decrypt_nested_with_key_set`. `jwe.encrypt` calls `jwe_encrypt_compact_with_key(plaintext, <the recipient's key>, <its alg>, JweEncryptWithKeyOptions { … })`, the record holding every other member of the `JweEncryptOptions` and of the one `JweRecipient`, unchanged. `jwk.thumbprint` takes `thumbprint` from the key object's `thumbprint(hash)`; a key object has no thumbprint URI, so `thumbprint_uri` still comes from `jwk_thumbprint_uri`. `jwt.issue`'s nested encryption keeps `jwt_encrypt_nested` with JWK text. The round trips (`verify_with`, `decrypt_with`, `validate`) use key objects too.
 - **The comparison.** The key-mode outcome must equal the text-mode one: the same outputs as JSON values, or the same error code. The runner fails on any difference, printing the vector and both outcomes, and otherwise prints `key mode: <N> vectors, all equal`.
 
-`rust-surface` runs the key mode today. The JS, Kotlin and Swift runners add it with their key objects, with their host names for the same calls.
+Every runner with key objects runs the key mode: `rust-surface`, and the JS (WASM and Node), Kotlin and Swift runners with their host names for the same calls.
 
 ## Writing vectors
 

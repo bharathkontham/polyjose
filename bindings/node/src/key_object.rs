@@ -100,6 +100,18 @@ impl KeyHandle {
         self.read(|key| key.thumbprint(hash.as_deref()))
     }
 
+    /// A second handle on the same key, with its own reference (the surface's
+    /// [`share`](Handle::share), ADR 0076 §3), taken on the JS thread when a facade call starts.
+    /// The facade releases it when that call settles, so a `release()` of this handle in between
+    /// does not end the call. Throws the coded `InvalidKey` after release.
+    #[napi]
+    pub fn share(&self) -> napi::Result<KeyHandle, Code> {
+        self.handle
+            .share()
+            .map(|handle| KeyHandle { handle })
+            .map_err(|e| coded(&e))
+    }
+
     /// Drops the handle's reference (ADR 0076 §3). Idempotent; an operation already queued keeps
     /// its own reference and completes, and the key is wiped when the last one drops.
     #[napi]
@@ -123,6 +135,16 @@ impl KeySetHandle {
 
 #[napi]
 impl KeySetHandle {
+    /// A second handle on the same set, as [`KeyHandle::share`]. Throws the coded `InvalidKey`
+    /// after release.
+    #[napi]
+    pub fn share(&self) -> napi::Result<KeySetHandle, Code> {
+        self.handle
+            .share()
+            .map(|handle| KeySetHandle { handle })
+            .map_err(|e| coded(&e))
+    }
+
     /// Drops the handle's reference (ADR 0076 §3). Idempotent.
     #[napi]
     pub fn release(&self) {

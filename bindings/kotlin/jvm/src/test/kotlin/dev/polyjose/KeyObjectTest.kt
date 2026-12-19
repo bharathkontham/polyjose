@@ -5,9 +5,13 @@ import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.Structure
 import dev.polyjose.keyobject.KeyObjectChecks
+import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.Paths
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
 
 /**
@@ -24,6 +28,28 @@ class KeyObjectTest {
         )
         val read = { path: String -> String(Files.readAllBytes(vectors.resolve(path)), Charsets.UTF_8) }
         return KeyObjectChecks.all(read, ::mallocBytesInUse).map { (name, check) -> DynamicTest.dynamicTest(name) { check() } }
+    }
+
+    /**
+     * Java finds the eleven key-object functions as static methods of `dev.polyjose.PolyjoseKeys`
+     * (`@file:JvmName` of KeyObjects.kt), and a call through that class works as the Kotlin call.
+     */
+    @Test
+    fun javaCallersFindTheKeyObjectFunctionsOnPolyjoseKeys() {
+        val keys = Class.forName("dev.polyjose.PolyjoseKeys")
+        val statics = keys.methods.filter { Modifier.isStatic(it.modifiers) }.map { it.name }.toSet()
+        val eleven = listOf(
+            "jwsSignCompactWithKey", "jwsVerifyCompactWithKey", "jwsVerifyJsonWithKey", "jweEncryptCompactWithKey",
+            "jweDecryptCompactWithKey", "jweDecryptJsonWithKey", "jwtSignWithKey", "jwtVerifyWithKey", "jwtVerifyWithKeySet",
+            "jwtDecryptNestedWithKey", "jwtDecryptNestedWithKeySet",
+        )
+        for (name in eleven) assertTrue(name in statics, "PolyjoseKeys.$name is a static method")
+        Key.fromJwk(jwkGenerateForAlg("HS256")).use { key ->
+            val sign = keys.getMethod("jwtSignWithKey", String::class.java, Key::class.java, JwtSignOptions::class.java)
+            val token = sign.invoke(null, """{"sub":"java"}""", key, JwtSignOptions(alg = "HS256")) as String
+            val options = JwtVerifyOptions(allowedAlgs = listOf("HS256"), allowMissingExp = true)
+            assertEquals("HS256", jwtVerifyWithKey(token, key, options).alg)
+        }
     }
 
     /** `malloc_statistics_t` of macOS `<malloc/malloc.h>`. */

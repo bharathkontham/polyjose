@@ -2,7 +2,8 @@
  * [WASM-pkg-node] Key objects through the installed `@polyjose/wasm` (ADR 0075, ADR 0076):
  * - the engine-independent checks of `key-object-checks.ts` (the ML-DSA-87 sequence on the default
  *   stack, release, the JWK path's results, no secret shown, a key object that is not this
- *   package's), which the Chrome page and the worker also run;
+ *   package's, a dispose in flight in the mixed nested decrypts), which the Chrome page and the
+ *   worker also run;
  * - the RFC 9964 Appendix A.1 keys as key objects verify the RFC's example JWS, as the JWK path does;
  * - `util.inspect` of a key object shows no secret (ADR 0076 §6).
  */
@@ -17,7 +18,7 @@ const util = (process as unknown as { getBuiltinModule(id: "node:util"): NodeUti
 
 await test("key objects: ML-DSA-87 sequence, release, JWK-path results, no secret shown, not this package's key", async () => {
   const checks = await keyObjectChecks(api);
-  assert.equal(checks.length, 5, "every check ran");
+  assert.equal(checks.length, 6, "every check ran");
   for (const c of checks) assert.ok(c.ok, `${c.what}: ${c.detail}`);
 });
 

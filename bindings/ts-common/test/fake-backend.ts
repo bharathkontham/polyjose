@@ -49,6 +49,7 @@ export const OPERATIONS = [
 export const KEY_OPERATIONS = [
   "keyFromJwk",
   "keySetFromJwks",
+  "checkJweDecryptOptions",
   "jwsSignCompactWithKey",
   "jwsVerifyCompactWithKey",
   "jwsVerifyJsonWithKey",
@@ -66,7 +67,8 @@ export type Operation = (typeof OPERATIONS)[number] | (typeof KEY_OPERATIONS)[nu
 
 /**
  * A fake `KeyHandle` (BACKEND.md "Key objects"): public metadata, a release count, and the
- * surface's `InvalidKey` ("key was released") from every member after `release()`.
+ * surface's `InvalidKey` ("key was released") from every member after `release()`. `share()`
+ * makes a second handle on the same metadata with its own release count, recorded in `shares`.
  */
 export interface FakeKeyMeta {
   alg?: string;
@@ -109,14 +111,27 @@ export class FakeKeyHandle {
     this.#live();
     return `tp:${String(hash)}`;
   }
+  share(): FakeKeyHandle {
+    const shared = new FakeKeyHandle(this.#live());
+    this.shares.push(shared);
+    return shared;
+  }
+  readonly shares: FakeKeyHandle[] = [];
   release(): void {
     this.released++;
   }
 }
 
-/** A fake `KeySetHandle`. */
+/** A fake `KeySetHandle`, with `share()` as {@link FakeKeyHandle}'s. */
 export class FakeKeySetHandle {
   released = 0;
+  readonly shares: FakeKeySetHandle[] = [];
+  share(): FakeKeySetHandle {
+    if (this.released > 0) throw coded("InvalidKey", "invalid key: key was released");
+    const shared = new FakeKeySetHandle();
+    this.shares.push(shared);
+    return shared;
+  }
   release(): void {
     this.released++;
   }
@@ -199,6 +214,10 @@ export function fakeBackend(options: FakeOptions = {}): Fake {
     errorCodes: () => [...(options.errorCodes ?? ERROR_CODES)],
     base64urlEncode: ((bytes: Uint8Array) => b64uEncode(bytes)) as Handler,
     base64urlDecode: ((text: string) => b64uDecode(text)) as Handler,
+    // The core's DecryptPolicy::new, its only failure (RFC 8725 §3.1).
+    checkJweDecryptOptions: ((o: { allowedAlgs: string[]; allowedEnc: string[] }) => {
+      if (o.allowedAlgs.length === 0 || o.allowedEnc.length === 0) throw coded("AlgorithmNotAllowed", "algorithm not allowed");
+    }) as Handler,
   };
   const backend: Record<string, unknown> = {};
   for (const op of [...OPERATIONS, ...KEY_OPERATIONS]) {

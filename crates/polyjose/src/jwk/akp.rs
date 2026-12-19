@@ -366,9 +366,9 @@ struct AkpPrivate {
 /// for ML-DSA-65 key building on x86_64 (static worst case); a build at
 /// `opt-level = 1` is not covered, as key building there reaches 3–6 KiB
 /// below its wipe. No secret was found on the stack after any operation in
-/// any of these profiles. `scripts/check-mldsa-stack-depth.sh` fails a
-/// release when a step's static depth in a shipped native library exceeds
-/// 75% of its wipe.
+/// any of these profiles. The release checklist runs
+/// `scripts/check-mldsa-stack-depth.sh`, which fails when a step's static
+/// depth in a shipped native library exceeds 75% of its wipe.
 mod wipe {
     /// KiB to words.
     const fn words(kib: usize) -> usize {

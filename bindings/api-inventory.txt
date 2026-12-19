@@ -148,6 +148,10 @@ enum PlatformKeyError only surface kotlin swift
 ## of jweEncryptCompact, when recipients holds exactly one entry.
 op keyFromJwk only surface node wasm
 op keySetFromJwks only surface node wasm
+# The decrypt options check alone (AlgorithmNotAllowed for an empty allow-list): the JS facade calls
+# it in a nested decrypt with a key object and JWK text, before it imports the text, so the error is
+# the text path's. An adapter export like keyFromJwk, not re-exported by the packages.
+op checkJweDecryptOptions only surface node wasm
 op jwsSignCompactWithKey only surface node wasm kotlin swift
 op jwsVerifyCompactWithKey only surface node wasm kotlin swift
 op jwsVerifyJsonWithKey only surface node wasm kotlin swift
@@ -184,10 +188,12 @@ object KeySet only surface js kotlin swift
 # wrappers (ADR 0080 §2, §3); not API, never in docs. Each `…WithKeyHandle`/`…WithKeySetHandle`
 # function needs its hand-written forwarder of the same name without Handle (the kotlin mode checks
 # it). The surface's KeyHandle (the release primitive) and the generated Kotlin KeyHandle share this
-# entry: new and get are the surface's, alg to thumbprint Kotlin's, release both.
+# entry: new, get and share (a second handle on the same key, for the JS facade's nested decrypts)
+# are the surface's, alg to thumbprint Kotlin's, release both.
 object KeyHandle only surface kotlin
   member new only surface
   member get only surface
+  member share only surface
   member release
   member alg only kotlin
   member kty only kotlin

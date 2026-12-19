@@ -94,6 +94,18 @@ impl JsKey {
         self.read(|key| key.thumbprint(hash.as_deref()))
     }
 
+    /// A second handle on the same key, with its own reference (the surface's
+    /// [`share`](KeyHandle::share), ADR 0076 §3), taken synchronously when a facade call starts.
+    /// The facade releases it when that call settles, so a `release()` of this handle in between
+    /// does not end the call. Throws `InvalidKey` after release.
+    #[wasm_bindgen(js_name = share)]
+    pub fn share(&self) -> Result<JsKey, JsValue> {
+        self.handle
+            .share()
+            .map(|handle| JsKey { handle })
+            .map_err(polyjose_error)
+    }
+
     /// Drops the handle's reference (ADR 0076 §3). Idempotent; the key is wiped now if no
     /// operation holds it.
     #[wasm_bindgen(js_name = release)]
@@ -117,6 +129,15 @@ impl JsKeySet {
 
 #[wasm_bindgen(js_class = KeySetHandle)]
 impl JsKeySet {
+    /// A second handle on the same set, as [`JsKey::share`]. Throws `InvalidKey` after release.
+    #[wasm_bindgen(js_name = share)]
+    pub fn share(&self) -> Result<JsKeySet, JsValue> {
+        self.handle
+            .share()
+            .map(|handle| JsKeySet { handle })
+            .map_err(polyjose_error)
+    }
+
     /// Drops the handle's reference (ADR 0076 §3). Idempotent.
     #[wasm_bindgen(js_name = release)]
     pub fn release(&self) {

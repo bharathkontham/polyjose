@@ -133,6 +133,11 @@ verifier.close()
   every call given the key throws `PolyjoseException.InvalidKey`. A key you never close is freed
   by the garbage collector at some later time, so close keys holding secrets.
 - A key may be used from several threads at once. `toString()` shows no key material.
+- A `KeySet` keeps the expanded signing key of any private ML-DSA member for as long as it lives,
+  so build a long-lived set from public JWKs.
+- Java calls the `…WithKey` functions as static methods of `dev.polyjose.PolyjoseKeys`
+  (`PolyjoseKeys.jwtSignWithKey(claims, key, options)`), and builds keys with the static
+  `Key.fromJwk(jwk)` and `KeySet.fromJwks(jwks)`.
 - `KeyHandle`, `KeySetHandle` and the `…WithKeyHandle` functions are internal names of the
   generated code behind `Key`, `KeySet` and the `…WithKey` functions. Don't use them.
 

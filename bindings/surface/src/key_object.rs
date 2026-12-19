@@ -340,6 +340,21 @@ impl<T> KeyHandle<T> {
         slot.clone().ok_or(Error::InvalidKey(RELEASED).into())
     }
 
+    /// A second handle on the same key, with its own reference (ADR 0076 §1, §3): an adapter
+    /// takes one synchronously when an operation starts and must outlive an `await` before it
+    /// reaches the operations (the JS facade's nested decrypt with one key object and one JWK).
+    /// Releasing either handle drops only its own reference, so a release of this one while the
+    /// share is held does not end the operation; the key is never copied.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidKey` ("key was released") after [`release`](Self::release), as [`get`](Self::get).
+    pub fn share(&self) -> SurfaceResult<Self> {
+        Ok(Self {
+            slot: RwLock::new(Some(self.get()?)),
+        })
+    }
+
     /// Drops the handle's reference (ADR 0076 §3). Idempotent. The key is wiped now if no
     /// operation holds a reference, else when the last one finishes (ADR 0076 §2).
     pub fn release(&self) {
@@ -452,6 +467,25 @@ mod tests {
         // ... and goes (and is wiped) when that operation drops its reference.
         drop(in_flight);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_share_holds_the_key_through_a_release_of_the_original() {
+        let handle = KeyHandle::new(key_from_jwk(OCT, None).unwrap());
+        let share = handle.share().unwrap();
+        assert!(Arc::ptr_eq(&handle.get().unwrap(), &share.get().unwrap()));
+        let weak = Arc::downgrade(&share.get().unwrap());
+        handle.release();
+        assert_eq!(handle.get().unwrap_err().code(), "InvalidKey");
+        // The share keeps the key, and only its own release lets it go (and be wiped).
+        assert_eq!(share.get().unwrap().kty(), "oct");
+        share.release();
+        assert!(weak.upgrade().is_none());
+        // A released handle has nothing to share.
+        assert_eq!(
+            handle.share().unwrap_err(),
+            Error::InvalidKey(RELEASED).into()
+        );
     }
 
     #[test]

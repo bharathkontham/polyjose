@@ -868,6 +868,14 @@ impl Report {
 
     /// Checks each secret against `m`: [`NONE`], or its [`KNOWN`] entry for `case`.
     fn check(&mut self, case: &str, m: &Measured, secrets: &[&Secret]) {
+        self.check_like(case, case, m, secrets);
+    }
+
+    /// As [`check`](Self::check), but each secret must leave exactly what it leaves in `twin`:
+    /// its [`KNOWN`] entry for that case, or [`NONE`]. For a key object operation whose JWK-text
+    /// twin has a primitive's own stack fragment, the claim is that the key object adds none and
+    /// removes none (ADR 0076 §2), with no entry of its own.
+    fn check_like(&mut self, case: &str, twin: &str, m: &Measured, secrets: &[&Secret]) {
         for (i, secret) in secrets.iter().enumerate() {
             assert!(
                 secrets[..i].iter().all(|s| s.name != secret.name),
@@ -905,7 +913,7 @@ impl Report {
             );
             let entry = KNOWN
                 .iter()
-                .find(|k| k.case == case && k.secret == secret.name);
+                .find(|k| k.case == twin && k.secret == secret.name);
             let want = entry.map_or(NONE, |k| {
                 if cfg!(debug_assertions) {
                     k.dev
@@ -928,7 +936,15 @@ impl Report {
                     stack.partial,
                     heap.full,
                     heap.partial,
-                    entry.map_or(String::new(), |k| format!("; expected {want:?}: {}", k.why)),
+                    entry.map_or(String::new(), |k| format!(
+                        "; expected {want:?}{}: {}",
+                        if twin == case {
+                            String::new()
+                        } else {
+                            format!(" (as {twin})")
+                        },
+                        k.why
+                    )),
                 ));
             }
         }
@@ -1588,8 +1604,11 @@ fn ml_dsa() {
 /// ML-DSA also verifies twice, then releases and drops it. Afterwards no copy of the secret is left
 /// (ADR 0076 §2: the key is wiped when the last reference drops): P-256 `d`; the ML-DSA seed and,
 /// in Node, rho' and K; the payload; and the signature's mask y, scanned as for the JWK path
-/// ([`ml_dsa`]). The cases are those whose JWK-text twins leave nothing, so any copy is the key
-/// object's own. For ML-DSA a second key object is built, signs, and is released and dropped in
+/// ([`ml_dsa`]). These cases are those whose JWK-text twins leave nothing, so any copy is the key
+/// object's own. Two more cases run an HMAC key and a JWE decrypt through a key object: HS256
+/// signing, and an ECDH-ES (P-521) decrypt with the private key's EC forms. Their twins leave a
+/// primitive's stack fragments (the HMAC key block, the cipher's blocks), so each secret must leave
+/// exactly what the twin leaves ([`Report::check_like`]): the key object adds no copy. For ML-DSA a second key object is built, signs, and is released and dropped in
 /// a measured call of its own, which [`measure_wiped`] also holds to the wiped-stack bound. Named
 /// to run last (the harness runs tests in reverse name order), so the heap layout that
 /// [`KNOWN`]'s JWT claims counts depend on is unchanged for the other tests; for the same reason
@@ -1616,6 +1635,67 @@ fn a_released_key_object_leaves_no_copy() {
         "keyObject(ES256): keyFromJwk, jwsSignCompactWithKey, release, drop",
         &m,
         &[&message.raw, &message.text, &d.raw, &d.text],
+    );
+
+    let (key, k) = oct(32);
+    let message = payload();
+    let options = object(&[("protectedHeader", protected("HS256"))]);
+    let (m, _) = measure(|| {
+        let handle = ok(key_object::key_from_jwk(s(&key), None));
+        let token = js(jws::jws_sign_compact_with_key(
+            b(&message.raw.bytes),
+            &handle,
+            &options,
+        ));
+        handle.release();
+        drop(handle);
+        token
+    });
+    r.check_like(
+        "keyObject(HS256): keyFromJwk, jwsSignCompactWithKey, release, drop",
+        "jwsSignCompact(HS256)",
+        &m,
+        &[&message.raw, &message.text, &k.raw, &k.text],
+    );
+
+    // RFC 7518 §4.6: ECDH-ES direct key agreement, decrypted with a key object.
+    let key = js(keys::jwk_generate_ec("P-521"));
+    let d = private(&key, "d");
+    let forms = ec_scalar_forms("P-521", &d.raw.bytes);
+    let plaintext = Octets::random("plaintext", "plaintext (base64url)", 64);
+    let public = JsValue::from(ok(jwk::jwk_to_public(s(&key))));
+    let recipient = object(&[("alg", JsValue::from_str("ECDH-ES")), ("key", public)]);
+    let options = object(&[
+        ("enc", JsValue::from_str("A128GCM")),
+        ("recipients", list(std::slice::from_ref(&recipient))),
+    ]);
+    let token = JsValue::from_str(&ok(jwe::jwe_encrypt_compact(
+        b(&plaintext.raw.bytes),
+        &options,
+    )));
+    let policy = object(&[
+        ("allowedAlgs", strings(&["ECDH-ES"])),
+        ("allowedEnc", strings(&["A128GCM"])),
+    ]);
+    let (m, out) = measure(|| {
+        let handle = ok(key_object::key_from_jwk(s(&key), None));
+        let out = ok(jwe::jwe_decrypt_compact_with_key(
+            s(&token),
+            &handle,
+            &policy,
+        ));
+        handle.release();
+        drop(handle);
+        out
+    });
+    assert!(bytes_equal(&get(&out, "plaintext"), &plaintext.raw.bytes));
+    let mut all = vec![&plaintext.raw, &plaintext.text, &d.raw, &d.text];
+    all.extend(&forms);
+    r.check_like(
+        "keyObject(ECDH-ES + A128GCM): keyFromJwk, jweDecryptCompactWithKey, release, drop",
+        "jweDecryptCompact(ECDH-ES + A128GCM)",
+        &m,
+        &all,
     );
 
     for alg in ML_DSA_ALGS {
