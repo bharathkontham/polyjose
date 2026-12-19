@@ -13,6 +13,8 @@
 set -uo pipefail
 script=$(cd "$(dirname "$0")/../.." && pwd -P)/check-mldsa-stack-depth.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/mldsa-stack-depth-test.XXXXXX") || exit 2
+# Fail closed: the sentinel, which the last line sets (see scripts/test-all.sh).
+completed=""
 trap 'rc=$?; rm -rf "$work"; [ -n "${completed:-}" ] || [ "$rc" -ne 0 ] || rc=2; exit "$rc"' EXIT
 failed=0
 check() { # <name> <want exit> <dir> <pattern>...: runs the script, checks its exit and output
@@ -70,5 +72,4 @@ dump aarch64 "$work/ind" 2048 "" wipe $'blr\tx8'; check "indirect call fails clo
 dump x86_64 "$work/ind64" 2048 "" wipe $'call\trax'; check "indirect call fails closed (x86_64)" 1 "$work/ind64" "FAIL .*b: indirect call: call rax"
 dump aarch64 "$work/dyn" 2048 "" wipe $'sub\tsp, sp, x8'; check "dynamic stack adjustment fails closed" 1 "$work/dyn" "FAIL .*b: dynamic sub sp: sp, sp, x8"
 dump aarch64 "$work/noframe" 2048 "" wipe noframe; check "a root with an empty frame fails" 1 "$work/noframe" "FAIL .*the root's frame reads as empty"
-completed=1
-exit "$failed"
+completed=1; exit "$failed"
