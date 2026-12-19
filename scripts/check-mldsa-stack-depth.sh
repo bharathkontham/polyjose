@@ -9,13 +9,15 @@
 #    the AAR's minSdk (bindings/kotlin/gradle/libs.versions.toml), as cargoNdkBuild does. Six
 #    libraries, in <work-dir>/target (default target/mldsa-stack-depth). These are analysis
 #    builds, not release artifacts (ADR 0068).
-# 2. Disassembles each with the toolchain's llvm-objdump (rustup component add llvm-tools).
+# 2. Disassembles each with the toolchain's llvm-objdump (rustup component add llvm-tools), and
+#    for an ELF library dumps its dynamic relocations and its data sections' contents: arm and
+#    i686 are REL targets, whose relocation records print no addend (it is the word in the slot).
 # 3. Finds the roots for ML-DSA-44/65/87: akp::signed (signing), akp::encoded (a generated key's
 #    `pub`), jwk::cloned (cloning) and jwk::in_own_frame (import), and computes each one's static
 #    worst-case depth: its frame plus the deepest callee, recursively (aarch64, x86_64, i686,
 #    arm). Callees are the targets of calls and of branches out of the function, conditional ones
-#    included. x86_64 calls and jumps through the GOT, direct or through a register loaded from
-#    it, are resolved from the dynamic relocations, and so are a root's own call sites.
+#    of both included. x86_64 calls and jumps through the GOT, direct or through a register loaded
+#    from it, are resolved from the dynamic relocations, and so are a root's own call sites.
 # 4. Takes each root's wipe from the binary: the first call after the root's call site in its
 #    caller must be jwk::wipe_stack::<WORDS>, WORDS × 8 bytes, and that must equal the optimized
 #    figure of the matching `pick(_, optimized)` in akp.rs. A wipe reached by a tail branch after
@@ -23,31 +25,33 @@
 # 5. Fails (exit 1) when a root's depth exceeds 75% of its effective wipe, and fails closed when
 #    a root is missing for a parameter set in a library; a root's call site has no following
 #    wipe_stack, or is a branch rather than a call; a root's frame reads as empty; the root's
-#    address is taken in code, or sits in a relocated slot that no resolved call goes through (on
-#    x86_64) or at all (elsewhere); or a root's call tree has a recursive cycle, an unresolved
-#    callee (a name or address that is no function of the disassembly), or an indirect call,
-#    indirect jump or dynamic stack adjustment that INDIRECT_OK below does not list. An aarch64
-#    `br` after LLVM's jump-table sequence (an indexed load added to a base) is not an indirect jump.
+#    address is taken in code, or sits in a relocated slot (any ELF library) that no resolved
+#    call goes through (x86_64) or at all (aarch64, arm, i686); a relocated slot's addend is in
+#    neither its record nor the dumped contents; or a root's call tree has a recursive cycle, an
+#    unresolved callee (a name or address that is no function of the disassembly, or a branch to
+#    an address with no symbol), an indirect jump, a dynamic stack adjustment, or an indirect
+#    call that INDIRECT_OK below does not list. An aarch64 `br` after LLVM's jump-table sequence
+#    (an indexed load added to a base) is not an indirect jump.
 # 6. Prints one line per library, root and parameter set (72): depth, wipe, effective wipe, %.
 #
 # Counted as 0: external calls (PLT stubs, Mach-O __stubs, linker thunks to them and GOT entries
-# bound to another library: libc, the allocator behind __rust_alloc), and the panic entry points
-# and _Unwind_Resume (NORETURN below): they never return, so on that path no wipe runs at all (a
-# panic unwinds past it). Known limits: allocator and libc frames are not seen; register values
-# are tracked in address order, not per path; calls through a register are resolved only on
-# x86_64 and only from a GOT load (x86 jump tables fail as indirect jumps; arm tbb, tbh and
-# `add pc` tables are not followed); aarch64 jump-table targets are taken to stay in the
-# function; a root's address computed in aarch64, arm or i686 code (adrp/add, literal pools,
-# GOT-relative lea), or stored in data of a host Mach-O library (no relocations are dumped), is
-# not seen; on arm a conditional
-# branch into the middle of another function is taken for a literal pool read as code and
-# ignored; "the first call after the root's call" is read in address order; Linux, Windows and
-# iOS libraries are not built locally (the Android builds of the same architectures stand in
+# bound to another library, unless the library defines that symbol itself: libc, the allocator
+# behind __rust_alloc), and the panic entry points and _Unwind_Resume (NORETURN below): they
+# never return, so on that path no wipe runs at all (a panic unwinds past it). Known limits:
+# allocator and libc frames are not seen; register values are tracked in address order, not per
+# path (reset at each function); calls through a register are resolved only on x86_64 and only
+# from a GOT load (x86 jump tables fail as indirect jumps; arm tbb, tbh and `add pc` tables are
+# not followed); aarch64 jump-table targets are taken to stay in the function; a root's address
+# computed in aarch64, arm or i686 code (adrp/add, literal pools, GOT-relative lea), or stored in
+# data of a host Mach-O library (no relocations are dumped), is not seen; on arm, the run of
+# lld's 0xd4d4 padding that ends a function, which reads as `bmi` to its own address - 0x54, is
+# not followed; "the first call after the root's call" is read in address order; Linux, Windows
+# and iOS libraries are not built locally (the Android builds of the same architectures stand in
 # for them).
 #
 # Usage: scripts/check-mldsa-stack-depth.sh [work-dir]
 #        scripts/check-mldsa-stack-depth.sh --dumps <dir> [akp.rs]   (analysis only, of prepared
-#        <label>.<arch>.s files and optional <label>.<arch>.rel; for the self-test)
+#        <label>.<arch>.s files and optional <label>.<arch>.rel and .contents; for the self-test)
 # Exit: 0 pass, 1 a check failed, 2 a tool or input is missing.
 set -euo pipefail
 die() { echo "ERROR: $*" >&2; exit 2; }
@@ -67,7 +71,7 @@ else
   minsdk=$(sed -n 's/^androidMinSdk = "\([0-9]*\)"$/\1/p' "$repo/bindings/kotlin/gradle/libs.versions.toml")
   [ -n "$minsdk" ] || die "no androidMinSdk in bindings/kotlin/gradle/libs.versions.toml"
   t=$work/target dumps=$work/dumps
-  mkdir -p "$dumps" && rm -f "$dumps"/*.s "$dumps"/*.rel
+  mkdir -p "$dumps" && rm -f "$dumps"/*.s "$dumps"/*.rel "$dumps"/*.contents
   cd "$repo"
   for p in polyjose-ffi polyjose-node; do
     cargo build --locked --profile bindgen --lib -p "$p" --target-dir "$t" || die "cargo build -p $p failed"
@@ -84,7 +88,14 @@ else
     [ -f "$t/$file" ] || die "the build left no $t/$file"
     case $label in *.x86_64 | *.i686) syntax=(-M intel) ;; *) syntax=() ;; esac
     "$objdump" -d -C --no-show-raw-insn "${syntax[@]}" "$t/$file" >"$dumps/$label.s" || die "llvm-objdump -d $file failed"
-    case $file in *.so) "$objdump" -R "$t/$file" >"$dumps/$label.rel" || die "llvm-objdump -R $file failed" ;; esac
+    case $file in *.so)
+      "$objdump" -R "$t/$file" >"$dumps/$label.rel" || die "llvm-objdump -R $file failed"
+      # The data sections' contents: arm and i686 (REL) keep a relocation's addend in its slot.
+      sections=$("$objdump" -h "$t/$file" | awk '$NF == "DATA" { printf " -j %s", $2 }') || die "llvm-objdump -h $file failed"
+      [ -n "$sections" ] || die "llvm-objdump -h $file lists no data section"
+      # shellcheck disable=SC2086 # one word per option and section name
+      "$objdump" -s $sections "$t/$file" >"$dumps/$label.contents" || die "llvm-objdump -s $file failed" ;;
+    esac
   done
 fi
 
@@ -99,8 +110,9 @@ NORETURN = re.compile(r"^(core::panicking::|core::(option|result)::(unwrap|expec
                       r"|alloc::raw_vec::capacity_overflow|std::process::abort|__rustc::rust_begin_unwind|_Unwind_Resume$)")
 # Stubs that jump to another library's function (ELF PLT entries, Mach-O __stubs): external.
 EXTERNAL = re.compile(r"(.*@plt|\.plt|__stubs|__stub_helper)$")
-# Functions whose indirect calls, indirect jumps or dynamic stack adjustments are accepted, each
-# with its reason. Keys are regexes over "<arch>:<function>". An unresolved callee is never accepted.
+# Functions whose indirect calls are accepted, each with its reason. Keys are regexes over
+# "<arch>:<function>". Indirect jumps, dynamic stack adjustments and unresolved callees are never
+# accepted.
 GETRANDOM = ("getrandom 0.4 calls libc's getrandom(2) through the pointer dlsym returned (Android,"
              " ADR 0005): an external call, counted 0")
 INDIRECT_OK = {r"\w+:getrandom::backends::linux_android_with_fallback::init$": GETRANDOM,
@@ -129,57 +141,82 @@ X86_IMPLICIT = {"mul": "rax rdx", "div": "rax rdx", "idiv": "rax rdx", "cqo": "r
 X86_STRING = re.compile(r"(rep\w*|movs[bwdq]?|stos[bwdq]|lods[bwdq]|scas[bwdq]|cmps[bwdq])$")   # rax rcx rsi rdi
 RIP = re.compile(r"\[rip \+ 0x[0-9a-f]+\]\s*# 0x([0-9a-f]+)")
 DIRECT = re.compile(r"(?:[^<]*?, )?(?:0x)?([0-9a-f]+) <(.*)>$")
-ARM_COND = re.compile(r"b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)(\.w|\.n)?$")
+ARM_CC = "(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+ARM_COND = re.compile(r"b%s(\.w|\.n)?$" % ARM_CC)              # a conditional branch
+ARM_CALL = re.compile(r"bl(x)?(%s)?(\.w)?$" % ARM_CC)           # bl, blx and their conditional forms
+HEADER = "<header>"   # put between the bodies of two functions of one (demangled) name
 
 def imm(s):
     s = s.strip().lstrip("#$")
     return int(s, 16) if s.lower().lstrip("-").startswith("0x") else int(s)
 
-def load(path, relpath, arch):
+def load(path, relpath, contpath, arch):
     funcs, starts, spans, cur = {}, {}, [], None
     hdr, ins = re.compile(r"^([0-9a-f]+) <(.*)>:$"), re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
     for line in open(path, errors="replace"):
         m = hdr.match(line.rstrip("\n"))
         if m:
-            cur = m.group(2); funcs.setdefault(cur, []); a = int(m.group(1), 16)
-            starts[a] = cur; spans.append([a, a, cur]); continue
+            cur = m.group(2); a = int(m.group(1), 16)
+            if cur in funcs: funcs[cur].append((a, HEADER, ""))
+            funcs.setdefault(cur, []); starts[a] = cur; spans.append([a, a, cur]); continue
         m = ins.match(line)
         if m and cur is not None:
             ops = m.group(3) if arch in ("x86_64", "i686") else re.sub(r"\s+(//|;|@)(\s.*)?$", "", m.group(3))
             funcs[cur].append((int(m.group(1), 16), m.group(2), ops)); spans[-1][1] = int(m.group(1), 16)
-    got = {}           # relocated slot -> function, "EXT:<symbol>", or None (not a function start)
+    # Section contents (llvm-objdump -s): the addends of REL targets (arm, i686), which the
+    # relocation records do not print.
+    mem = {}
+    if os.path.exists(contpath):
+        for line in open(contpath, errors="replace"):
+            m = re.match(r" ([0-9a-f]+) ((?:[0-9a-f]{2,8} ?){1,4})", line)
+            if m and not line.startswith("Contents"):
+                a = int(m.group(1), 16)
+                for b in bytes.fromhex("".join(m.group(2).split())): mem[a] = b; a += 1
+    size = 8 if arch in ("aarch64", "x86_64") else 4
+    got, missing = {}, 0   # relocated slot -> function, "EXT:<symbol>", or None (not a function start)
     if os.path.exists(relpath):
         for line in open(relpath):
             f = line.split()
-            if len(f) == 3 and f[1].endswith("_RELATIVE") and f[2].startswith("*ABS*+"):
-                got[int(f[0], 16)] = starts.get(int(f[2][6:], 16))
+            if len(f) == 3 and f[1].endswith("_RELATIVE") and (f[2] == "*ABS*" or f[2].startswith("*ABS*+")):
+                s = int(f[0], 16)
+                if f[2] != "*ABS*": v = int(f[2][6:], 16)
+                elif all(s + k in mem for k in range(size)): v = int.from_bytes(bytes(mem[s + k] for k in range(size)), "little")
+                else: missing += 1; continue
+                got[s] = starts.get(v & ~1 if arch == "arm" else v)    # bit 0 marks a Thumb function
             elif len(f) == 3 and re.match(r"R_\w+_(GLOB_DAT|JUMP_SLOT)$", f[1]):
                 got[int(f[0], 16)] = "EXT:" + f[2]
     spans.sort()
-    return funcs, starts, spans, got
+    return funcs, starts, spans, got, missing
 
 for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
     label, _, arch = os.path.basename(path)[:-2].rpartition(".")
     if arch not in ("aarch64", "x86_64", "i686", "arm"): die("%s: not <label>.<aarch64|x86_64|i686|arm>.s" % path)
-    funcs, starts, spans, got = load(path, path[:-2] + ".rel", arch)
+    funcs, starts, spans, got, missing = load(path, path[:-2] + ".rel", path[:-2] + ".contents", arch)
     keys = [s[0] for s in spans]
+    if missing: fails.append("%s: %d relocated slots have no addend and no section contents in the dump (%s.contents)" % (label, missing, path[:-2]))
 
     def place(a):
         """The function whose instructions span address a, or None."""
         k = bisect.bisect_right(keys, a) - 1
         return spans[k][2] if k >= 0 and a <= spans[k][1] else None
 
-    def branch(kind, mn, ops, f):
+    def branch(kind, mn, ops, f, body, i):
         """A direct branch's (kind, target); None for one inside f; ("bad", why) if unresolved."""
         m = DIRECT.match(ops)
+        if not m and re.fullmatch(r"#?(0x)?[0-9a-f]+", ops): return ("bad", "branch to an address with no symbol: %s %s" % (mn, ops))
         if not m: return ("ind", "indirect %s: %s %s" % ("call" if kind == "call" else "jump", mn, ops))
         off = re.fullmatch(r"(.*)\+0x[0-9a-f]+", m.group(2))
         if not off: return (kind, "EXT:" + m.group(2) if EXTERNAL.match(m.group(2)) else m.group(2))
         o = place(int(m.group(1), 16))
         if off.group(1) == f or o == f: return None
         if o and EXTERNAL.match(o): return (kind, "EXT:" + o)      # e.g. a Mach-O stub, labelled <dyld_stub_binder+0x...>
-        if kind == "cond" and arch == "arm": return None           # a literal pool decoded as a branch
+        if arch == "arm" and all(pad(body, j) for j in range(i, len(body))): return None    # lld's padding
         return ("bad", "unresolved branch target: %s %s" % (mn, ops))
+
+    def pad(body, j):
+        """arm: lld fills the gap after a Thumb function with 0xd4d4, which reads as `bmi` to its address - 0x54."""
+        m = re.match(r"0x([0-9a-f]+) <", body[j][2])
+        return body[j][1] == "bmi" and m is not None and int(m.group(1), 16) == body[j][0] - 0x54
 
     def jump_table(body, i, reg):
         """aarch64 `br reg` after `ldr{b,h,sw} T, [base, index...]` and `add reg, A, T...` (LLVM's jump table)."""
@@ -200,6 +237,7 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
         body = funcs[f]; res = [None] * len(body)
         fn, reads, used, slots, taken = {}, {}, set(), set(), []   # fn: register -> (function, index of its GOT load)
         for i, (_, mn, ops) in enumerate(body):
+            if mn == HEADER: fn.clear(); continue           # another function of the same name starts
             if arch in ("x86_64", "i686"):
                 while mn in ("lock", "notrack", "data16") and ops: mn, ops = (re.split(r"\s+", ops, 1) + [""])[:2]
                 kind = "call" if mn == "call" else "tail" if mn == "jmp" else "cond" if mn[0] == "j" else None
@@ -211,7 +249,7 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
                         res[i] = (kind, got[slot]) if got.get(slot) else ("ind", "indirect %s: %s %s" % ("call" if kind == "call" else "jump", mn, ops))
                     elif reg in fn:                               # through a register loaded from one
                         res[i] = (kind, fn[reg][0]); used.add(fn[reg][1])
-                    else: res[i] = branch(kind, mn, ops, f)
+                    else: res[i] = branch(kind, mn, ops, f, body, i)
                     if kind == "call":
                         for r in CALLER_SAVED: fn.pop(r, None)
                     continue
@@ -232,15 +270,17 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
                 if new: fn[new[0]] = new[1]
             elif arch == "aarch64":
                 kind = {"bl": "call", "b": "tail"}.get(mn) or ("cond" if mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz") else None)
-                if kind: res[i] = branch(kind, mn, ops, f)
+                if kind: res[i] = branch(kind, mn, ops, f, body, i)
                 elif mn.startswith("blr"): res[i] = ("ind", "indirect call: %s %s" % (mn, ops))
                 elif (mn == "br" or mn.startswith("bra")) and not jump_table(body, i, ops):
                     res[i] = ("ind", "indirect jump: %s %s" % (mn, ops))
             else:
-                kind = ("call" if mn in ("bl", "blx") and "<" in ops else "tail" if mn in ("b", "b.w", "b.n")
-                        else "cond" if ARM_COND.match(mn) or mn in ("cbz", "cbnz") else None)
-                if kind: res[i] = branch(kind, mn, ops, f)
-                elif mn == "blx": res[i] = ("ind", "indirect call: blx " + ops)
+                call = ARM_CALL.match(mn)
+                kind = ("tail" if mn in ("b", "b.w", "b.n") else "cond" if ARM_COND.match(mn) or mn in ("cbz", "cbnz") else None)
+                if call and "<" in ops: res[i] = branch("call", mn, ops, f, body, i)     # conditional ones too
+                elif call and call.group(1) and re.fullmatch(r"r\d+|ip|lr|sb|sl|fp", ops): res[i] = ("ind", "indirect call: %s %s" % (mn, ops))
+                elif call: res[i] = ("bad", "call with no symbol: %s %s" % (mn, ops))
+                elif kind: res[i] = branch(kind, mn, ops, f, body, i)
                 elif (mn == "bx" and ops != "lr" or mn in ("ldr", "ldr.w", "mov", "mov.w") and ops.startswith("pc,")
                       and ops not in ("pc, lr", "pc, [sp], #4")):
                     res[i] = ("ind", "indirect jump: %s %s" % (mn, ops))
@@ -256,6 +296,7 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
         prologue = True
         for i, (_, mn, ops) in enumerate(body):
             r = res[i]
+            if mn == HEADER: prologue, probe, regs = True, False, {}; continue
             if arch == "aarch64":
                 m = re.search(r"\[sp, #-(0x[0-9a-f]+|\d+)\]!", ops)
                 if m and mn in ("stp", "str"): frame += imm(m.group(1))
@@ -307,13 +348,16 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
         m = re.match(r"__\w+Thunk_(.+)$", n)     # a linker range-extension thunk: its target
         if m and m.group(1) in funcs: return depth(m.group(1), stack, via)
         if m and m.group(1) in plt: return 0, []
-        if n.startswith("EXT:") or NORETURN.match(n): return 0, []
+        if n.startswith("EXT:"):             # external, unless the library defines the symbol itself
+            s = re.sub(r"(.+)@plt$", r"\1", n[4:])
+            return depth(s, stack, via) if s in funcs and not EXTERNAL.match(s) else (0, [])
+        if NORETURN.match(n): return 0, []
         if m or n not in funcs: return 0, ["%s: unresolved callee %s (not a function of the disassembly)" % (via, n)]
         if n in stack: return 0, ["recursive cycle through " + n]
         if n in memo: return memo[n]
         frame, calls, notes = get(n)
         ok = any(re.match(k, arch + ":" + n) for k in INDIRECT_OK)
-        bad = ["%s: %s" % (n, x) for k, x in notes if k == "bad" or not ok]
+        bad = ["%s: %s" % (n, x) for k, x in notes if not (ok and x.startswith("indirect call:"))]
         best = 0
         for c in dict.fromkeys(calls):
             d, b = depth(c, stack | {n}, n); best = max(best, d); bad += b
@@ -356,6 +400,7 @@ for path in sorted(glob.glob(os.path.join(dumps, "*.s"))):
                 follow, body, res = None, funcs[f], flow(f)[0]  # the first call, branch out of f, or return after the root's call
                 for j in range(i + 1, len(body)):
                     _, mn, ops = body[j]
+                    if mn == HEADER: break
                     if mn in ("ret", "retq") or mn in ("pop", "pop.w") and "pc" in ops or mn == "bx" and ops == "lr":
                         follow = ("ret", "(return)"); break
                     r = res[j]
