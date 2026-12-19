@@ -304,5 +304,8 @@ class ToyKey {
   thumbprint(hash: string | undefined): unknown {
     return this.#call("jwkThumbprint", this.text, hash);
   }
+  share(): ToyKey {
+    return new ToyKey(this.text, this.#call);
+  }
   release(): void {}
 }

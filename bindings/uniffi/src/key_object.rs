@@ -50,6 +50,14 @@ impl Key {
     pub(crate) fn get(&self) -> Result<Arc<surface::Key>, PolyjoseError> {
         Ok(self.0.get()?)
     }
+
+    /// The body of both constructors: imports the JWK text, which the constructor moved into its
+    /// `Zeroizing` owner first (ADR 0058), bound to `alg` when given (ADR 0075 §1, §3).
+    fn import(jwk: &Zeroizing<String>, alg: Option<&str>) -> Result<Arc<Self>, PolyjoseError> {
+        Ok(Arc::new(Self(KeyHandle::new(surface::key_from_jwk(
+            jwk, alg,
+        )?))))
+    }
 }
 
 #[uniffi::export]
@@ -70,10 +78,7 @@ impl Key {
     #[uniffi::constructor(default(alg = None))]
     pub fn from_jwk(jwk: String, alg: Option<String>) -> Result<Arc<Self>, PolyjoseError> {
         let jwk = Zeroizing::new(jwk);
-        Ok(Arc::new(Self(KeyHandle::new(surface::key_from_jwk(
-            &jwk,
-            alg.as_deref(),
-        )?))))
+        Self::import(&jwk, alg.as_deref())
     }
 
     /// `from_jwk` as the primary constructor of the internal-use Kotlin `KeyHandle`, which the
@@ -88,10 +93,7 @@ impl Key {
     #[uniffi::constructor(default(alg = None))]
     pub fn new(jwk: String, alg: Option<String>) -> Result<Arc<Self>, PolyjoseError> {
         let jwk = Zeroizing::new(jwk);
-        Ok(Arc::new(Self(KeyHandle::new(surface::key_from_jwk(
-            &jwk,
-            alg.as_deref(),
-        )?))))
+        Self::import(&jwk, alg.as_deref())
     }
 
     /// The algorithm the key is bound to: the JWK's `alg` (RFC 7517 §4.4) or the one given to
@@ -188,6 +190,14 @@ impl KeySet {
     pub(crate) fn get(&self) -> Result<Arc<surface::KeySet>, PolyjoseError> {
         Ok(self.0.get()?)
     }
+
+    /// The body of both constructors: imports the JWK Set text from its `Zeroizing` owner
+    /// (RFC 7517 §5, ADR 0058).
+    fn import(jwks: &Zeroizing<String>) -> Result<Arc<Self>, PolyjoseError> {
+        Ok(Arc::new(Self(KeyHandle::new(surface::key_set_from_jwks(
+            jwks,
+        )?))))
+    }
 }
 
 #[uniffi::export]
@@ -201,9 +211,7 @@ impl KeySet {
     #[uniffi::constructor]
     pub fn from_jwks(jwks: String) -> Result<Arc<Self>, PolyjoseError> {
         let jwks = Zeroizing::new(jwks);
-        Ok(Arc::new(Self(KeyHandle::new(surface::key_set_from_jwks(
-            &jwks,
-        )?))))
+        Self::import(&jwks)
     }
 
     /// `from_jwks` as the primary constructor of the internal-use Kotlin `KeySetHandle`, which the
@@ -216,9 +224,7 @@ impl KeySet {
     #[uniffi::constructor]
     pub fn new(jwks: String) -> Result<Arc<Self>, PolyjoseError> {
         let jwks = Zeroizing::new(jwks);
-        Ok(Arc::new(Self(KeyHandle::new(surface::key_set_from_jwks(
-            &jwks,
-        )?))))
+        Self::import(&jwks)
     }
 
     /// Drops this object's reference to the set, whose keys are wiped as soon as no operation

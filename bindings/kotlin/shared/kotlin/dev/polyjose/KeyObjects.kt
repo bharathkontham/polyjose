@@ -1,3 +1,7 @@
+// Java sees the top-level functions of this file as static methods of `dev.polyjose.PolyjoseKeys`
+// (not the default `KeyObjectsKt`).
+@file:JvmName("PolyjoseKeys")
+
 package dev.polyjose
 
 // The Kotlin key objects (ADR 0075 §1-§2, ADR 0076, ADR 0080 §2): `Key`, `KeySet` and the eleven

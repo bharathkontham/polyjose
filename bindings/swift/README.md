@@ -119,6 +119,8 @@ signingKey.close()  // wipes the key now; otherwise it is freed when the last re
   every function given the key throws `PolyjoseError.InvalidKey`. A second `close()` does nothing.
   Without `close()`, the key is freed on `deinit`, when its last reference goes.
 - A key object is safe to share between threads and tasks.
+- A `KeySet` keeps the expanded signing key of any private ML-DSA member for as long as it lives,
+  so build a long-lived set from public JWKs.
 - Members: `alg()`, `kty()`, `crv()`, `kid()`, `isPrivate()`, `publicJwk()` and
   `thumbprint(hash:)`. None returns private key material, and printing a key object shows no
   key member.

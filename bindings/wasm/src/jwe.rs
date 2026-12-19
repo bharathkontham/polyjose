@@ -114,3 +114,14 @@ pub fn jwe_decrypt_json_with_key(
     let decrypted = jwe::jwe_decrypt_json_with_key(&jwe, &key, &options).map_err(polyjose_error)?;
     write::jwe_decrypted(decrypted)
 }
+
+/// Checks `options` as every decrypt does before it reads its token (the surface's
+/// `check_jwe_decrypt_options`; RFC 8725 §3.1): throws `AlgorithmNotAllowed` for an empty
+/// allow-list. No key, no crypto. The facade calls it before it imports the JWK beside a key
+/// object in a nested decrypt, so the error is the text path's (conformance/README.md,
+/// "Step order").
+#[wasm_bindgen(js_name = checkJweDecryptOptions)]
+pub fn check_jwe_decrypt_options(options: &JsValue) -> Result<(), JsValue> {
+    let options = read::jwe_decrypt_options(options)?;
+    jwe::check_jwe_decrypt_options(&options).map_err(polyjose_error)
+}

@@ -78,17 +78,47 @@ test("a mixed nested call fails with the text path's code, for each way it can f
     ["none", () => jwtDecryptNested(token, dk, decrypt, vk, { allowedAlgs: ["none"], now: NOW }), () => jwtDecryptNested(token, encKey, decrypt, sigPublic, { allowedAlgs: ["none"], now: NOW })],
     ["not a token", () => jwtDecryptNested("a.b.c.d.e", dk, decrypt, sigPublic, verify), () => jwtDecryptNested("a.b.c.d.e", encKey, decrypt, sigPublic, verify)],
     ["expired", () => jwtDecryptNested(token, dk, decrypt, sigPublic, { allowedAlgs: ["ES256"], now: NOW + 100_000 }), () => jwtDecryptNested(token, encKey, decrypt, sigPublic, { allowedAlgs: ["ES256"], now: NOW + 100_000 })],
+    // Two invalid inputs: the JWE policy is built before the verify key is read (conformance
+    // "Step order"), so an empty decrypt allow-list wins over a bogus verify JWK on both paths.
+    ["empty decrypt allow-list and a bogus verify JWK", () => jwtDecryptNested(token, dk, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify), () => jwtDecryptNested(token, encKey, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify)],
+    ["empty decrypt enc list and a bogus JWK Set", () => jwtDecryptNestedWithJwks(token, dk, { allowedAlgs: ["dir"], allowedEnc: [] }, { keys: "bogus" } as never, verify), () => jwtDecryptNestedWithJwks(token, encKey, { allowedAlgs: ["dir"], allowedEnc: [] }, { keys: "bogus" } as never, verify)],
   ];
   for (const [name, mixed, text] of cases) {
     const want = await codeOf(text());
     assert.notEqual(want, "resolved", `${name}: the text path fails`);
     assert.equal(await codeOf(mixed()), want, name);
   }
+  assert.equal(await codeOf(jwtDecryptNested(token, encKey, { allowedAlgs: [], allowedEnc: ["A128GCM"] }, { kty: "bogus" }, verify)), "AlgorithmNotAllowed");
   // A released key object in a mixed call is InvalidKey, and the temporary does not leak a failure.
   const released = await Key.fromJwk(encKey);
   released.dispose();
   assert.equal(await codeOf(jwtDecryptNested(token, released, decrypt, sigPublic, verify)), "InvalidKey");
   assert.equal(await codeOf(jwtDecryptNested(token, encKey, decrypt, released, verify)), "InvalidKey");
+});
+
+test("a dispose() while a mixed nested call is pending does not end it, in all four shapes (ADR 0076 §3)", async () => {
+  const { token, sigPublic, encKey } = await nested();
+  const want = await jwtDecryptNested(token, encKey, decrypt, sigPublic, verify);
+  const wantSet = await jwtDecryptNestedWithJwks(token, encKey, decrypt, { keys: [sigPublic] }, verify);
+  const shapes: [string, (dk: Key, vk: Key, set: KeySet) => Promise<unknown>, unknown][] = [
+    ["decrypt key object, verify JWK", (dk) => jwtDecryptNested(token, dk, decrypt, sigPublic, verify), want],
+    ["decrypt JWK, verify key object", (_dk, vk) => jwtDecryptNested(token, encKey, decrypt, vk, verify), want],
+    ["decrypt key object, JWK Set", (dk) => jwtDecryptNestedWithJwks(token, dk, decrypt, { keys: [sigPublic] }, verify), wantSet],
+    ["decrypt JWK, KeySet", (_dk, _vk, set) => jwtDecryptNestedWithJwks(token, encKey, decrypt, set, verify), wantSet],
+  ];
+  for (const [name, call, expected] of shapes) {
+    const dk = await Key.fromJwk(encKey);
+    const vk = await Key.fromJwk(sigPublic);
+    const set = await KeySet.fromJwks({ keys: [sigPublic] });
+    const pending = call(dk, vk, set);
+    // Released in the same tick, while the temporary for the JWK side is still being built.
+    dk.dispose();
+    vk.dispose();
+    set.dispose();
+    assert.deepEqual(await pending, expected, name);
+    // The caller's key objects stay released.
+    assert.equal(await codeOf(jwtDecryptNested(token, dk, decrypt, sigPublic, verify)), "InvalidKey", name);
+  }
 });
 
 test("hostile key arguments are never accepted and never crash", async () => {

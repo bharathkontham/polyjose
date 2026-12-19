@@ -402,6 +402,21 @@ pub fn jwe_decrypt_json_with_platform_key(
     )?)?)
 }
 
+/// Checks `options` exactly as every decrypt does before it reads its token: builds the core
+/// [`DecryptPolicy`] and drops it (ADR 0030 §1, §3; RFC 8725 §3.1).
+///
+/// For an adapter that composes a nested decrypt from parts and must report the text path's
+/// error first (conformance/README.md, "Step order": the JWE policy is built before the verify
+/// key is imported): the JS facade calls it before it imports the JWK beside a key object.
+///
+/// # Errors
+///
+/// `AlgorithmNotAllowed` if `allowed_algs` or `allowed_enc` is empty (RFC 8725 §3.1, ADR 0007).
+pub fn check_jwe_decrypt_options(options: &JweDecryptOptions) -> SurfaceResult<()> {
+    decrypt_policy(options)?;
+    Ok(())
+}
+
 /// The core [`DecryptPolicy`] for `options` (ADR 0030 §3).
 ///
 /// The allow-lists go to the core as given, so an empty list is the core's

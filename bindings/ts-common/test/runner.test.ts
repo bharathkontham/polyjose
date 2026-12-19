@@ -577,16 +577,18 @@ test("key mode: every key object the runner makes is disposed when its execution
   const released: unknown[] = [];
   const api = createApi(fake.backend);
   const Original = api.Key;
-  const tracking = Object.assign(Object.create(api) as typeof api, {
-    Key: class extends Original {
-      static override async fromJwk(jwk: string): Promise<Key> {
-        const key = await Original.fromJwk(jwk);
-        const dispose = key.dispose.bind(key);
-        Object.defineProperty(key, "dispose", { value: () => { released.push(key); dispose(); } });
-        return key;
-      }
+  // The key object classes can't be subclassed outside the facade (private constructors), so the
+  // tracking Key inherits from the API's and overrides fromJwk only.
+  const Tracking = Object.create(Original) as typeof Original;
+  Object.defineProperty(Tracking, "fromJwk", {
+    value: async (jwk: string): Promise<Key> => {
+      const key = await Original.fromJwk(jwk);
+      const dispose = key.dispose.bind(key);
+      Object.defineProperty(key, "dispose", { value: () => { released.push(key); dispose(); } });
+      return key;
     },
   });
+  const tracking = Object.assign(Object.create(api) as typeof api, { Key: Tracking });
   await runVectors(tracking, [fixture("jwt/validate-nested.json")], { schema: SCHEMA });
   assert.equal(released.length, 2, "the decrypt key and the verify key");
 });

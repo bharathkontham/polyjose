@@ -230,6 +230,97 @@ test("jwtDecryptNested(WithJwks): a JWK beside a key object is a temporary key, 
   assert.equal(sets[1]?.released, 0);
 });
 
+test("a mixed nested call survives a dispose() while it is pending, in all four shapes (ADR 0076 §3)", async () => {
+  // The backend's constructors resolve a tick later, as napi's do, and each twin refuses a
+  // released handle, as the native take() does: so only a handle shared at the call survives.
+  const live = (h: FakeKeyHandle | FakeKeySetHandle): void => {
+    if (h.released > 0) throw Object.assign(new Error("invalid key: key was released"), { code: "InvalidKey" });
+  };
+  const keys: FakeKeyHandle[] = [];
+  const sets: FakeKeySetHandle[] = [];
+  const { api } = setup({
+    keyFromJwk: (async () => {
+      await Promise.resolve();
+      const h = new FakeKeyHandle({ kty: "oct", isPrivate: true, publicJwk: "{}" });
+      keys.push(h);
+      return h;
+    }) as Handler,
+    keySetFromJwks: (async () => {
+      await Promise.resolve();
+      const h = new FakeKeySetHandle();
+      sets.push(h);
+      return h;
+    }) as Handler,
+    jwtDecryptNestedWithKey: ((_t: string, dk: FakeKeyHandle, _d: unknown, k: FakeKeyHandle) => {
+      live(dk);
+      live(k);
+      return NESTED;
+    }) as Handler,
+    jwtDecryptNestedWithKeySet: ((_t: string, dk: FakeKeyHandle, _d: unknown, s: FakeKeySetHandle) => {
+      live(dk);
+      live(s);
+      return NESTED;
+    }) as Handler,
+  });
+  const shapes: [string, (key: Key, set: KeySet) => Promise<unknown>, (key: Key, set: KeySet) => FakeKeyHandle | FakeKeySetHandle][] = [
+    ["decrypt key object, verify JWK", (k) => api.jwtDecryptNested("t", k, DECRYPT, PUBLIC, JWT_VERIFY), () => keys[0]!],
+    ["decrypt JWK, verify key object", (k) => api.jwtDecryptNested("t", JWK, DECRYPT, k, JWT_VERIFY), () => keys[0]!],
+    ["decrypt key object, JWK Set", (k) => api.jwtDecryptNestedWithJwks("t", k, DECRYPT, JWKS, JWT_VERIFY), () => keys[0]!],
+    ["decrypt JWK, KeySet", (_k, s) => api.jwtDecryptNestedWithJwks("t", JWK, DECRYPT, s, JWT_VERIFY), () => sets[0]!],
+  ];
+  for (const [name, call, original] of shapes) {
+    keys.length = 0;
+    sets.length = 0;
+    const key = await api.Key.fromJwk(JWK);
+    const set = await api.KeySet.fromJwks(JWKS);
+    const pending = call(key, set);
+    key.dispose();
+    set.dispose();
+    assert.deepEqual(await pending, { inner: { claims: {}, header: {}, alg: "HS256" }, outerHeader: {}, recipientIndex: 0 }, name);
+    const handle = original(key, set);
+    assert.equal(handle.shares.length, 1, `${name}: one share, taken at the call`);
+    assert.equal(handle.shares[0]?.released, 1, `${name}: the share is released once the call settles`);
+    for (const temporary of [...keys.slice(1), ...sets.slice(1)]) assert.equal(temporary.released, 1, `${name}: the temporary is released`);
+  }
+  // A key object released before the call is InvalidKey, never sent.
+  const gone = await api.Key.fromJwk(JWK);
+  gone.dispose();
+  await rejectsWith(api.jwtDecryptNested("t", gone, DECRYPT, PUBLIC, JWT_VERIFY), "InvalidKey");
+  await rejectsWith(api.jwtDecryptNested("t", JWK, DECRYPT, gone, JWT_VERIFY), "InvalidKey");
+});
+
+test("a mixed nested call has the core check the decrypt options before it imports the verify JWK (the text path's order)", async () => {
+  const { api, fake } = setup({
+    keyFromJwk: ((text: string) => {
+      if (text.includes("bogus")) throw Object.assign(new Error("invalid key"), { code: "InvalidKey" });
+      return new FakeKeyHandle({ kty: "oct", isPrivate: true, publicJwk: "{}" });
+    }) as Handler,
+    keySetFromJwks: ((text: string) => {
+      if (text.includes("bogus")) throw Object.assign(new Error("invalid key"), { code: "InvalidKey" });
+      return new FakeKeySetHandle();
+    }) as Handler,
+  });
+  const key = await api.Key.fromJwk(JWK);
+  for (const empty of [{ allowedAlgs: [], allowedEnc: ["A128GCM"] }, { allowedAlgs: ["dir"], allowedEnc: [] }]) {
+    await rejectsWith(api.jwtDecryptNested("t", key, empty, '{"kty":"bogus"}', JWT_VERIFY), "AlgorithmNotAllowed");
+    await rejectsWith(api.jwtDecryptNestedWithJwks("t", key, empty, '{"keys":"bogus"}', JWT_VERIFY), "AlgorithmNotAllowed");
+  }
+  assert.equal(fake.of("keyFromJwk").length, 1, "the bogus verify JWK is never imported");
+  assert.equal(fake.of("keySetFromJwks").length, 0);
+  assert.deepEqual(fake.of("checkJweDecryptOptions")[0]?.args, [{ allowedAlgs: [], allowedEnc: ["A128GCM"] }]);
+  // With a decrypt JWK, the text path imports it first: no check is needed before the twin.
+  await rejectsWith(api.jwtDecryptNested("t", '{"kty":"bogus"}', { allowedAlgs: [], allowedEnc: [] }, key, JWT_VERIFY), "InvalidKey");
+  assert.equal(fake.of("checkJweDecryptOptions").length, 4);
+});
+
+test("the key object constructors are private: calling one is a TypeError", () => {
+  const { api } = setup();
+  for (const C of [Key, KeySet, api.Key, api.KeySet]) {
+    assert.throws(() => new (C as unknown as new (...a: unknown[]) => unknown)(), TypeError);
+    assert.throws(() => new (C as unknown as new (...a: unknown[]) => unknown)(Symbol("polyjose key object"), {}, {}), TypeError);
+  }
+});
+
 test("jweEncryptCompact: one recipient holding a key object goes to jweEncryptCompactWithKey with its alg and every other member", async () => {
   const { api, fake, keys } = setup();
   const key = await api.Key.fromJwk(JWK);
@@ -249,23 +340,39 @@ test("jweEncryptCompact: one recipient holding a key object goes to jweEncryptCo
   assert.equal(fake.of("jweEncryptCompact").length, 0);
 });
 
-test("a key object anywhere else in an encryption is not JSON: a TypeError before the backend", async () => {
+/** A TypeError whose message names the argument and lists where key objects go. */
+function notHere(at: string, kind: "Key" | "KeySet"): (e: unknown) => boolean {
+  return (e) => {
+    assert.ok(e instanceof TypeError, `a TypeError, got ${String(e)}`);
+    assert.ok(e.message.startsWith(`polyjose: ${at} does not take a ${kind} `), e.message);
+    assert.match(e.message, /a Key goes in the key of jwsSignCompact, .*the key of the only recipient of jweEncryptCompact; a KeySet goes in the jwks of jwtVerifyWithJwks and jwtDecryptNestedWithJwks$/);
+    return true;
+  };
+}
+
+test("a key object anywhere else is a TypeError before the backend that says where key objects go", async () => {
   const { api, fake } = setup();
   const key = await api.Key.fromJwk(JWK);
+  const set = await api.KeySet.fromJwks(JWKS);
   const two = { enc: "A128GCM", recipients: [{ alg: "dir", key }, { alg: "dir", key: JWK }] } as never;
   await assert.rejects(api.jweEncryptCompact(new Uint8Array(1), two), TypeError);
-  await assert.rejects(api.jweEncryptJson(new Uint8Array(1), { enc: "A128GCM", recipients: [{ alg: "dir", key }] } as never, "general"), TypeError);
+  await assert.rejects(
+    api.jweEncryptJson(new Uint8Array(1), { enc: "A128GCM", recipients: [{ alg: "dir", key }] } as never, "general"),
+    notHere("jweEncryptJson: options.recipients[0].key", "Key"),
+  );
   await assert.rejects(api.jwtEncryptNested("a.b.c", { enc: "A128GCM", recipients: [{ alg: "dir", key }] } as never), TypeError);
-  await assert.rejects(api.jwsSignFlattened(new Uint8Array(1), { key } as never), TypeError);
-  assert.equal(fake.calls.filter((c) => c.op !== "keyFromJwk").length, 0);
+  await assert.rejects(api.jwsSignFlattened(new Uint8Array(1), { key } as never), notHere("jwsSignFlattened: signer.key", "Key"));
+  await assert.rejects(api.jwkToPublic(key as never), notHere("jwkToPublic: jwk", "Key"));
+  await assert.rejects(api.jwksSelect(set as never, {}), notHere("jwksSelect: jwks", "KeySet"));
+  assert.equal(fake.calls.filter((c) => c.op !== "keyFromJwk" && c.op !== "keySetFromJwks").length, 0);
 });
 
-test("a KeySet where a key belongs, or a Key where a set belongs, is a TypeError", async () => {
+test("a KeySet where a key belongs, or a Key where a set belongs, is a TypeError that says where each goes", async () => {
   const { api } = setup();
   const key = await api.Key.fromJwk(JWK);
   const set = await api.KeySet.fromJwks(JWKS);
-  await assert.rejects(api.jwtVerify("a.b.c", set as never, JWT_VERIFY), TypeError);
-  await assert.rejects(api.jwtVerifyWithJwks("a.b.c", key as never, JWT_VERIFY), TypeError);
+  await assert.rejects(api.jwtVerify("a.b.c", set as never, JWT_VERIFY), notHere("jwtVerify: key", "KeySet"));
+  await assert.rejects(api.jwtVerifyWithJwks("a.b.c", key as never, JWT_VERIFY), notHere("jwtVerifyWithJwks: jwks", "Key"));
 });
 
 test("a key object of another API is InvalidKey, never sent to this backend (ADR 0076 §3)", async () => {

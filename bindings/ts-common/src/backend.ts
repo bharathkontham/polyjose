@@ -166,7 +166,8 @@ export interface BackendJweEncryptWithKeyOptions {
  * A key object's handle (ADR 0075 §1, ADR 0076 §1): the backend's `KeyHandle` class. Every member
  * is synchronous and returns public data only (ADR 0076 §5). `release()` drops the handle's
  * reference and is idempotent (ADR 0076 §3); afterwards every other member, and every `…WithKey`
- * operation given the handle, fails with `InvalidKey`.
+ * operation given the handle, fails with `InvalidKey`. `share()` returns a second handle on the
+ * same key with its own reference, which only its own `release()` drops.
  */
 export interface BackendKey {
   alg(): string | null | undefined;
@@ -178,11 +179,13 @@ export interface BackendKey {
   publicJwk(): string;
   /** `hash` is `undefined` when the caller gave none: the core default, SHA-256 (ADR 0054 §9). */
   thumbprint(hash: string | undefined): string;
+  share(): BackendKey;
   release(): void;
 }
 
 /** A key set object's handle (ADR 0075 §1): the backend's `KeySetHandle` class. */
 export interface BackendKeySet {
+  share(): BackendKeySet;
   release(): void;
 }
 
@@ -250,6 +253,8 @@ export interface Backend {
   /** `alg` is `undefined` when the caller gave none: the key is bound to its family (ADR 0075 §3). */
   keyFromJwk(jwk: string, alg: string | undefined): MaybePromise<BackendKey>;
   keySetFromJwks(jwks: string): MaybePromise<BackendKeySet>;
+  /** The decrypt options check of every decrypt (`AlgorithmNotAllowed` for an empty allow-list), alone. */
+  checkJweDecryptOptions(options: BackendJweDecryptOptions): MaybePromise<unknown>;
   jwsSignCompactWithKey(payload: Uint8Array, key: BackendKey, options: BackendJwsSignOptions): MaybePromise<string>;
   jwsVerifyCompactWithKey(token: string, key: BackendKey, options: BackendJwsVerifyOptions): MaybePromise<BackendJwsVerified>;
   jwsVerifyJsonWithKey(jws: string, key: BackendKey, options: BackendJwsVerifyOptions): MaybePromise<BackendJwsVerified>;
