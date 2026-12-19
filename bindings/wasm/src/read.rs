@@ -29,8 +29,8 @@
 
 use js_sys::{Array, Reflect, Uint8Array};
 use polyjose_surface::records::{
-    JweDecryptOptions, JweEncryptOptions, JweRecipient, JwkSelector, JwsSignOptions, JwsSigner,
-    JwsVerifyOptions, JwtSignOptions, JwtVerifyOptions,
+    JweDecryptOptions, JweEncryptOptions, JweEncryptWithKeyOptions, JweRecipient, JwkSelector,
+    JwsSignOptions, JwsSigner, JwsVerifyOptions, JwtSignOptions, JwtVerifyOptions,
 };
 use polyjose_surface::{SecretBytes, SecretString};
 use wasm_bindgen::{JsCast, JsValue};
@@ -228,6 +228,25 @@ pub(crate) fn jwe_recipient(value: &JsValue) -> Read<JweRecipient> {
     Ok(JweRecipient {
         alg: r.string("alg")?,
         key: r.secret_string("key")?,
+        header: r.opt_string("header")?,
+        apu: r.opt_bytes("apu")?,
+        apv: r.opt_bytes("apv")?,
+        p2c: r.opt_u32("p2c")?,
+        p2s_len: r.opt_u32("p2sLen")?,
+    })
+}
+
+/// `{ enc, protectedHeader?, sharedUnprotectedHeader?, aad?, compress?, header?, apu?, apv?, p2c?,
+/// p2sLen? }`: the options of `jweEncryptCompactWithKey` (ADR 0075 §2; RFC 7516 §5.1, §7.1,
+/// RFC 7518 §4). The `aad` is secret (ADR 0050 §4); the record holds no key.
+pub(crate) fn jwe_encrypt_with_key_options(value: &JsValue) -> Read<JweEncryptWithKeyOptions> {
+    let r = Record::new(value, "JweEncryptWithKeyOptions")?;
+    Ok(JweEncryptWithKeyOptions {
+        enc: r.string("enc")?,
+        protected_header: r.opt_string("protectedHeader")?,
+        shared_unprotected_header: r.opt_string("sharedUnprotectedHeader")?,
+        aad: r.opt_secret_bytes("aad")?,
+        compress: r.flag("compress")?,
         header: r.opt_string("header")?,
         apu: r.opt_bytes("apu")?,
         apv: r.opt_bytes("apv")?,

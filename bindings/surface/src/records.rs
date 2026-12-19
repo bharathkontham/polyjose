@@ -334,6 +334,81 @@ impl fmt::Debug for JweRecipient {
     }
 }
 
+/// Options of [`jwe_encrypt_compact_with_key`](crate::jwe::jwe_encrypt_compact_with_key)
+/// (ADR 0075 §2; RFC 7516 §5.1, §7.1): [`JweEncryptOptions`] for exactly one recipient, whose key
+/// and `alg` are arguments of the operation, with that recipient's other members ([`JweRecipient`]
+/// `header`, `apu`, `apv`, `p2c`, `p2s_len`) beside the encryption's own.
+///
+/// Each member reaches the core as on the JWK-text path. The compact form takes no `aad` and no
+/// unprotected header (RFC 7516 §7.1): the core rejects `aad`, `shared_unprotected_header` and
+/// `header` with `InvalidFormat`, as [`jwe_encrypt_compact`](crate::jwe::jwe_encrypt_compact)
+/// does.
+pub struct JweEncryptWithKeyOptions {
+    /// The content encryption algorithm, as registered (RFC 7516 §4.1.2, RFC 7518 §5.1).
+    pub enc: String,
+    /// The JWE Protected Header as JSON text (RFC 7516 §2), extra members only: the core places
+    /// `alg` and `enc` itself.
+    pub protected_header: Option<String>,
+    /// The JWE Shared Unprotected Header as JSON text (RFC 7516 §7.2.1 `unprotected`).
+    pub shared_unprotected_header: Option<String>,
+    /// The JWE AAD (RFC 7516 §7.2.1 `aad`). Treated as secret (ADR 0050 §4, ADR 0030 §7).
+    pub aad: Option<SecretBytes>,
+    /// Compress with `zip: DEF` before encrypting (RFC 7516 §4.1.3). Default `false`. The
+    /// bindings build without the core's `deflate` feature, so `true` fails with
+    /// `UnsupportedAlgorithm` (ADR 0030 §4, ADR 0034 §3).
+    pub compress: bool,
+    /// The recipient's JWE Per-Recipient Unprotected Header as JSON text (RFC 7516 §7.2.1
+    /// `header`).
+    pub header: Option<String>,
+    /// Agreement PartyUInfo for ECDH-ES (RFC 7518 §4.6.1.2).
+    pub apu: Option<Vec<u8>>,
+    /// Agreement PartyVInfo for ECDH-ES (RFC 7518 §4.6.1.3).
+    pub apv: Option<Vec<u8>>,
+    /// The PBES2 iteration count (RFC 7518 §4.8.1.2). `None`: the core default (ADR 0023).
+    pub p2c: Option<u32>,
+    /// The PBES2 salt input length in octets (RFC 7518 §4.8.1.1). `None`: the core default.
+    pub p2s_len: Option<u32>,
+}
+
+impl JweEncryptWithKeyOptions {
+    /// Options encrypting with `enc`, every other member left to the core.
+    pub fn new(enc: String) -> Self {
+        Self {
+            enc,
+            protected_header: None,
+            shared_unprotected_header: None,
+            aad: None,
+            compress: false,
+            header: None,
+            apu: None,
+            apv: None,
+            p2c: None,
+            p2s_len: None,
+        }
+    }
+}
+
+/// Redacts the AAD, and prints the headers' lengths only (ADR 0030 §7.5).
+impl fmt::Debug for JweEncryptWithKeyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JweEncryptWithKeyOptions")
+            .field("enc", &self.enc)
+            .field("protected_header_len", &json_len(&self.protected_header))
+            .field(
+                "shared_unprotected_header_len",
+                &json_len(&self.shared_unprotected_header),
+            )
+            .field("aad", &self.aad)
+            .field("compress", &self.compress)
+            .field("header_len", &json_len(&self.header))
+            .field("apu_len", &self.apu.as_ref().map(Vec::len))
+            .field("apv_len", &self.apv.as_ref().map(Vec::len))
+            .field("p2c", &self.p2c)
+            .field("p2s_len", &self.p2s_len)
+            .finish()
+    }
+}
+
 /// Options of [`jwe_decrypt_compact`](crate::jwe::jwe_decrypt_compact),
 /// [`jwe_decrypt_json`](crate::jwe::jwe_decrypt_json) and the nested JWT decrypt operations
 /// (ADR 0030 §4, JWE; RFC 7516 §5.2; ADR 0023, ADR 0050).

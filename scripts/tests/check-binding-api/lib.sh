@@ -61,18 +61,21 @@ print("\n".join(codes))
 }
 
 # inventory_count <kind> [<mode>]: the number of <kind> entries (op, record, field, interface,
-# method, enum, case, code) in the base's inventory; with <mode>, only those that exist in that
-# mode's binding: an op, record, interface or enum marked `only <mode>...` without it is left out,
-# with its fields, methods or cases. Leading whitespace is layout and '#' starts a comment line (the
+# method, enum, case, object, member, code) in the base's inventory; with <mode>, only those that
+# exist in that mode's binding: an op, record, interface, enum or object marked `only <mode>...`
+# without it is left out, with its fields, methods, cases or members, and so is a member with its
+# own marker without it. Leading whitespace is layout and '#' starts a comment line (the
 # inventory's format).
 inventory_count() {
   awk -v kind="$1" -v mode="${2:-}" '
-    $1 ~ /^#/ { next }
-    $1 == "op" || $1 == "record" || $1 == "interface" || $1 == "enum" {
-      keep = 1
-      for (i = 3; i <= NF; i++) if ($i == "only") { keep = (mode == ""); for (j = i + 1; j <= NF; j++) if ($j == mode) keep = 1 }
+    function marked(    i, j, k) {
+      k = 1
+      for (i = 3; i <= NF; i++) if ($i == "only") { k = (mode == ""); for (j = i + 1; j <= NF; j++) if ($j == mode) k = 1 }
+      return k
     }
-    $1 == kind && keep { n++ }
+    $1 ~ /^#/ { next }
+    $1 == "op" || $1 == "record" || $1 == "interface" || $1 == "enum" || $1 == "object" { keep = marked() }
+    $1 == kind && keep && ($1 != "member" || marked()) { n++ }
     END { print n + 0 }
   ' "$base/bindings/api-inventory.txt" || lib_die "could not count the inventory's $1 entries"
 }

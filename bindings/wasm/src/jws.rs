@@ -14,6 +14,7 @@ use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::error::polyjose_error;
+use crate::key_object::JsKey;
 use crate::{read, write};
 
 /// Signs `payload` with `key` into a JWS Compact Serialization (RFC 7515 §3.1, §5.1, §7.1).
@@ -89,5 +90,53 @@ pub fn jws_verify_json(jws: String, key: String, options: &JsValue) -> Result<Ob
     let key = Zeroizing::new(key);
     let options = read::jws_verify_options(options)?;
     let verified = jws::jws_verify_json(&jws, &key, &options).map_err(polyjose_error)?;
+    write::jws_verified(verified)
+}
+
+/// Signs `payload` with the key object `key` into a JWS Compact Serialization (RFC 7515 §5.1,
+/// §7.1; ADR 0075 §2): `jwsSignCompact` with the key parsed once.
+#[wasm_bindgen(js_name = jwsSignCompactWithKey)]
+pub fn jws_sign_compact_with_key(
+    payload: Vec<u8>,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<JsString, JsValue> {
+    let payload = Zeroizing::new(payload);
+    let key = key.take()?;
+    let options = read::jws_sign_options(options)?;
+    let jws = Zeroizing::new(
+        jws::jws_sign_compact_with_key(&payload, &key, &options).map_err(polyjose_error)?,
+    );
+    Ok(JsString::from(jws.as_str()))
+}
+
+/// Verifies a JWS Compact Serialization with the key object `key`, accepting only
+/// `options.allowedAlgs` (RFC 7515 §5.2, RFC 8725 §3.1; ADR 0075 §2, §3).
+#[wasm_bindgen(js_name = jwsVerifyCompactWithKey)]
+pub fn jws_verify_compact_with_key(
+    token: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let key = key.take()?;
+    let options = read::jws_verify_options(options)?;
+    let verified =
+        jws::jws_verify_compact_with_key(&token, &key, &options).map_err(polyjose_error)?;
+    write::jws_verified(verified)
+}
+
+/// Verifies a flattened or general JWS JSON Serialization with the key object `key`
+/// (RFC 7515 §5.2, §7.2; ADR 0075 §2).
+#[wasm_bindgen(js_name = jwsVerifyJsonWithKey)]
+pub fn jws_verify_json_with_key(
+    jws: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let jws = Zeroizing::new(jws);
+    let key = key.take()?;
+    let options = read::jws_verify_options(options)?;
+    let verified = jws::jws_verify_json_with_key(&jws, &key, &options).map_err(polyjose_error)?;
     write::jws_verified(verified)
 }

@@ -22,17 +22,16 @@
 //!   the `ExpandedSigningKey` (FIPS 204 Algorithm 6), checks its public key
 //!   against `pub` and keeps it; `sign` uses it and never expands the seed
 //!   again.
-//! - **Public keys are decoded per verify** (ADR 0078 §6, option B2):
-//!   pkDecode (FIPS 204 Algorithm 23) runs on `pub` for every
-//!   verification, so a JWK Set of public AKP keys holds only their bytes.
-
-use ml_dsa::{
-    EncodedVerifyingKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signature, VerifyingKey,
-};
+//! - **A reused key decodes `pub` once** (ADR 0081, amending ADR 0078 §6):
+//!   a key imported on its own runs pkDecode (FIPS 204 Algorithm 23) at its
+//!   first verification and keeps the decoded key (`AkpKey::verify`). A
+//!   JWK Set member decodes `pub` for every verification, so a JWK Set of
+//!   public AKP keys holds only their bytes (ADR 0081 §4, ADR 0078 option
+//!   B2).
 
 use crate::error::{Error, Result};
 use crate::jwa::SigningAlg;
-use crate::jwk::{AkpAlg, AkpKey, Jwk, KeyMaterial};
+use crate::jwk::{AkpKey, Jwk, KeyMaterial};
 use crate::rng::CryptoRngAdapter;
 
 /// Signs `signing_input` with ML-DSA (FIPS 204 Algorithm 2, hedged; RFC 9964
@@ -75,8 +74,9 @@ pub(crate) fn sign_with_rng(
 /// Algorithm 3 with the empty context, RFC 9964 §5).
 ///
 /// Key binding has checked that `key` is the `AKP` key of `alg`. The key is
-/// decoded before the signature, so a bad key wins over a bad signature
-/// (ADR 0026 §2 steps 8 and 9).
+/// decoded, or its decoded key kept from an earlier verification is used
+/// (ADR 0081 §1), before the signature, so a bad key wins over a bad
+/// signature (ADR 0026 §2 steps 8 and 9; [`AkpKey::verify`]).
 ///
 /// # Errors
 ///
@@ -95,34 +95,7 @@ pub(crate) fn verify(
     signing_input: &[u8],
     signature: &[u8],
 ) -> Result<()> {
-    let akp = akp_key(alg, key)?;
-    match akp.akp_alg() {
-        AkpAlg::MlDsa44 => verify_with::<MlDsa44>(akp.public_key(), signing_input, signature),
-        AkpAlg::MlDsa65 => verify_with::<MlDsa65>(akp.public_key(), signing_input, signature),
-        AkpAlg::MlDsa87 => verify_with::<MlDsa87>(akp.public_key(), signing_input, signature),
-    }
-}
-
-/// [`verify`] on the encoded public key `public` of parameter set `P`.
-///
-/// In order: pkDecode of the key (FIPS 204 Algorithm 23; every string of
-/// the right length decodes, so only the length can fail), sigDecode of the
-/// signature (Algorithm 27), then ML-DSA.Verify with the empty context
-/// (Algorithm 3, RFC 9964 §5).
-fn verify_with<P: MlDsaParams>(
-    public: &[u8],
-    signing_input: &[u8],
-    signature: &[u8],
-) -> Result<()> {
-    let encoded = EncodedVerifyingKey::<P>::try_from(public)
-        .map_err(|_| Error::InvalidKey("pub has the wrong length for alg"))?;
-    let public = VerifyingKey::<P>::decode(&encoded);
-    let signature = Signature::<P>::try_from(signature).map_err(|_| Error::InvalidSignature)?;
-    if public.verify_with_context(signing_input, &[], &signature) {
-        Ok(())
-    } else {
-        Err(Error::InvalidSignature)
-    }
+    akp_key(alg, key)?.verify(signing_input, signature)
 }
 
 /// The `AKP` key in `key`, if it is the key of `alg`.
@@ -140,8 +113,9 @@ fn akp_key<'k>(alg: &SigningAlg, key: &'k Jwk) -> Result<&'k AkpKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jwk::AkpAlg;
     use crate::rng::insecure_test_vectors::FixedRng;
-    use crate::test_counters::ml_dsa_expansions;
+    use crate::test_counters::{ml_dsa_expansions, ml_dsa_public_decodes as decodes};
 
     const ALL: [(SigningAlg, AkpAlg, usize); 3] = [
         (SigningAlg::MlDsa44, AkpAlg::MlDsa44, 2420),
@@ -260,6 +234,163 @@ mod tests {
             assert_eq!(signs, 0, "{alg}: sign and clone never expand");
             assert_eq!(verify(&alg, &key, b"one", &sigs.0), Ok(()));
             assert_eq!(verify(&alg, &key, b"two", &sigs.1), Ok(()));
+        }
+    }
+
+    /// The AKP key inside `key`.
+    fn akp(key: &Jwk) -> &AkpKey {
+        match key.material() {
+            KeyMaterial::Akp(akp) => akp,
+            _ => panic!("not an AKP key"),
+        }
+    }
+
+    #[test]
+    fn a_reused_key_decodes_pub_once() {
+        // ADR 0081 §1: a key imported on its own (`Jwk::from_json`,
+        // `Jwk::from_object`) decodes `pub` at its first verification only.
+        for (alg, akp_alg, _) in ALL {
+            let private = private_key(akp_alg, &[11; 32]);
+            let sig = sign(&alg, &private, b"input").unwrap();
+            let public_json = private.to_public().unwrap().to_json();
+            let public = Jwk::from_json(public_json.as_bytes()).unwrap();
+            let object = crate::json::parse(public_json.as_bytes())
+                .unwrap()
+                .into_object()
+                .unwrap();
+            let from_object = Jwk::from_object(&object).unwrap();
+            for key in [&private, &public, &from_object] {
+                let (results, n) = decodes::count(|| {
+                    [
+                        verify(&alg, key, b"input", &sig),
+                        verify(&alg, key, b"input", &sig),
+                        verify(&alg, key, b"inpuT", &sig),
+                    ]
+                });
+                assert_eq!(n, 1, "{alg}: 1 decode for 3 verifications");
+                assert_eq!(
+                    results,
+                    [Ok(()), Ok(()), Err(Error::InvalidSignature)],
+                    "{alg}"
+                );
+                // A malformed signature with the kept key: still
+                // InvalidSignature, and no decode.
+                let (result, n) = decodes::count(|| verify(&alg, key, b"input", &[0u8; 3]));
+                assert_eq!((result, n), (Err(Error::InvalidSignature), 0), "{alg}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_signature_first_still_fills_the_slot_once() {
+        // ADR 0081 §1: the key is decoded before the signature (ADR 0026
+        // §2 steps 8 and 9), so a first verification with a malformed
+        // signature decodes and keeps the key, and the codes are unchanged.
+        for (alg, akp_alg, len) in ALL {
+            let private = private_key(akp_alg, &[12; 32]);
+            let sig = sign(&alg, &private, b"input").unwrap();
+            let key = private.to_public().unwrap();
+            let (results, n) = decodes::count(|| {
+                [
+                    verify(&alg, &key, b"input", &vec![0xff; len]),
+                    verify(&alg, &key, b"input", &sig),
+                ]
+            });
+            assert_eq!(n, 1, "{alg}");
+            assert_eq!(results, [Err(Error::InvalidSignature), Ok(())], "{alg}");
+        }
+    }
+
+    #[test]
+    fn concurrent_first_verifications_decode_once() {
+        // ADR 0081 §2: eight threads verifying with one shared key at once
+        // decode `pub` once between them (the per-key lock). The
+        // counter is per thread, so the per-thread counts are summed.
+        const THREADS: usize = 8;
+        for (alg, akp_alg, _) in ALL {
+            let private = private_key(akp_alg, &[13; 32]);
+            let sig = sign(&alg, &private, b"input").unwrap();
+            let key = private.to_public().unwrap();
+            let barrier = std::sync::Barrier::new(THREADS);
+            let total: u64 = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            let (result, n) = decodes::count(|| verify(&alg, &key, b"input", &sig));
+                            assert_eq!(result, Ok(()));
+                            n
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(total, 1, "{alg}: one decode for {THREADS} threads");
+        }
+    }
+
+    #[test]
+    fn a_clone_and_the_public_part_decode_at_their_own_first_verification() {
+        // ADR 0081 §5: `Clone` of `Jwk`, `KeyMaterial` and `AkpKey`, and
+        // `to_public()`, start with an empty slot, even after the source
+        // has verified.
+        for (alg, akp_alg, _) in ALL {
+            let private = private_key(akp_alg, &[14; 32]);
+            let sig = sign(&alg, &private, b"input").unwrap();
+            assert_eq!(verify(&alg, &private, b"input", &sig), Ok(()));
+            let public = private.to_public().unwrap();
+            assert_eq!(verify(&alg, &public, b"input", &sig), Ok(()));
+            for (name, copy) in [
+                ("Jwk clone", private.clone()),
+                ("public Jwk clone", public.clone()),
+                ("to_public", private.to_public().unwrap()),
+                ("to_public of a public key", public.to_public().unwrap()),
+            ] {
+                let (results, n) = decodes::count(|| {
+                    [
+                        verify(&alg, &copy, b"input", &sig),
+                        verify(&alg, &copy, b"input", &sig),
+                    ]
+                });
+                assert_eq!(results, [Ok(()), Ok(())], "{alg} {name}");
+                assert_eq!(n, 1, "{alg} {name}: one decode of its own");
+            }
+            let akp_copy = akp(&private).clone();
+            let material = private.material().clone();
+            let KeyMaterial::Akp(material_copy) = &material else {
+                panic!("not an AKP key")
+            };
+            for (name, copy) in [
+                ("AkpKey clone", &akp_copy),
+                ("KeyMaterial clone", material_copy),
+            ] {
+                let (results, n) =
+                    decodes::count(|| [copy.verify(b"input", &sig), copy.verify(b"input", &sig)]);
+                assert_eq!(results, [Ok(()), Ok(())], "{alg} {name}");
+                assert_eq!(n, 1, "{alg} {name}: one decode of its own");
+            }
+            // The source still uses its own kept key.
+            assert_eq!(
+                decodes::count(|| verify(&alg, &private, b"input", &sig)).1,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn debug_does_not_change_when_a_key_verifies() {
+        // ADR 0081 §5: neither the decoded key nor whether it is kept is
+        // printed.
+        for (alg, akp_alg, _) in ALL {
+            let private = private_key(akp_alg, &[15; 32]);
+            let sig = sign(&alg, &private, b"input").unwrap();
+            let public = private.to_public().unwrap();
+            for key in [&private, &public] {
+                let before = (format!("{key:?}"), format!("{:?}", akp(key)));
+                assert_eq!(verify(&alg, key, b"input", &sig), Ok(()));
+                let after = (format!("{key:?}"), format!("{:?}", akp(key)));
+                assert_eq!(before, after, "{alg}");
+            }
         }
     }
 

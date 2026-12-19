@@ -2,6 +2,7 @@ package dev.polyjose.sample
 
 import dev.polyjose.JwsSignOptions
 import dev.polyjose.JwsVerifyOptions
+import dev.polyjose.Key
 import dev.polyjose.PlatformKey
 import dev.polyjose.PlatformKeyException
 import dev.polyjose.PolyjoseException
@@ -10,15 +11,19 @@ import dev.polyjose.jwkGenerateEc
 import dev.polyjose.jwkParse
 import dev.polyjose.jwkToPublic
 import dev.polyjose.jwsSignCompact
+import dev.polyjose.jwsSignCompactWithKey
 import dev.polyjose.jwsSignCompactWithPlatformKey
 import dev.polyjose.jwsVerifyCompact
+import dev.polyjose.jwsVerifyCompactWithKey
 import dev.polyjose.version
+import java.lang.ref.WeakReference
 import java.math.BigInteger
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * What the sample app does with polyjose. proguard-rules.pro keeps this object as an app's
@@ -78,6 +83,80 @@ object R8Probe {
         } catch (e: PolyjoseException) {
             e.code()
         }
+
+    /**
+     * A key object (ADR 0075, ADR 0076, ADR 0080) through the hand-written `Key` and `…WithKey`
+     * functions that R8 optimizes: `Key.fromJwk` of a fresh P-256 key, an ES256 compact sign and a
+     * verify with a public key object (RFC 7515 §7.1, RFC 8725 §3.1), `close()`, then the code of a
+     * sign with the closed key (ADR 0076 §3: `InvalidKey`). Returns the verified payload and that code.
+     */
+    fun keyObjectRoundTrip(payload: ByteArray): Pair<ByteArray, String?> {
+        val jwk = jwkGenerateEc("P-256")
+        val key = Key.fromJwk(jwk, "ES256")
+        val options = JwsSignOptions(protectedHeader = """{"alg":"ES256"}""")
+        val token = jwsSignCompactWithKey(payload, key, options)
+        val verified = Key.fromJwk(key.publicJwk()).use { jwsVerifyCompactWithKey(token, it, JwsVerifyOptions(allowedAlgs = listOf("ES256"))) }
+        key.close()
+        key.close()
+        val code = try {
+            jwsSignCompactWithKey(payload, key, options)
+            null
+        } catch (e: PolyjoseException) {
+            e.code()
+        }
+        return verified.payload to code
+    }
+
+    /**
+     * Keys passed only as temporaries to a `…WithKey` call (ADR 0080 §2, §5) while another thread
+     * keeps calling `System.gc()`: each verification must succeed, and every key must then be
+     * collected. Returns how many of [count] verified and how many of their keys are still
+     * reachable after collection. The keys are made on a worker thread that has ended before the
+     * collection. After the [count] tracked keys the worker makes 50 more that are not tracked: in
+     * this non-debuggable build ART was seen to keep one of the last few objects of a finished
+     * thread reachable for a while (one of the last ~15 keys, a different one each run), so the
+     * tail keeps that out of what is measured; the log line names any tracked key left. The debuggable instrumented
+     * suite and the JVM track every key, the last ones included.
+     */
+    fun temporaryKeys(count: Int): Pair<Int, Int> {
+        val jwk = jwkGenerateEc("P-256")
+        val public = jwkToPublic(jwk)
+        val token = jwsSignCompact("temporary".toByteArray(), jwk, JwsSignOptions(protectedHeader = """{"alg":"ES256"}"""))
+        val options = JwsVerifyOptions(allowedAlgs = listOf("ES256"))
+        val refs = ArrayList<WeakReference<Key>>(count)
+        val stop = AtomicBoolean(false)
+        val pressure = Thread {
+            while (!stop.get()) {
+                System.gc()
+                Thread.sleep(1)
+            }
+        }.apply { start() }
+        var verified = 0
+        try {
+            Thread {
+                repeat(count) {
+                    val result = jwsVerifyCompactWithKey(token, Key.fromJwk(public).also { refs += WeakReference(it) }, options)
+                    if (result.payload.contentEquals("temporary".toByteArray())) verified++
+                }
+                repeat(50) { jwsVerifyCompactWithKey(token, Key.fromJwk(public), options) } // untracked tail
+            }.apply {
+                start()
+                join()
+            }
+        } finally {
+            stop.set(true)
+            pressure.join()
+        }
+        var rounds = 0
+        while (refs.any { it.get() != null } && rounds < 500) {
+            System.gc()
+            System.runFinalization()
+            Thread.sleep(20)
+            rounds++
+        }
+        android.util.Log.i("polyjose-t04", "R8 sample: temporary keys still reachable after collection: " + refs.withIndex().filter { it.value.get() != null }.map { it.index })
+        return verified to refs.count { it.get() != null }
+    }
 
     /** A P-256 `PlatformKey` over a `java.security` key pair: DER ECDSA signatures (RFC 3279 §2.2.3). */
     private class SoftwareKey(private val pair: KeyPair) : PlatformKey {

@@ -14,6 +14,7 @@ use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::error::polyjose_error;
+use crate::key_object::JsKey;
 use crate::{read, write};
 
 /// Encrypts `plaintext` into a JWE Compact Serialization (RFC 7516 §3.1, §5.1, §7.1). `options`
@@ -64,4 +65,63 @@ pub fn jwe_decrypt_json(jwe: String, key: String, options: &JsValue) -> Result<O
     let options = read::jwe_decrypt_options(options)?;
     let decrypted = jwe::jwe_decrypt_json(&jwe, &key, &options).map_err(polyjose_error)?;
     write::jwe_decrypted(decrypted)
+}
+
+/// Encrypts `plaintext` to the key object `key` with the key management algorithm `alg` into a
+/// JWE Compact Serialization (RFC 7516 §5.1, §7.1; ADR 0075 §2). `options` is
+/// `{ enc, protectedHeader?, sharedUnprotectedHeader?, aad?, compress?, header?, apu?, apv?, p2c?,
+/// p2sLen? }`; compact has no `aad` (RFC 7516 §7.1).
+#[wasm_bindgen(js_name = jweEncryptCompactWithKey)]
+pub fn jwe_encrypt_compact_with_key(
+    plaintext: Vec<u8>,
+    key: &JsKey,
+    alg: &str,
+    options: &JsValue,
+) -> Result<String, JsValue> {
+    let plaintext = Zeroizing::new(plaintext);
+    let key = key.take()?;
+    let options = read::jwe_encrypt_with_key_options(options)?;
+    jwe::jwe_encrypt_compact_with_key(&plaintext, &key, alg, &options).map_err(polyjose_error)
+}
+
+/// Decrypts a JWE Compact Serialization with the key object `key`, accepting only
+/// `options.allowedAlgs` and `options.allowedEnc` (RFC 7516 §5.2, RFC 8725 §3.1; ADR 0075 §2).
+#[wasm_bindgen(js_name = jweDecryptCompactWithKey)]
+pub fn jwe_decrypt_compact_with_key(
+    token: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let key = key.take()?;
+    let options = read::jwe_decrypt_options(options)?;
+    let decrypted =
+        jwe::jwe_decrypt_compact_with_key(&token, &key, &options).map_err(polyjose_error)?;
+    write::jwe_decrypted(decrypted)
+}
+
+/// Decrypts a flattened or general JWE JSON Serialization with the key object `key`
+/// (RFC 7516 §5.2, §7.2; ADR 0075 §2).
+#[wasm_bindgen(js_name = jweDecryptJsonWithKey)]
+pub fn jwe_decrypt_json_with_key(
+    jwe: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let jwe = Zeroizing::new(jwe);
+    let key = key.take()?;
+    let options = read::jwe_decrypt_options(options)?;
+    let decrypted = jwe::jwe_decrypt_json_with_key(&jwe, &key, &options).map_err(polyjose_error)?;
+    write::jwe_decrypted(decrypted)
+}
+
+/// Checks `options` as every decrypt does before it reads its token (the surface's
+/// `check_jwe_decrypt_options`; RFC 8725 §3.1): throws `AlgorithmNotAllowed` for an empty
+/// allow-list. No key, no crypto. The facade calls it before it imports the JWK beside a key
+/// object in a nested decrypt, so the error is the text path's (conformance/README.md,
+/// "Step order").
+#[wasm_bindgen(js_name = checkJweDecryptOptions)]
+pub fn check_jwe_decrypt_options(options: &JsValue) -> Result<(), JsValue> {
+    let options = read::jwe_decrypt_options(options)?;
+    jwe::check_jwe_decrypt_options(&options).map_err(polyjose_error)
 }

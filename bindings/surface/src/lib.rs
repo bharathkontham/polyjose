@@ -26,6 +26,10 @@
 //! - [`jwe`]: `jwe_encrypt_*`, `jwe_decrypt_*` (RFC 7516, RFC 7518);
 //! - [`jwt`]: `jwt_sign`, `jwt_verify*`, `jwt_encrypt_nested`, `jwt_decrypt_nested*`
 //!   (RFC 7519, RFC 8725, RFC 9068);
+//! - [`key_object`]: the reusable [`Key`](key_object::Key) and [`KeySet`](key_object::KeySet),
+//!   built once from a JWK or JWK Set (`key_from_jwk`, `key_set_from_jwks`), that the
+//!   `…_with_key` and `…_with_key_set` operations of [`jws`], [`jwe`] and [`jwt`] take, and the
+//!   [`KeyHandle`](key_object::KeyHandle) the adapters release them through (ADR 0075, ADR 0076);
 //! - [`platform_key`]: the [`PlatformKey`](platform_key::PlatformKey) trait that the six
 //!   `…_with_platform_key` operations of [`jws`], [`jwe`] and [`jwt`] take, for a key the
 //!   platform holds (ADR 0071 §5; on Kotlin and Swift only).
@@ -62,6 +66,7 @@ pub mod jwe;
 pub mod jwk;
 pub mod jws;
 pub mod jwt;
+pub mod key_object;
 pub mod keys;
 pub mod platform_key;
 pub mod records;

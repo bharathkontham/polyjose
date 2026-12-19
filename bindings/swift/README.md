@@ -97,6 +97,34 @@ decrypted.plaintext.resetBytes(in: decrypted.plaintext.indices)  // wipe secret 
 Printing a result redacts its secret fields, but reading a field gives the secret: never log
 `verified.payload`, `decrypted.plaintext` or a key.
 
+## Reuse a key
+
+To use one key for many calls, parse it once with `Key.fromJwk` and pass it to the `…WithKey`
+functions instead of JWK text. A JWK Set is `KeySet.fromJwks`, for `jwtVerifyWithKeySet` and
+`jwtDecryptNestedWithKeySet`.
+
+```swift
+let signingKey = try Key.fromJwk(jwk: privateKey, alg: "ES256")  // `alg` is optional
+let verifyKey = try Key.fromJwk(jwk: publicKey)
+
+let token = try jwtSignWithKey(claims: #"{"sub":"user-123","exp":\#(now + 300)}"#, key: signingKey, options: JwtSignOptions(alg: "ES256"))
+let verified = try jwtVerifyWithKey(token: token, key: verifyKey, options: JwtVerifyOptions(allowedAlgs: ["ES256"]))
+
+signingKey.close()  // wipes the key now; otherwise it is freed when the last reference goes
+```
+
+- Verify and decrypt still need their allow-list: a key object adds no algorithm to it, and `none`
+  is always refused (RFC 8725 §3.1).
+- `close()` wipes the key as soon as no running call uses it. After `close()`, every member and
+  every function given the key throws `PolyjoseError.InvalidKey`. A second `close()` does nothing.
+  Without `close()`, the key is freed on `deinit`, when its last reference goes.
+- A key object is safe to share between threads and tasks.
+- A `KeySet` keeps the expanded signing key of any private ML-DSA member for as long as it lives,
+  so build a long-lived set from public JWKs.
+- Members: `alg()`, `kty()`, `crv()`, `kid()`, `isPrivate()`, `publicJwk()` and
+  `thumbprint(hash:)`. None returns private key material, and printing a key object shows no
+  key member.
+
 ## Platform keys: `AppleKey`
 
 `AppleKey` is a private key held by the Apple platform. polyjose asks it for one private-key step

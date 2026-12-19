@@ -7,13 +7,19 @@
 //! zeroizing buffers. Decryption takes the caller's `allowedAlgs` and `allowedEnc` and nothing
 //! else (RFC 8725 §3.1, ADR 0007).
 
+use std::sync::Arc;
+
 use napi::bindgen_prelude::{AsyncTask, Object, Uint8ArraySlice};
 use napi_derive::napi;
+use polyjose_surface::SurfaceResult;
 use polyjose_surface::jwe as op;
+use polyjose_surface::key_object::Key;
 use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
 
-use crate::records::{JweDecryptOptions, JweEncryptOptions};
+use crate::error::{Code, coded};
+use crate::key_object::{KeyHandle, with};
+use crate::records::{JweDecryptOptions, JweEncryptOptions, JweEncryptWithKeyOptions};
 use crate::task::surface_task;
 
 surface_task! {
@@ -118,6 +124,102 @@ pub fn jwe_decrypt_json(
         key: Zeroizing::new(key),
         options: options.into(),
     })
+}
+
+surface_task! {
+    /// `jweEncryptCompactWithKey`: `jweEncryptCompact` to a key object (ADR 0075 §2).
+    JweEncryptCompactWithKeyTask {
+        plaintext: Zeroizing<Vec<u8>>,
+        key: SurfaceResult<Arc<Key>>,
+        alg: Zeroizing<String>,
+        options: surface::JweEncryptWithKeyOptions,
+    } -> String
+        = |t| with(&t.key, |key| op::jwe_encrypt_compact_with_key(&t.plaintext, key, &t.alg, &t.options))
+}
+
+/// Encrypts `plaintext` to the key object `key` with the key management algorithm `alg` into a
+/// JWE Compact Serialization (RFC 7516 §5.1, §7.1; ADR 0075 §2): `jweEncryptCompact` for one
+/// recipient, with the key parsed once. Resolves to the token.
+#[napi]
+pub fn jwe_encrypt_compact_with_key(
+    plaintext: Uint8ArraySlice<'_>,
+    key: &KeyHandle,
+    alg: String,
+    #[napi(ts_arg_type = "JweEncryptWithKeyOptions")] options: Object<'_>,
+) -> napi::Result<AsyncTask<JweEncryptCompactWithKeyTask>> {
+    // As `jwe_encrypt_compact`: the byte argument is copied and the strings are in their owners
+    // before the record is read.
+    let plaintext = Zeroizing::new(plaintext.to_vec());
+    let alg = Zeroizing::new(alg);
+    let key = key.take();
+    let options = JweEncryptWithKeyOptions::read(&options)?;
+    Ok(AsyncTask::new(JweEncryptCompactWithKeyTask {
+        plaintext,
+        key,
+        alg,
+        options,
+    }))
+}
+
+surface_task! {
+    /// `jweDecryptCompactWithKey`: `jweDecryptCompact` with a key object (ADR 0075 §2).
+    JweDecryptCompactWithKeyTask {
+        token: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JweDecryptOptions,
+    } -> surface::JweDecrypted
+        = |t| with(&t.key, |key| op::jwe_decrypt_compact_with_key(&t.token, key, &t.options))
+}
+
+/// Decrypts the compact JWE `token` with the key object `key` under `options.allowedAlgs` and
+/// `options.allowedEnc` (RFC 7516 §5.2, RFC 8725 §3.1; ADR 0075 §2, §3). Resolves like
+/// [`jwe_decrypt_compact`].
+#[napi]
+pub fn jwe_decrypt_compact_with_key(
+    token: String,
+    key: &KeyHandle,
+    options: JweDecryptOptions,
+) -> AsyncTask<JweDecryptCompactWithKeyTask> {
+    AsyncTask::new(JweDecryptCompactWithKeyTask {
+        token: Zeroizing::new(token),
+        key: key.take(),
+        options: options.into(),
+    })
+}
+
+surface_task! {
+    /// `jweDecryptJsonWithKey`: `jweDecryptJson` with a key object (ADR 0075 §2).
+    JweDecryptJsonWithKeyTask {
+        jwe: Zeroizing<String>,
+        key: SurfaceResult<Arc<Key>>,
+        options: surface::JweDecryptOptions,
+    } -> surface::JweDecrypted
+        = |t| with(&t.key, |key| op::jwe_decrypt_json_with_key(&t.jwe, key, &t.options))
+}
+
+/// Decrypts the JWE JSON Serialization `jwe` with the key object `key` (RFC 7516 §5.2, §7.2,
+/// RFC 8725 §3.1; ADR 0075 §2). Resolves like [`jwe_decrypt_compact`].
+#[napi]
+pub fn jwe_decrypt_json_with_key(
+    jwe: String,
+    key: &KeyHandle,
+    options: JweDecryptOptions,
+) -> AsyncTask<JweDecryptJsonWithKeyTask> {
+    AsyncTask::new(JweDecryptJsonWithKeyTask {
+        jwe: Zeroizing::new(jwe),
+        key: key.take(),
+        options: options.into(),
+    })
+}
+
+/// Checks `options` as every decrypt does before it reads its token (the surface's
+/// [`check_jwe_decrypt_options`](op::check_jwe_decrypt_options); RFC 8725 §3.1): throws the
+/// coded `AlgorithmNotAllowed` for an empty allow-list. Synchronous: no key, no crypto. The facade
+/// calls it before it imports the JWK beside a key object in a nested decrypt, so the error is
+/// the text path's (conformance/README.md, "Step order").
+#[napi]
+pub fn check_jwe_decrypt_options(options: JweDecryptOptions) -> napi::Result<(), Code> {
+    op::check_jwe_decrypt_options(&options.into()).map_err(|e| coded(&e))
 }
 
 #[cfg(test)]

@@ -13,10 +13,11 @@ use polyjose::jwk::Jwk;
 use zeroize::Zeroizing;
 
 use crate::error::SurfaceResult;
+use crate::key_object::Key;
 use crate::platform_key::{CoreKey, PlatformKey};
 use crate::records::{
-    JweDecryptOptions, JweDecrypted, JweEncryptOptions, JweRecipient, algs, apply, apply_flag,
-    strs, to_usize, try_apply,
+    JweDecryptOptions, JweDecrypted, JweEncryptOptions, JweEncryptWithKeyOptions, JweRecipient,
+    algs, apply, apply_flag, strs, to_usize, try_apply,
 };
 use crate::secret::SecretBytes;
 
@@ -40,6 +41,58 @@ use crate::secret::SecretBytes;
 ///   core encrypts with (RFC 7518 §4.8.1.1, §4.8.1.2; ADR 0050 §2).
 pub fn jwe_encrypt_compact(plaintext: &[u8], options: &JweEncryptOptions) -> SurfaceResult<String> {
     Ok(encryptor(options)?.encrypt_compact(plaintext)?)
+}
+
+/// Encrypts `plaintext` into a JWE Compact Serialization for the one recipient `key`, with the
+/// key management algorithm `alg` (ADR 0075 §2; RFC 7516 §5.1, §7.1): [`jwe_encrypt_compact`]
+/// with a single [`JweRecipient`] whose key was parsed once by
+/// [`key_from_jwk`](crate::key_object::key_from_jwk).
+///
+/// [`JweEncryptWithKeyOptions`] is [`JweEncryptOptions`] for that one recipient: its own members,
+/// plus the recipient's `header`, `apu`, `apv`, `p2c` and `p2s_len`. Every member reaches the
+/// core as on the JWK-text path, so the defaults, the checks (an `aad`, a shared unprotected
+/// header or a recipient `header` is `InvalidFormat` in the compact form, RFC 7516 §7.1) and their
+/// order are the same.
+///
+/// The recipient takes the key's public part for an RSA, EC or OKP private key, made once when
+/// the key was built: encryption uses only the public key (RFC 7518 §4.3, §4.6), and its `use`,
+/// `key_ops`, `alg` and `kid` are the key's. An `AKP` key serves no JWE algorithm (RFC 9964 §3):
+/// the recipient gets its public part, and the core refuses it as on the JWK-text path. An `oct`
+/// key is used as on the JWK-text path.
+///
+/// # Errors
+///
+/// Those of [`jwe_encrypt_compact`] after the recipient's key import, in the same order: the
+/// recipient's header, the protected header, the shared header, then encryption. Notably
+/// `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to (RFC 8725 §3.1,
+/// ADR 0075 §3), an `AKP` key included.
+pub fn jwe_encrypt_compact_with_key(
+    plaintext: &[u8],
+    key: &Key,
+    alg: &str,
+    options: &JweEncryptWithKeyOptions,
+) -> SurfaceResult<String> {
+    let recipient = recipient_options(
+        Recipient::new(KeyMgmtAlg::from(alg), &key.encryption_jwk()),
+        RecipientParts {
+            header: options.header.as_deref(),
+            apu: options.apu.as_deref(),
+            apv: options.apv.as_deref(),
+            p2c: options.p2c,
+            p2s_len: options.p2s_len,
+        },
+    )?;
+    let encryptor = build_encryptor(
+        vec![recipient],
+        EncryptorParts {
+            enc: &options.enc,
+            protected_header: options.protected_header.as_deref(),
+            shared_unprotected_header: options.shared_unprotected_header.as_deref(),
+            aad: options.aad.as_ref(),
+            compress: options.compress,
+        },
+    )?;
+    Ok(encryptor.encrypt_compact(plaintext)?)
 }
 
 /// Encrypts `plaintext` into a JWE JSON Serialization of `form`, `general` or `flattened`
@@ -93,39 +146,90 @@ pub(crate) fn encryptor(options: &JweEncryptOptions) -> polyjose::Result<Encrypt
         .iter()
         .map(recipient)
         .collect::<polyjose::Result<Vec<_>>>()?;
-    let mut encryptor = Encryptor::new(ContentEncAlg::from(options.enc.as_str()));
-    encryptor = try_apply(encryptor, options.protected_header.as_deref(), |e, json| {
+    build_encryptor(
+        recipients,
+        EncryptorParts {
+            enc: &options.enc,
+            protected_header: options.protected_header.as_deref(),
+            shared_unprotected_header: options.shared_unprotected_header.as_deref(),
+            aad: options.aad.as_ref(),
+            compress: options.compress,
+        },
+    )
+}
+
+/// The members of an encryption that are not a recipient (RFC 7516 §5.1, §7.2.1): those of
+/// [`JweEncryptOptions`] and [`JweEncryptWithKeyOptions`] alike.
+struct EncryptorParts<'a> {
+    enc: &'a str,
+    protected_header: Option<&'a str>,
+    shared_unprotected_header: Option<&'a str>,
+    aad: Option<&'a SecretBytes>,
+    compress: bool,
+}
+
+/// The core [`Encryptor`] for `recipients`, already built, and `parts`, in the conformance order
+/// after the recipients: the protected header, then the shared unprotected header (ADR 0030 §3).
+/// Both key paths run exactly this, so their codes and their order are the same.
+fn build_encryptor(
+    recipients: Vec<Recipient>,
+    parts: EncryptorParts<'_>,
+) -> polyjose::Result<Encryptor> {
+    let mut encryptor = Encryptor::new(ContentEncAlg::from(parts.enc));
+    encryptor = try_apply(encryptor, parts.protected_header, |e, json| {
         Ok(e.protected_header(Header::from_json(json.as_bytes())?))
     })?;
-    encryptor = try_apply(
-        encryptor,
-        options.shared_unprotected_header.as_deref(),
-        |e, json| Ok(e.shared_unprotected_header(Header::from_json(json.as_bytes())?)),
-    )?;
+    encryptor = try_apply(encryptor, parts.shared_unprotected_header, |e, json| {
+        Ok(e.shared_unprotected_header(Header::from_json(json.as_bytes())?))
+    })?;
     encryptor = apply(
         encryptor,
-        options.aad.as_ref().map(SecretBytes::as_bytes),
+        parts.aad.map(SecretBytes::as_bytes),
         Encryptor::aad,
     );
-    encryptor = apply_flag(encryptor, options.compress, Encryptor::compress);
+    encryptor = apply_flag(encryptor, parts.compress, Encryptor::compress);
     Ok(recipients.into_iter().fold(encryptor, Encryptor::recipient))
 }
 
 /// The core [`Recipient`] for `recipient` (RFC 7516 §5.1 steps 1–8; RFC 7518 §4).
 ///
 /// The key is parsed from its [`SecretString`](crate::secret::SecretString) into a core JWK,
-/// which wipes itself on drop (ADR 0030 §7.1); `apu`, `apv`, `p2c` and `p2s_len` reach the core
-/// only when set (RFC 7518 §4.6.1.2, §4.6.1.3, §4.8.1.1, §4.8.1.2).
+/// which wipes itself on drop (ADR 0030 §7.1).
 fn recipient(recipient: &JweRecipient) -> polyjose::Result<Recipient> {
     let key = Jwk::from_json(recipient.key.as_str().as_bytes())?;
-    let mut out = Recipient::new(KeyMgmtAlg::from(recipient.alg.as_str()), &key);
-    out = try_apply(out, recipient.header.as_deref(), |r, json| {
+    recipient_options(
+        Recipient::new(KeyMgmtAlg::from(recipient.alg.as_str()), &key),
+        RecipientParts {
+            header: recipient.header.as_deref(),
+            apu: recipient.apu.as_deref(),
+            apv: recipient.apv.as_deref(),
+            p2c: recipient.p2c,
+            p2s_len: recipient.p2s_len,
+        },
+    )
+}
+
+/// The members of one recipient besides its algorithm and key (RFC 7516 §7.2.1 `header`;
+/// RFC 7518 §4.6.1.2, §4.6.1.3, §4.8.1.1, §4.8.1.2): those of [`JweRecipient`] and
+/// [`JweEncryptWithKeyOptions`] alike.
+struct RecipientParts<'a> {
+    header: Option<&'a str>,
+    apu: Option<&'a [u8]>,
+    apv: Option<&'a [u8]>,
+    p2c: Option<u32>,
+    p2s_len: Option<u32>,
+}
+
+/// `out` with `parts`: the header parsed first, then `apu`, `apv`, `p2c` and `p2s_len`, each
+/// reaching the core only when set (ADR 0030 §3). Both key paths run exactly this.
+fn recipient_options(out: Recipient, parts: RecipientParts<'_>) -> polyjose::Result<Recipient> {
+    let mut out = try_apply(out, parts.header, |r, json| {
         Ok(r.header(Header::from_json(json.as_bytes())?))
     })?;
-    out = apply(out, recipient.apu.as_deref(), Recipient::apu);
-    out = apply(out, recipient.apv.as_deref(), Recipient::apv);
-    out = apply(out, recipient.p2c, Recipient::p2c);
-    out = apply(out, recipient.p2s_len.map(to_usize), Recipient::p2s_len);
+    out = apply(out, parts.apu, Recipient::apu);
+    out = apply(out, parts.apv, Recipient::apv);
+    out = apply(out, parts.p2c, Recipient::p2c);
+    out = apply(out, parts.p2s_len.map(to_usize), Recipient::p2s_len);
     Ok(out)
 }
 
@@ -157,8 +261,38 @@ pub fn jwe_decrypt_compact(
     options: &JweDecryptOptions,
 ) -> SurfaceResult<JweDecrypted> {
     let key = Jwk::from_json(key.as_bytes())?;
+    Ok(decrypt_compact(token, &key, options)?)
+}
+
+/// Decrypts the JWE Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+/// RFC 7516 §5.2, §7.1): [`jwe_decrypt_compact`] with the key parsed once.
+///
+/// `options.allowed_algs` and `options.allowed_enc` are required and alone decide what is
+/// accepted, exactly as on the JWK-text path: the key adds no algorithm (RFC 8725 §3.1,
+/// ADR 0007, ADR 0075 §3). A key bound to one `alg` refuses a JWE of another with
+/// `KeyAlgorithmMismatch`. Only [`JweDecrypted::protected_header`] is integrity-protected
+/// (ADR 0050 §3).
+///
+/// # Errors
+///
+/// Those of [`jwe_decrypt_compact`] after the key import, in the same order.
+pub fn jwe_decrypt_compact_with_key(
+    token: &str,
+    key: &Key,
+    options: &JweDecryptOptions,
+) -> SurfaceResult<JweDecrypted> {
+    Ok(decrypt_compact(token, key.jwk(), options)?)
+}
+
+/// The steps of [`jwe_decrypt_compact`] after the key import: the policy, then the core's
+/// `decrypt_compact`. Both key paths run exactly this.
+fn decrypt_compact(
+    token: &str,
+    key: &Jwk,
+    options: &JweDecryptOptions,
+) -> polyjose::Result<JweDecrypted> {
     let policy = decrypt_policy(options)?;
-    Ok(decrypted(jwe::decrypt_compact(token, &key, &policy)?)?)
+    decrypted(jwe::decrypt_compact(token, key, &policy)?)
 }
 
 /// Decrypts the flattened or general JWE JSON Serialization `jwe` with `key` (ADR 0030 §4;
@@ -182,8 +316,35 @@ pub fn jwe_decrypt_json(
     options: &JweDecryptOptions,
 ) -> SurfaceResult<JweDecrypted> {
     let key = Jwk::from_json(key.as_bytes())?;
+    Ok(decrypt_json(jwe, &key, options)?)
+}
+
+/// Decrypts the flattened or general JWE JSON Serialization `jwe` with the reusable `key`
+/// (ADR 0075 §2; RFC 7516 §5.2, §7.2): [`jwe_decrypt_json`] with the key parsed once.
+///
+/// The allow-list rules of [`jwe_decrypt_compact_with_key`] apply; the unprotected headers and
+/// the merged [`JweDecrypted::header`] are not integrity-protected (ADR 0050 §3).
+///
+/// # Errors
+///
+/// Those of [`jwe_decrypt_json`] after the key import, in the same order.
+pub fn jwe_decrypt_json_with_key(
+    jwe: &str,
+    key: &Key,
+    options: &JweDecryptOptions,
+) -> SurfaceResult<JweDecrypted> {
+    Ok(decrypt_json(jwe, key.jwk(), options)?)
+}
+
+/// The steps of [`jwe_decrypt_json`] after the key import: the policy, then the core's
+/// `decrypt_json`. Both key paths run exactly this.
+fn decrypt_json(
+    jwe: &str,
+    key: &Jwk,
+    options: &JweDecryptOptions,
+) -> polyjose::Result<JweDecrypted> {
     let policy = decrypt_policy(options)?;
-    Ok(decrypted(jwe::decrypt_json(jwe, &key, &policy)?)?)
+    decrypted(jwe::decrypt_json(jwe, key, &policy)?)
 }
 
 /// Decrypts the JWE Compact Serialization `token` with the platform-held `key` (ADR 0071 §5;
@@ -239,6 +400,21 @@ pub fn jwe_decrypt_json_with_platform_key(
         &CoreKey(key),
         &policy,
     )?)?)
+}
+
+/// Checks `options` exactly as every decrypt does before it reads its token: builds the core
+/// [`DecryptPolicy`] and drops it (ADR 0030 §1, §3; RFC 8725 §3.1).
+///
+/// For an adapter that composes a nested decrypt from parts and must report the text path's
+/// error first (conformance/README.md, "Step order": the JWE policy is built before the verify
+/// key is imported): the JS facade calls it before it imports the JWK beside a key object.
+///
+/// # Errors
+///
+/// `AlgorithmNotAllowed` if `allowed_algs` or `allowed_enc` is empty (RFC 8725 §3.1, ADR 0007).
+pub fn check_jwe_decrypt_options(options: &JweDecryptOptions) -> SurfaceResult<()> {
+    decrypt_policy(options)?;
+    Ok(())
 }
 
 /// The core [`DecryptPolicy`] for `options` (ADR 0030 §3).

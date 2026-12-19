@@ -76,6 +76,26 @@ decrypted.plaintext.fill(0); // results are plain data: wipe secret bytes, and n
 
 In a browser, serve `polyjose_wasm_bg.wasm` byte for byte, and allow `script-src 'wasm-unsafe-eval'` in a Content Security Policy. Heavy calls, such as PBES2 with a high iteration count, run on the calling thread, so call them from a Web Worker.
 
+Reuse a key: parse it once with `Key.fromJwk` and pass the key object as the `key` of
+`jwsSignCompact`, `jwsVerifyCompact`, `jwsVerifyJson`, `jweDecryptCompact`, `jweDecryptJson`,
+`jwtSign` or `jwtVerify`, the `decryptKey` or `key` of `jwtDecryptNested`, the `decryptKey` of
+`jwtDecryptNestedWithJwks`, or the `key` of the only recipient of `jweEncryptCompact`.
+`KeySet.fromJwks` parses a JWK Set once, for the `jwks` of `jwtVerifyWithJwks` and
+`jwtDecryptNestedWithJwks`. Anywhere else a key object is a `TypeError`. A `KeySet` keeps the
+expanded signing key of any private ML-DSA member for as long as it lives, so build a long-lived
+set from public JWKs. Release a key object with `dispose()`, or let `using` do it, so its secret
+is wiped; garbage collection alone may never run:
+
+```js
+import { Key, jwkGenerateForAlg, jwsSignCompact } from "@polyjose/wasm";
+
+using key = await Key.fromJwk(await jwkGenerateForAlg("ES256"), "ES256"); // bound to ES256
+for (const payload of payloads) {
+  tokens.push(await jwsSignCompact(payload, key, { protectedHeader: { alg: "ES256" } }));
+}
+// key.dispose() runs here; any later use rejects with PolyjoseError code "InvalidKey"
+```
+
 ## Documentation
 
 - Getting started on the web: <https://polyjose.dev/start/web/>

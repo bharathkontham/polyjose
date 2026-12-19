@@ -78,7 +78,30 @@
 | `jwtDecryptNested` | token, decrypt key, `JweDecryptOptions`, key, `JwtVerifyOptions` | `{ inner, outerHeader, recipientIndex }` |
 | `jwtDecryptNestedWithJwks` | token, decrypt key, `JweDecryptOptions`, jwks, `JwtVerifyOptions` | as above |
 
-In this table, "jwk", "jwks", "header" and "claims" are JSON text. A `JweRecipient` is `{ alg, key, header?, apu?, apv?, p2c?, p2sLen? }`. `JwtVerifyOptions` is `{ allowedAlgs, now, issuers?, audiences?, subject?, leeway?, maxAge?, requiredClaims?, allowMissingExp?, ignoreAudience?, typ?, anyTyp?, profile?, maxKeyCandidates?, maxInputLen? }`.
+### Key objects (ADR 0075, ADR 0076)
+
+| Backend function | Arguments | Returns |
+|---|---|---|
+| `keyFromJwk` | jwk, alg (a string or `undefined`) | a `KeyHandle` |
+| `keySetFromJwks` | jwks | a `KeySetHandle` |
+| `checkJweDecryptOptions` | `JweDecryptOptions` | nothing; throws `AlgorithmNotAllowed` for an empty allow-list, as every decrypt does before it reads its token |
+| `jwsSignCompactWithKey`, `jwsVerifyCompactWithKey`, `jwsVerifyJsonWithKey`, `jweDecryptCompactWithKey`, `jweDecryptJsonWithKey`, `jwtSignWithKey`, `jwtVerifyWithKey` | as the operation without `WithKey`, with a `KeyHandle` in place of `key` | as that operation |
+| `jwtVerifyWithKeySet` | token, a `KeySetHandle`, `JwtVerifyOptions` | as `jwtVerifyWithJwks` |
+| `jwtDecryptNestedWithKey` | token, a `KeyHandle`, `JweDecryptOptions`, a `KeyHandle`, `JwtVerifyOptions` | as `jwtDecryptNested` |
+| `jwtDecryptNestedWithKeySet` | token, a `KeyHandle`, `JweDecryptOptions`, a `KeySetHandle`, `JwtVerifyOptions` | as `jwtDecryptNestedWithJwks` |
+| `jweEncryptCompactWithKey` | plaintext, a `KeyHandle`, alg, `{ enc, protectedHeader?, sharedUnprotectedHeader?, aad?, compress?, header?, apu?, apv?, p2c?, p2sLen? }` | string |
+
+- **A handle** is a native class instance (a napi class, a wasm-bindgen class) that owns the parsed key in Rust through the surface's `KeyHandle` (ADR 0076 §1). `KeyHandle` has synchronous members `alg()`, `kty()`, `crv()`, `kid()` (each a string, or `null`/`undefined`), `isPrivate()`, `publicJwk()` (JSON text), `thumbprint(hash)`, `share()` and `release()`; `KeySetHandle` has `share()` and `release()`. They return public data only (ADR 0076 §5).
+- **Share** returns a second handle on the same key or set, with its own reference (the surface's `KeyHandle::share`): releasing either handle drops only its own reference. After release it throws `InvalidKey`. It never copies the key.
+- **Release** drops the handle's reference and is idempotent. After it, every member but `release()`, and every `…WithKey` call given the handle, throws or rejects with `InvalidKey` ("key was released"). An operation that took its reference before keeps it and completes (ADR 0076 §3). Take the reference before the work leaves the calling thread: on Node, in the `#[napi]` function, before the `AsyncTask` is queued.
+- **The facade owns the handles.** Its `Key` and `KeySet` classes keep them in module-private `WeakMap`s keyed by the key object, never on the object itself, and never give them to the caller, never call a generated `free()`, and never pass one handle to another backend. A key object of another package or API is refused by the facade as `InvalidKey` before you are called.
+- **One key object and one JWK in a nested decrypt.** A `jwtDecryptNested(WithJwks)` call with a key object on one side and JWK (or JWK Set) text on the other reaches `jwtDecryptNestedWithKey(Set)` with two handles, prepared in the text path's step order:
+  1. In the operation call itself, synchronously, the facade calls `share()` on the key object's handle, so the call holds its own reference and a `dispose()` while it is pending does not end it.
+  2. It imports a decrypt JWK with `keyFromJwk`. When the verify side is text, it calls `checkJweDecryptOptions` and only then imports the verify JWK or JWK Set with `keyFromJwk`/`keySetFromJwks`, so an empty decrypt allow-list wins over a bad verify JWK, as on the text path.
+  3. It releases every share and temporary handle once the call settles.
+- **The packages don't export these functions or the handle classes** (ADR 0075 §2): only the facade's `Key` and `KeySet`.
+
+In these tables, "jwk", "jwks", "header" and "claims" are JSON text. A `JweRecipient` is `{ alg, key, header?, apu?, apv?, p2c?, p2sLen? }`. `JwtVerifyOptions` is `{ allowedAlgs, now, issuers?, audiences?, subject?, leeway?, maxAge?, requiredClaims?, allowMissingExp?, ignoreAudience?, typ?, anyTyp?, profile?, maxKeyCandidates?, maxInputLen? }`.
 
 ## A package entry
 
@@ -91,7 +114,7 @@ import { backend } from "./backend.js"; // this package's adapter over the napi 
 export const {
   version, errorCodes, base64urlEncode, base64urlDecode,
   jwkParse, jwkToPublic, /* ... every operation ... */ jwtDecryptNestedWithJwks,
-  PolyjoseError,
+  PolyjoseError, Key, KeySet,
 } = createApi(backend);
 export { ERROR_CODES } from "./api.js";
 export type * from "./api.js";

@@ -19,6 +19,7 @@
  *   `ready()`, ADR 0031 §3) the call starts before the WebAssembly module is instantiated.
  */
 import type { PolyjoseApi } from "../js/src/api.js";
+import { keyObjectChecks } from "./key-object-checks.js";
 import { mlDsaChecks } from "./ml-dsa-checks.js";
 import type { ProbeCheck, ProbeReport } from "./results.js";
 
@@ -182,6 +183,7 @@ export async function securityReport(api: PolyjoseApi, cold: boolean): Promise<P
   checks.push(...(await missingAllowLists(api)));
   checks.push(await payloadCopy(api, WARM_COPY));
   checks.push(...(await mlDsaChecks(api)));
+  checks.push(...(await keyObjectChecks(api)));
   return { ok: checks.every((c) => c.ok), checks };
 }
 

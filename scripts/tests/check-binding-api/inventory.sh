@@ -59,7 +59,7 @@ new_case unknown-keyword
 edit $inv 'op version' 'operation version'
 run_check surface
 check "an unknown keyword fails with its line number" 1 \
-  '^  bindings/api-inventory\.txt:[0-9]+: unknown entry \(op, record, field, interface, method, enum, case or code\): operation version$' \
+  '^  bindings/api-inventory\.txt:[0-9]+: unknown entry \(op, record, field, interface, method, enum, case, object, member or code\): operation version$' \
   'is malformed'
 
 new_case bad-op-name
@@ -129,5 +129,41 @@ new_case method-outside-interface
 edit $inv '  case NotFound' '  method notFound'
 run_check surface
 check "a method outside an interface fails" 1 'api-inventory\.txt:[0-9]+: method outside an interface' '^check-binding-api: inventory: FAIL$'
+
+# --- Objects and members (ADR 0075 §1) -------------------------------------------------
+
+new_case member-outside-object
+edit $inv '  case NotFound' '  member notFound'
+run_check surface
+check "a member outside an object fails" 1 'api-inventory\.txt:[0-9]+: member outside an object' '^check-binding-api: inventory: FAIL$'
+
+new_case object-name
+edit $inv 'object KeySet only surface' 'object keySet only surface'
+run_check surface
+check "an object not in UpperCamel fails" 1 'object needs an UpperCamel name: object keySet only surface'
+
+new_case member-name
+edit $inv '  member isPrivate
+' '  member is_private
+'
+run_check surface
+check "a member not in camelCase fails" 1 'member needs a camelCase name: member is_private'
+
+new_case member-only-outside-object-modes
+# Key is `only surface js kotlin swift` (ADR 0075 §1): wasm is not one of its modes. (The newline
+# keeps the match to Key's own member, not KeyHandle's `member isPrivate only kotlin`.)
+edit $inv '  member isPrivate
+' '  member isPrivate only wasm
+'
+run_check surface
+check "a member marked for a mode its object is not marked for fails" 1 \
+  'api-inventory\.txt:[0-9]+: member only names wasm, which its object is not marked for' '^check-binding-api: inventory: FAIL$'
+
+new_case member-only-narrows
+# The inventory's own Key and KeySet: `member fromJwk only js`, `member dispose only js`, ... on an
+# object marked `only surface js`.
+grep -q '^  member dispose only js$' $inv || { echo "ERROR: the inventory has no js-only member"; exit 2; }
+run_check surface
+check "a member marked for one of its object's modes is left out of the others" 0 '^check-binding-api: surface: PASS '
 
 finish

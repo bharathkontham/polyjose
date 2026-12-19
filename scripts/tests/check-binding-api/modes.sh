@@ -55,6 +55,22 @@ only_modes() {
 all_modes_case() {
   new_case "$@"
   only_modes surface js
+  # The inventory marks the key-object adapter entries for node and wasm (ADR 0075 §2), modes this
+  # case removed: drop those two names from its `only` markers.
+  python3 -I -c '
+import re, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    lines = f.read().split("\n")
+out = []
+for line in lines:
+    head, sep, modes = line.partition(" only ")
+    if sep and not line.lstrip().startswith("#"):
+        line = head + sep + " ".join(m for m in modes.split() if m not in ("node", "wasm"))
+    out.append(line)
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out))
+' "$case_dir/bindings/api-inventory.txt" || lib_die "could not drop node and wasm from the inventory"
   fixture_mode kotlin "$echo_mode"
   fixture_mode swift 'MODE_KINDS="op"
 mode_derive() { skip "swift missing"; }'
@@ -126,14 +142,15 @@ check "the same codes in another order fail" 1 \
 new_case expect-filter
 fixture_mode js2 'MODE_KINDS="field"
 mode_expect() { sed "s/=false\$/?/"; }
-# Derives every inventory field as a host would show it: a flag ("= false") as optional.
+# Derives every inventory field of a record this mode has (none marked only for other modes) as a
+# host would show it: a flag ("= false") as optional.
 mode_derive() {
-  awk "/^record / { r = \$2 } /^ *field / { print \"field \" r \".\" \$2 (\$3 == \"=\" ? \"?\" : \"\") }" \
+  awk "/^record / { r = \$2; keep = (\$3 != \"only\") } /^ *field / && keep { print \"field \" r \".\" \$2 (\$3 == \"=\" ? \"?\" : \"\") }" \
     "$repo/bindings/api-inventory.txt" >"$1"
 }'
 run_check js2
 check "mode_expect maps the inventory to the host idiom (flags read as optional)" 0 \
-  "^check-binding-api: js2: PASS \\(0 operations, 0 records, $(inventory_count field) fields\\)\$"
+  "^check-binding-api: js2: PASS \\(0 operations, 0 records, $(inventory_count field js2) fields\\)\$"
 
 new_case error-line
 fixture_mode kotlin 'MODE_KINDS="op"

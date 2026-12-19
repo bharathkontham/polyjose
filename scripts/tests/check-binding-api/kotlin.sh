@@ -3,7 +3,10 @@
 # §2, §8; ADR 0033 §3; ADR 0071 §5): the generated Kotlin's interface and its methods, the
 # payload-free error enum and the `<Interface>Impl` companion are read as the inventory says; an
 # extra generated public class fails; a hand-written public Kotlin type passes only when it is
-# listed, with exactly its public members, in scripts/check-binding-api.d/kotlin.host-types.
+# listed, with exactly its public members, in scripts/check-binding-api.d/kotlin.host-types. The
+# key objects (ADR 0080 §2, §6): the generated handle objects and the hand-written Key and KeySet
+# are read with their members, and each generated `…WithKeyHandle`/`…WithKeySetHandle` function
+# needs a hand-written forwarder that calls it, and each forwarder its generated function.
 #
 # The Kotlin is generated once, as the mode does (a debug build of polyjose-ffi, then
 # polyjose-uniffi-bindgen), and each case edits its own copy, read through
@@ -53,7 +56,29 @@ kotlin_check() {
 ops=$(inventory_count op kotlin) records=$(inventory_count record kotlin) fields=$(inventory_count field kotlin)
 codes=$(inventory_count code) ifaces=$(inventory_count interface kotlin) methods=$(inventory_count method kotlin)
 enums=$(inventory_count enum kotlin) cases=$(inventory_count case kotlin)
-counts="$ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases"
+objects=$(inventory_count object kotlin) members=$(inventory_count member kotlin)
+counts="$ops operations, $records records, $fields fields, $codes codes, $ifaces interfaces, $methods methods, $enums enums, $cases cases, $objects objects, $members members"
+
+# delete_block <path in the copy> <text> <end line>: removes the one line containing <text> and
+# the lines after it up to and including the first line that is exactly <end line>.
+delete_block() {
+  python3 -I -c '
+import sys
+path, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, encoding="utf-8") as f:
+    lines = f.read().split("\n")
+hits = [i for i, l in enumerate(lines) if start in l]
+if len(hits) != 1:
+    sys.exit("expected exactly one line with %r in %s, found %d" % (start, path, len(hits)))
+i = hits[0]
+j = next((k for k in range(i + 1, len(lines)) if lines[k] == end), None)
+if j is None:
+    sys.exit("no line %r after %r in %s" % (end, start, path))
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines[:i] + lines[j + 1:]))
+' "$case_dir/$1" "$2" "$3" || lib_die "delete_block in $1 failed"
+}
+keys=bindings/kotlin/shared/kotlin/dev/polyjose/KeyObjects.kt
 
 new_case pass
 kotlin_check
@@ -95,6 +120,75 @@ edit $gen '    class Failed(
 kotlin_check
 check_diffs "an extra subclass of the interface's error type fails as an extra case" \
   'extra in kotlin (not in the inventory): case PlatformKeyError.Cancelled'
+
+# --- Key objects (ADR 0080 §2, §6) ---------------------------------------------------------------
+
+new_case generated-object-member-renamed
+# shellcheck disable=SC2016 # the backticks are Kotlin's, matched literally
+edit $gen '    fun `kid`(): kotlin.String?
+' '    fun `keyId`(): kotlin.String?
+'
+kotlin_check
+check_diffs "a renamed member of a generated handle object fails as missing and extra" \
+  'missing from kotlin (in the inventory): member KeyHandle.kid' \
+  'extra in kotlin (not in the inventory): member KeyHandle.keyId'
+
+new_case object-member-renamed
+edit $keys '    fun kid(): String? =' '    fun keyId(): String? ='
+kotlin_check
+check_diffs "a renamed member of a hand-written key object fails as missing and extra" \
+  'missing from kotlin (in the inventory): member Key.kid' \
+  'extra in kotlin (not in the inventory): member Key.keyId'
+
+new_case object-public-handle
+edit $keys 'class Key private constructor(internal val handle: KeyHandle)' 'class Key private constructor(val handle: KeyHandle)'
+kotlin_check
+check_diffs "a public constructor property of a key object is an extra member" \
+  'extra in kotlin (not in the inventory): member Key.handle'
+
+new_case object-public-constructor
+edit $keys 'class KeySet private constructor(' 'class KeySet('
+kotlin_check
+check_diffs "a public primary constructor of a key object is an extra member" \
+  'extra in kotlin (not in the inventory): member KeySet.constructor'
+
+new_case forwarder-missing
+delete_block $keys 'fun jwsSignCompactWithKey(' '}'
+kotlin_check
+check "a generated handle function without its hand-written forwarder fails" 1 \
+  '^check-binding-api: kotlin: the generated function jwsSignCompactWithKeyHandle has no hand-written forwarder jwsSignCompactWithKey \(ADR 0080 §6\)$' \
+  '^check-binding-api: kotlin: FAIL$'
+
+new_case forwarder-wrong-call
+edit $keys 'return jwsSignCompactWithKeyHandle(' 'return jwtSignWithKeyHandle('
+kotlin_check
+check "a forwarder that calls another generated function fails" 1 \
+  '^check-binding-api: kotlin: KeyObjects\.kt:[0-9]+: the forwarder jwsSignCompactWithKey does not call jwsSignCompactWithKeyHandle\( \(ADR 0080 §2\)$' \
+  '^check-binding-api: kotlin: FAIL$'
+
+new_case generated-handle-function-missing
+# shellcheck disable=SC2016 # the backticks are Kotlin's, matched literally
+delete_block $gen 'fun `jwsSignCompactWithKeyHandle`(' '    }'
+kotlin_check
+check "a forwarder whose generated function is gone fails" 1 \
+  '^check-binding-api: kotlin: KeyObjects\.kt:[0-9]+: the forwarder jwsSignCompactWithKey has no generated function jwsSignCompactWithKeyHandle \(ADR 0080 §6\)$' \
+  '^check-binding-api: kotlin: FAIL$'
+
+new_case forwarder-without-generated-function
+append $keys '
+fun jwsSignFlattenedWithKey(payload: ByteArray, key: Key): String = jwsSignFlattenedWithKeyHandle(payload, key.handle)'
+kotlin_check
+check "a hand-written …WithKey function without a generated handle function fails" 1 \
+  '^check-binding-api: kotlin: KeyObjects\.kt:[0-9]+: the forwarder jwsSignFlattenedWithKey has no generated function jwsSignFlattenedWithKeyHandle \(ADR 0080 §6\)$' \
+  '^check-binding-api: kotlin: FAIL$'
+
+new_case extra-hand-written-key-function
+append $keys '
+fun keyFromJwk(jwk: String): Key = Key.fromJwk(jwk)'
+kotlin_check
+check "another hand-written public top-level function beside the forwarders still fails" 1 \
+  'KeyObjects\.kt:[0-9]+: a public top-level declaration that is not a listed host type .*: fun keyFromJwk' \
+  '^check-binding-api: kotlin: FAIL$'
 
 # --- Hand-written host types ---------------------------------------------------------------------
 

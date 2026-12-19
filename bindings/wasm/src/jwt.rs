@@ -18,6 +18,7 @@ use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::error::polyjose_error;
+use crate::key_object::{JsKey, JsKeySet};
 use crate::{read, write};
 
 /// Signs `claims` (JSON text, RFC 7519 §4) with `key` into a JWT, a compact JWS (RFC 7519 §7.1).
@@ -113,6 +114,104 @@ pub fn jwt_decrypt_nested_with_jwks(
         &decrypt_key,
         &decrypt_options,
         &jwks,
+        &verify_options,
+    )
+    .map_err(polyjose_error)?;
+    write::jwt_nested_verified(verified)
+}
+
+/// Issues a signed JWT with the key object `key` (RFC 7519 §7.1; ADR 0027 §8, ADR 0075 §2).
+#[wasm_bindgen(js_name = jwtSignWithKey)]
+pub fn jwt_sign_with_key(
+    claims: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<JsString, JsValue> {
+    let claims = Zeroizing::new(claims);
+    let key = key.take()?;
+    let options = read::jwt_sign_options(options)?;
+    let jwt =
+        Zeroizing::new(jwt::jwt_sign_with_key(&claims, &key, &options).map_err(polyjose_error)?);
+    Ok(JsString::from(jwt.as_str()))
+}
+
+/// Verifies a signed JWT with the key object `key` and validates its claims (RFC 7519 §7.2,
+/// RFC 8725 §3.1; ADR 0027, ADR 0075 §2, §3).
+#[wasm_bindgen(js_name = jwtVerifyWithKey)]
+pub fn jwt_verify_with_key(
+    token: String,
+    key: &JsKey,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let key = key.take()?;
+    let options = read::jwt_verify_options(options)?;
+    let verified = jwt::jwt_verify_with_key(&token, &key, &options).map_err(polyjose_error)?;
+    write::jwt_verified(verified)
+}
+
+/// Verifies a signed JWT with a key selected from the key set object `key_set` (RFC 7517 §5;
+/// ADR 0029, ADR 0075 §2).
+#[wasm_bindgen(js_name = jwtVerifyWithKeySet)]
+pub fn jwt_verify_with_key_set(
+    token: String,
+    key_set: &JsKeySet,
+    options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let key_set = key_set.take()?;
+    let options = read::jwt_verify_options(options)?;
+    let verified =
+        jwt::jwt_verify_with_key_set(&token, &key_set, &options).map_err(polyjose_error)?;
+    write::jwt_verified(verified)
+}
+
+/// Decrypts the nested JWT `token` with the key object `decrypt_key`, then verifies and validates
+/// the inner JWT with the key object `key` (RFC 7519 §5.2, §7.2 step 8; ADR 0075 §2).
+#[wasm_bindgen(js_name = jwtDecryptNestedWithKey)]
+pub fn jwt_decrypt_nested_with_key(
+    token: String,
+    decrypt_key: &JsKey,
+    decrypt_options: &JsValue,
+    key: &JsKey,
+    verify_options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let decrypt_key = decrypt_key.take()?;
+    let key = key.take()?;
+    let decrypt_options = read::jwe_decrypt_options(decrypt_options)?;
+    let verify_options = read::jwt_verify_options(verify_options)?;
+    let verified = jwt::jwt_decrypt_nested_with_key(
+        &token,
+        &decrypt_key,
+        &decrypt_options,
+        &key,
+        &verify_options,
+    )
+    .map_err(polyjose_error)?;
+    write::jwt_nested_verified(verified)
+}
+
+/// As [`jwt_decrypt_nested_with_key`], verifying the inner JWT with a key selected from the key
+/// set object `key_set` (RFC 7517 §5; ADR 0029, ADR 0075 §2).
+#[wasm_bindgen(js_name = jwtDecryptNestedWithKeySet)]
+pub fn jwt_decrypt_nested_with_key_set(
+    token: String,
+    decrypt_key: &JsKey,
+    decrypt_options: &JsValue,
+    key_set: &JsKeySet,
+    verify_options: &JsValue,
+) -> Result<Object, JsValue> {
+    let token = Zeroizing::new(token);
+    let decrypt_key = decrypt_key.take()?;
+    let key_set = key_set.take()?;
+    let decrypt_options = read::jwe_decrypt_options(decrypt_options)?;
+    let verify_options = read::jwt_verify_options(verify_options)?;
+    let verified = jwt::jwt_decrypt_nested_with_key_set(
+        &token,
+        &decrypt_key,
+        &decrypt_options,
+        &key_set,
         &verify_options,
     )
     .map_err(polyjose_error)?;

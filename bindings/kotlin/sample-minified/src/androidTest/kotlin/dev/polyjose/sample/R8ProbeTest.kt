@@ -46,4 +46,27 @@ class R8ProbeTest {
     fun anAppPlatformKeyErrorIsReportedByItsCode() {
         assertEquals("KeyNotFound", R8Probe.platformKeyNotFoundCode())
     }
+
+    /**
+     * The hand-written key objects survive minification (ADR 0080 §6): a sign and verify with key
+     * objects returns the payload, and a closed key gives the code InvalidKey (ADR 0076 §3).
+     */
+    @Test
+    fun keyObjectsWorkAfterMinification() {
+        val payload = "polyjose R8 key object".toByteArray()
+        val (verified, code) = R8Probe.keyObjectRoundTrip(payload)
+        assertArrayEquals(payload, verified)
+        assertEquals("InvalidKey", code)
+    }
+
+    /**
+     * Keys passed only as temporaries, under GC pressure, all verify and are all collected: the
+     * reachability fence of the minified forwarders holds (ADR 0080 §2, §6).
+     */
+    @Test
+    fun temporaryKeysVerifyAndAreCollectedAfterMinification() {
+        val (verified, reachable) = R8Probe.temporaryKeys(2_000)
+        assertEquals(2_000, verified)
+        assertEquals(0, reachable)
+    }
 }

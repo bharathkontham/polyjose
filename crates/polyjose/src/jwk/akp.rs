@@ -13,8 +13,17 @@
 //! `ExpandedSigningKey` built from it once, at import, where its public key
 //! is compared with `pub` (RFC 9964 §7.4; ADR 0043 §3 applied to AKP,
 //! ADR 0078 §6). Signing uses that key and never expands the seed again.
+//!
+//! A key imported on its own decodes `pub` (FIPS 204 Algorithm 23) at its
+//! first verification and keeps the decoded key for later ones; a JWK Set
+//! member decodes it for every verification (ADR 0081).
 
-use ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed};
+use std::sync::{Arc, Mutex};
+
+use ml_dsa::{
+    EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed,
+    Signature, VerifyingKey,
+};
 use p256::elliptic_curve::rand_core::TryCryptoRng;
 use subtle::ConstantTimeEq as _;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -109,6 +118,22 @@ pub(crate) const SEED_LEN: usize = 32;
 /// wiped on drop by the crate's `zeroize` feature (ADR 0077 §1), and
 /// `Debug` prints `"<redacted>"` instead of either.
 ///
+/// # Verification
+///
+/// A key imported on its own ([`Jwk::from_json`](super::Jwk::from_json),
+/// [`Jwk::from_object`](super::Jwk::from_object)) decodes `pub` (FIPS 204
+/// Algorithm 23) once, at its first ML-DSA verification, and keeps the
+/// decoded key for every later one; concurrent first verifications decode
+/// once (ADR 0081 §1–§2). The decoded key is public, so it is not wiped
+/// (ADR 0081 §3). A member of a [`JwkSet`](super::JwkSet) never keeps it
+/// and decodes `pub` at each verification (ADR 0081 §4). A clone, and the
+/// public part of a private key, start without it (ADR 0081 §5).
+///
+/// **Memory.** Once it has verified, a key holds the decoded public key
+/// as well: about 24.7 / 43.2 / 73.9 KB more for ML-DSA-44 / ML-DSA-65 /
+/// ML-DSA-87, on top of the 1.7 / 2.4 / 3.0 KB a public key holds before
+/// (ADR 0081 Consequences).
+///
 /// # Stack
 ///
 /// The `ml-dsa` crate builds the expanded key and signs with stack
@@ -118,7 +143,9 @@ pub(crate) const SEED_LEN: usize = 32;
 /// module's source). These steps need this much free stack below the
 /// caller, for ML-DSA-44 / ML-DSA-65 / ML-DSA-87: the real depth reached
 /// (not a requested thread size), the deeper of aarch64-apple-darwin and
-/// wasm32, rounded up to 5 KiB, measured on 2026-12-18. Release is the
+/// wasm32, rounded up to 5 KiB, measured on 2026-12-18 (verification on
+/// 2026-12-19, the first verification of a key, which decodes `pub`;
+/// ADR 0081 §6). Release is the
 /// optimized build (aarch64 with LTO, wasm32 at opt-level `z`), debug the
 /// dev profile:
 ///
@@ -128,13 +155,20 @@ pub(crate) const SEED_LEN: usize = 32;
 /// | Key generation (`keys::generate_for`) | 185 / 245 / 345 KiB | 315 / 410 / 540 KiB |
 /// | Cloning a private key (`Clone` of [`Jwk`](super::Jwk), [`JwkSet`](super::JwkSet), [`KeyMaterial`](super::KeyMaterial) or `AkpKey`) | 85 / 115 / 145 KiB | 135 / 165 / 215 KiB |
 /// | Signing (JWS, JWT) | 120 / 150 / 185 KiB | 240 / 320 / 400 KiB |
-/// | Verification | 100 / 110 / 135 KiB | 115 / 150 / 185 KiB |
+/// | Verification | 105 / 115 / 145 KiB | 115 / 150 / 185 KiB |
 ///
 /// Verification and public keys hold no secret, so they wipe nothing:
 /// importing a public key needs a few KiB, and verification only what the
-/// crate's own computation uses. Debug builds (with `debug_assertions`)
-/// run unoptimized code and take larger wipes, so they need more than the
-/// 512 KiB default of Apple's secondary threads.
+/// crate's own computation uses. A verification after the first skips the
+/// decode of `pub` and reaches no deeper than the first. Debug builds (with
+/// `debug_assertions`) run unoptimized code and take larger wipes, so they
+/// need more than the 512 KiB default of Apple's secondary threads.
+///
+/// The wipe sizes are measured for the prebuilt packages' build profile
+/// (release with LTO and one codegen unit, opt-level `z` for wasm32): a
+/// build from source with Cargo's default release profile has smaller
+/// margins, and one at `opt-level = 1` is not covered (see the `wipe`
+/// module's source).
 ///
 /// **Untrusted input.** A JWK, or a JWK Set member, that carries `priv`
 /// is expanded, and the stack wiped, before its derived public key is
@@ -147,6 +181,112 @@ pub struct AkpKey {
     alg: AkpAlg,
     public: Vec<u8>,
     private: Option<AkpPrivate>,
+    /// `pub`, decoded at the first verification (ADR 0081 §1).
+    decoded: DecodedPublic,
+}
+
+/// The decoded public key of an [`AkpKey`] (FIPS 204 Algorithm 23,
+/// pkDecode of `pub`), one variant per parameter set: the key's `alg`
+/// (ADR 0081 §1). Public material, so nothing to wipe (ADR 0081 §3).
+enum MlDsaVerifyingKey {
+    /// ML-DSA-44.
+    MlDsa44(VerifyingKey<MlDsa44>),
+    /// ML-DSA-65.
+    MlDsa65(VerifyingKey<MlDsa65>),
+    /// ML-DSA-87.
+    MlDsa87(VerifyingKey<MlDsa87>),
+}
+
+/// Where an [`AkpKey`] keeps its decoded public key (ADR 0081 §1–§5).
+///
+/// - `slot` is empty until the key's first ML-DSA verification fills it.
+///   That verification decodes `pub` while it holds the lock, so
+///   concurrent first verifications decode once (ADR 0081 §2). Every
+///   verification takes a reference-counted handle to the decoded key and
+///   releases the lock before it checks the signature, so no lock is held
+///   during signature verification.
+/// - **Why a per-key lock and not a once-cell.** polyjose's core holds no
+///   once-cell and no static at all, so nothing in it can carry
+///   process-wide state that could switch the RNG (ADR 0005), and its
+///   source scan bans them outright. A [`Mutex`] owned by each key is not
+///   such state and needs no exemption from that scan.
+/// - A poisoned lock is treated as an empty slot: the verification decodes
+///   for itself, stores nothing and returns its normal result, never a
+///   panic. Nothing panics while the lock is held (pkDecode, FIPS 204
+///   Algorithm 23, accepts every `pub` of the length import checked).
+/// - `set_member` is set for a member of a [`JwkSet`](super::JwkSet) at
+///   its import, and such a key never fills `slot` (ADR 0081 §4).
+/// - `Clone` gives an empty `slot` with the same `set_member`
+///   (ADR 0081 §5), so a clone decodes again at its own first
+///   verification.
+/// - Neither is printed by `Debug` (ADR 0081 §5).
+struct DecodedPublic {
+    slot: Mutex<Option<Arc<MlDsaVerifyingKey>>>,
+    set_member: bool,
+}
+
+impl DecodedPublic {
+    /// An empty slot for a key imported on its own.
+    fn new() -> DecodedPublic {
+        DecodedPublic {
+            slot: Mutex::new(None),
+            set_member: false,
+        }
+    }
+}
+
+/// ADR 0081 §5: a clone starts with an empty slot and keeps the mark.
+impl Clone for DecodedPublic {
+    fn clone(&self) -> DecodedPublic {
+        DecodedPublic {
+            slot: Mutex::new(None),
+            set_member: self.set_member,
+        }
+    }
+}
+
+/// A parameter set whose decoded public key [`MlDsaVerifyingKey`] holds.
+trait KeptParams: MlDsaParams {
+    /// `key` as the variant of this parameter set.
+    fn wrap(key: VerifyingKey<Self>) -> MlDsaVerifyingKey;
+    /// The key in `kept`, if it is this parameter set's variant.
+    fn unwrap(kept: &MlDsaVerifyingKey) -> Option<&VerifyingKey<Self>>;
+}
+
+impl KeptParams for MlDsa44 {
+    fn wrap(key: VerifyingKey<Self>) -> MlDsaVerifyingKey {
+        MlDsaVerifyingKey::MlDsa44(key)
+    }
+    fn unwrap(kept: &MlDsaVerifyingKey) -> Option<&VerifyingKey<Self>> {
+        match kept {
+            MlDsaVerifyingKey::MlDsa44(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+impl KeptParams for MlDsa65 {
+    fn wrap(key: VerifyingKey<Self>) -> MlDsaVerifyingKey {
+        MlDsaVerifyingKey::MlDsa65(key)
+    }
+    fn unwrap(kept: &MlDsaVerifyingKey) -> Option<&VerifyingKey<Self>> {
+        match kept {
+            MlDsaVerifyingKey::MlDsa65(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+impl KeptParams for MlDsa87 {
+    fn wrap(key: VerifyingKey<Self>) -> MlDsaVerifyingKey {
+        MlDsaVerifyingKey::MlDsa87(key)
+    }
+    fn unwrap(kept: &MlDsaVerifyingKey) -> Option<&VerifyingKey<Self>> {
+        match kept {
+            MlDsaVerifyingKey::MlDsa87(key) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 /// The private part of an [`AkpKey`]: the seed and the signing key expanded
@@ -210,9 +350,25 @@ struct AkpPrivate {
 /// assertions on takes the large unoptimized wipes, and a build at
 /// opt-level 0 with debug assertions off takes the optimized ones, which
 /// do not cover its deeper frames, so it may leave secret temporaries on
-/// the stack. Each wipe reaches a third or more deeper than the step it
-/// follows, so the free stack each operation needs, listed on [`AkpKey`],
+/// the stack. The free stack each operation needs, listed on [`AkpKey`],
 /// is set by the wipes.
+///
+/// **Which builds the margins hold for.** The margins are measured for the
+/// prebuilt packages' build profile: release with `lto = true` and
+/// `codegen-units = 1` (the workspace `Cargo.toml`), and opt-level `z` for
+/// the `.wasm`. An independent re-measurement of that profile (2026-12-18)
+/// found every wipe at least 31% deeper than its step in the six native
+/// libraries, from the static worst-case depth of each step's call tree in
+/// their disassembly, and at least 51% in the `.wasm`, from the static
+/// worst-case shadow-stack depth of the optimized module. Other profiles
+/// leave less: Cargo's default release profile (no LTO, 16 codegen units)
+/// leaves 21–33% on aarch64-apple-darwin (painted, as above), and about 8%
+/// for ML-DSA-65 key building on x86_64 (static worst case); a build at
+/// `opt-level = 1` is not covered, as key building there reaches 3–6 KiB
+/// below its wipe. No secret was found on the stack after any operation in
+/// any of these profiles. The release checklist runs
+/// `scripts/check-mldsa-stack-depth.sh`, which fails when a step's static
+/// depth in a shipped native library exceeds 75% of its wipe.
 mod wipe {
     /// KiB to words.
     const fn words(kib: usize) -> usize {
@@ -325,15 +481,103 @@ impl AkpKey {
         private.signing_key.sign(message, rng)
     }
 
+    /// Validates an ML-DSA signature over `message` with this key's `pub`
+    /// (FIPS 204 Algorithm 3, ML-DSA.Verify, with the empty context,
+    /// RFC 9964 §5).
+    ///
+    /// In order: the length of `pub` ([`Error::InvalidKey`]; import has
+    /// checked it, so this cannot fail for an imported key), pkDecode of
+    /// `pub` (FIPS 204 Algorithm 23, which every string of that length
+    /// passes) or the decoded key kept from an earlier verification
+    /// (ADR 0081 §1), sigDecode of `signature` (Algorithm 27), then
+    /// ML-DSA.Verify. A key imported on its own decodes `pub` at its first
+    /// verification and keeps it; a JWK Set member decodes it every time
+    /// (ADR 0081 §4).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidKey`] if `pub` is not the parameter set's length.
+    /// - [`Error::InvalidSignature`] if the signature is not the parameter
+    ///   set's length, does not decode (FIPS 204 Algorithm 27: a malformed
+    ///   hint, Algorithm 21), fails the ‖z‖∞ < γ1 − β check (Algorithm 8;
+    ///   the `ml-dsa` crate makes it when it decodes the signature), or
+    ///   does not validate.
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        match self.alg {
+            AkpAlg::MlDsa44 => self.verify_with::<MlDsa44>(message, signature),
+            AkpAlg::MlDsa65 => self.verify_with::<MlDsa65>(message, signature),
+            AkpAlg::MlDsa87 => self.verify_with::<MlDsa87>(message, signature),
+        }
+    }
+
+    /// [`AkpKey::verify`] on parameter set `P`, the key's `alg`.
+    fn verify_with<P: KeptParams>(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        let encoded = EncodedVerifyingKey::<P>::try_from(self.public.as_slice())
+            .map_err(|_| Error::InvalidKey(PUBLIC_LEN))?;
+        let decoded;
+        let kept;
+        let public = match self.kept::<P>(&encoded) {
+            Some(handle) => {
+                kept = handle;
+                // `P` is the key's `alg`, so the slot only ever holds `P`'s
+                // variant; any other would be a broken invariant, refused
+                // without a panic.
+                P::unwrap(&kept).ok_or(Error::KeyAlgorithmMismatch)?
+            }
+            None => {
+                decoded = decode::<P>(&encoded);
+                &decoded
+            }
+        };
+        let signature = Signature::<P>::try_from(signature).map_err(|_| Error::InvalidSignature)?;
+        if public.verify_with_context(message, &[], &signature) {
+            Ok(())
+        } else {
+            Err(Error::InvalidSignature)
+        }
+    }
+
+    /// The decoded key kept in the slot, decoding and storing it first if
+    /// the slot is empty (ADR 0081 §1–§2); the lock is released when this
+    /// returns. `None` for a JWK Set member (ADR 0081 §4) and for a
+    /// poisoned lock: the caller then decodes for this verification only.
+    fn kept<P: KeptParams>(
+        &self,
+        encoded: &EncodedVerifyingKey<P>,
+    ) -> Option<Arc<MlDsaVerifyingKey>> {
+        if self.decoded.set_member {
+            return None;
+        }
+        let mut slot = self.decoded.slot.lock().ok()?;
+        let kept = slot.get_or_insert_with(|| Arc::new(P::wrap(decode::<P>(encoded))));
+        Some(Arc::clone(kept))
+    }
+
     /// The public part: the same `alg` and `pub` without the seed and its
-    /// signing key (RFC 9964 §3; ADR 0078 §2).
+    /// signing key (RFC 9964 §3; ADR 0078 §2), with no decoded public key
+    /// and the same JWK Set mark (ADR 0081 §5).
     pub(crate) fn to_public(&self) -> AkpKey {
         AkpKey {
             alg: self.alg,
             public: self.public.clone(),
             private: None,
+            decoded: self.decoded.clone(),
         }
     }
+
+    /// Marks the key as a JWK Set member, which never keeps its decoded
+    /// public key (ADR 0081 §4).
+    pub(crate) fn mark_set_member(&mut self) {
+        self.decoded.set_member = true;
+    }
+}
+
+/// pkDecode of `encoded` (FIPS 204 Algorithm 23), with the expansion of
+/// the public matrix that the `ml-dsa` crate does there.
+fn decode<P: MlDsaParams>(encoded: &EncodedVerifyingKey<P>) -> VerifyingKey<P> {
+    #[cfg(test)]
+    crate::test_counters::ml_dsa_public_decodes::tick();
+    VerifyingKey::<P>::decode(encoded)
 }
 
 impl core::fmt::Debug for AkpKey {
@@ -412,6 +656,7 @@ pub(crate) fn parse_akp(object: &Object, alg: AkpAlg) -> Result<AkpKey> {
         alg,
         public,
         private,
+        decoded: DecodedPublic::new(),
     })
 }
 
@@ -585,6 +830,67 @@ mod tests {
         zeroize_on_drop::<ExpandedSigningKey<MlDsa87>>();
         zeroize_on_drop::<MlDsaSigningKey>();
         zeroize_on_drop::<AkpKey>();
+    }
+
+    /// ADR 0081 §6: the kept decoded public key leaves an [`AkpKey`]
+    /// shareable across threads and unwind boundaries. A compile-time
+    /// check.
+    const _: fn() = || {
+        fn assert_shareable<
+            T: Send + Sync + core::panic::UnwindSafe + core::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_shareable::<AkpKey>();
+    };
+
+    /// The decoded-key slot's lock poisoned by a panic while it is held
+    /// (provoked here, without `unsafe`; nothing in polyjose panics there)
+    /// is a miss: each verification decodes for itself, stores nothing and
+    /// returns its normal result, never a panic (ADR 0081 §1). A clone
+    /// starts with a fresh slot (ADR 0081 §5).
+    #[test]
+    fn a_poisoned_slot_is_a_miss() {
+        use crate::rng::CryptoRngAdapter;
+        use crate::test_counters::ml_dsa_public_decodes as decodes;
+
+        let seed = [16u8; SEED_LEN];
+        for alg in [AkpAlg::MlDsa44, AkpAlg::MlDsa65, AkpAlg::MlDsa87] {
+            let public = public_key_of_seed(alg, &seed);
+            let e = crate::util::b64url_encode;
+            let json = format!(
+                r#"{{"kty":"AKP","alg":"{}","pub":"{}","priv":"{}"}}"#,
+                alg.as_str(),
+                e(&public),
+                e(&seed)
+            );
+            let jwk = super::super::Jwk::from_json(json.as_bytes()).expect("a valid AKP JWK");
+            let super::super::KeyMaterial::Akp(key) = jwk.material() else {
+                unreachable!("an AKP JWK has AKP material")
+            };
+            let sig = key
+                .sign(b"input", &mut CryptoRngAdapter::os())
+                .expect("the OS RNG works");
+            let poisoned = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                let _guard = key.decoded.slot.lock();
+                std::panic::resume_unwind(Box::new("poison the slot"));
+            }));
+            assert!(poisoned.is_err());
+            assert!(key.decoded.slot.is_poisoned(), "{alg:?}");
+            let (results, n) = decodes::count(|| {
+                [
+                    key.verify(b"input", &sig),
+                    key.verify(b"input", &sig),
+                    key.verify(b"inpuT", &sig),
+                ]
+            });
+            assert_eq!(results, [Ok(()), Ok(()), Err(Error::InvalidSignature)]);
+            assert_eq!(n, 3, "{alg:?}: one decode per verification, none stored");
+            let copy = key.clone();
+            let (results, n) =
+                decodes::count(|| [copy.verify(b"input", &sig), copy.verify(b"input", &sig)]);
+            assert_eq!(results, [Ok(()), Ok(())]);
+            assert_eq!(n, 1, "{alg:?}: the clone keeps its own decoded key");
+        }
     }
 
     #[test]

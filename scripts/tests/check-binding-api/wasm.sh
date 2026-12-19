@@ -32,7 +32,7 @@ for f in api types normalize backend error-codes; do
   echo "// \$f" >"\$src/\$f.js"; echo "export {};" >"\$src/\$f.d.ts"
   cp "\$src/\$f.js" "\$src/\$f.d.ts" "\$pkg/facade/"
 done
-awk '\$1 == "op" && \$3 != "only" { printf "export function %s(): void;\n", \$2 }' "\$here/bindings/api-inventory.txt" >"\$pkg/polyjose_wasm.d.ts"
+awk '\$1 == "op" { keep = (\$3 != "only"); for (i = 4; i <= NF; i++) if (\$i == "wasm") keep = 1; if (keep) printf "export function %s(): void;\n", \$2 }' "\$here/bindings/api-inventory.txt" >"\$pkg/polyjose_wasm.d.ts"
 echo "export function initSync(m: unknown): void;" >>"\$pkg/polyjose_wasm.d.ts"
 echo "export default function __wbg_init(): Promise<void>;" >>"\$pkg/polyjose_wasm.d.ts"
 ${3:-}
@@ -96,6 +96,25 @@ new_stub_case platform-key-op 0 'echo "export function jweDecryptCompactWithPlat
 run_check wasm
 check_diffs "a glue function named like a Kotlin/Swift-only platform-key operation fails" \
   'extra in wasm (not in the inventory): op jweDecryptCompactWithPlatformKey'
+
+# An adapter export the package does not re-export (ADR 0075 §2): an operation marked
+# for wasm is a glue function (the stub writes it from its marker), and one marked for other modes
+# only is not.
+new_stub_case adapter-only-op 0
+append bindings/api-inventory.txt 'op probeWithKey only surface wasm'
+run_check wasm
+check "an operation marked for wasm is expected in the glue" 0 '^check-binding-api: wasm: PASS'
+
+new_stub_case adapter-only-op-missing 0 'sed -i.bak "/^export function probeWithKey(/d" "$pkg/polyjose_wasm.d.ts"; rm -f "$pkg/polyjose_wasm.d.ts.bak"'
+append bindings/api-inventory.txt 'op probeWithKey only surface wasm'
+run_check wasm
+check_diffs "a glue without an operation marked for wasm fails" 'missing from wasm (in the inventory): op probeWithKey'
+
+new_stub_case surface-only-op 0 'echo "export function probeOnSurface(): void;" >>"$pkg/polyjose_wasm.d.ts"'
+append bindings/api-inventory.txt 'op probeOnSurface only surface'
+run_check wasm
+check_diffs "a glue function for an operation not marked for wasm fails" \
+  'extra in wasm (not in the inventory): op probeOnSurface'
 
 new_stub_case facade-modified 0 'echo "// tampered" >>"$pkg/facade/api.js"'
 run_check wasm

@@ -74,5 +74,13 @@ expect "missing error code fails" 1 "  code NoMatchingKeyX"
 { cat "$inventory"; echo "record JwsBogus"; echo "  field alg"; } >"$scratch/inv"
 expect "missing record fails" 1 "  record JwsBogus" "  field JwsBogus.alg"
 
+# 7. An operation marked for other modes only is not asked of either language (ADR 0071 §5).
+{ cat "$inventory"; echo "op jwkBogus only surface"; } >"$scratch/inv"
+expect "operation marked only surface is not required" 0 "kotlin: all" "swift: all" "generated-names: PASS"
+
+# 8. An operation marked only swift is asked of Swift alone.
+{ cat "$inventory"; echo "op jwkBogus only swift"; } >"$scratch/inv"
+expect "operation marked only swift fails in Swift only" 1 "kotlin: all" "FAIL: swift" "  op jwkBogus"
+
 echo "generated-names-selftest: $passed passed, $failed failed"
 completed=1; exit "$((failed > 0))"

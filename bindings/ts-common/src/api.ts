@@ -1,3 +1,6 @@
+/// <reference lib="esnext.disposable" preserve="true" />
+// `Key` and `KeySet` declare `[Symbol.dispose]()` (ECMAScript explicit resource management) for
+// `using`; the directive is kept in the generated api.d.ts, so a caller's compiler knows the symbol.
 /**
  * The polyjose JS facade (ADR 0030, ADR 0031 §1, ADR 0047), shared unchanged by
  * `@polyjose/node` and `@polyjose/wasm`. Each package's entry binds it to its native layer:
@@ -10,14 +13,21 @@
  * The facade adds idiom only (ADR 0030 §1): Promises, object↔JSON, JS type checks
  * (`TypeError`), `null` → `undefined`, the JS clock for JWT `now`, and `PolyjoseError`.
  * Policy, defaults and every JOSE check stay in the core.
+ *
+ * Key objects (ADR 0075, ADR 0076): `Key.fromJwk` and `KeySet.fromJwks` parse a key once; the
+ * operations that take a `key` or `jwks` accept one in place of the JWK text and call the
+ * backend's `…WithKey` twin, which the packages don't export (ADR 0075 §2, S3).
  */
 
 import type {
   Backend,
   BackendJweDecryptOptions,
   BackendJweEncryptOptions,
+  BackendJweEncryptWithKeyOptions,
   BackendJweRecipient,
   BackendJwkSelector,
+  BackendKey,
+  BackendKeySet,
   BackendJwsSigner,
   BackendJwsSignOptions,
   BackendJwsVerifyOptions,
@@ -28,11 +38,15 @@ import type {
 import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 import {
   allowList,
+  append,
   bare,
   bool,
   bytes,
+  hasMark,
   isAbsent,
   json,
+  KEY_MARK,
+  KEY_SET_MARK,
   list,
   member,
   optBool,
@@ -61,6 +75,7 @@ import type {
   JweDecryptOptions,
   JweEncryptOptions,
   JweJsonForm,
+  JweRecipient,
   Jwk,
   JwkObject,
   JwkSelector,
@@ -99,6 +114,227 @@ export class PolyjoseError extends Error {
     this.code = code;
   }
 }
+
+// --- key objects (ADR 0075 §1, ADR 0076) ---------------------------------------------------
+
+/**
+ * What a key object needs from the API that made it: its backend calls with the API's error
+ * mapping (ADR 0061) and, for the asynchronous members, its `ready()` (ADR 0031 §1, §3).
+ */
+interface KeyAccess {
+  /** A synchronous backend call; a failure is thrown mapped, as an operation's would be. */
+  sync<T>(call: () => T): T;
+  /** An asynchronous member: the backend call, mapped, then `output` on its result. */
+  run<T>(call: () => MaybePromise<unknown>, output: (raw: unknown) => T): Promise<T>;
+}
+
+/** A key object of this facade copy that another `createApi` made: as foreign as another package's. */
+const FOREIGN = Symbol("foreign key object");
+
+/**
+ * The token the key object constructors require, held by this module only. The constructors are
+ * private, so the declarations show no parameter and no backend contract type; a JS caller that
+ * calls one anyway gets a `TypeError`.
+ */
+const CONSTRUCT = Symbol("polyjose key object");
+
+/**
+ * Each key object's handle and the API that made it. Kept here, not in private class fields, so
+ * the declared classes stay structural: two copies of this facade (a package's, a conformance
+ * runner's) declare the same types.
+ */
+const KEYS = new WeakMap<object, { readonly handle: BackendKey; readonly access: KeyAccess }>();
+const KEY_SETS = new WeakMap<object, { readonly handle: BackendKeySet; readonly access: KeyAccess }>();
+
+/** The handle of a {@link Key} of `access`'s API, {@link FOREIGN}, or `undefined` for anything else. */
+function keyHandleOf(v: unknown, access: KeyAccess): BackendKey | typeof FOREIGN | undefined {
+  const state = typeof v === "object" && v !== null ? KEYS.get(v) : undefined;
+  if (state === undefined) return undefined;
+  return state.access === access ? state.handle : FOREIGN;
+}
+
+/** As {@link keyHandleOf}, for a {@link KeySet}. */
+function keySetHandleOf(v: unknown, access: KeyAccess): BackendKeySet | typeof FOREIGN | undefined {
+  const state = typeof v === "object" && v !== null ? KEY_SETS.get(v) : undefined;
+  if (state === undefined) return undefined;
+  return state.access === access ? state.handle : FOREIGN;
+}
+
+/** The state of a key object `self` (a `this`), which its constructor registered. */
+function keyState(self: object): { readonly handle: BackendKey; readonly access: KeyAccess } {
+  const state = KEYS.get(self);
+  if (state === undefined) throw new TypeError("polyjose: not a key object (make one with Key.fromJwk)");
+  return state;
+}
+
+/** The refusal of a key object another package or API made (ADR 0076 §3: never a crash). */
+function foreignKey(at: string): PolyjoseError {
+  return new PolyjoseError("InvalidKey", `invalid key: ${at} is a key object of another polyjose package`);
+}
+
+/** An optional string member of a key handle: `null` and `undefined` are absent. */
+function optOutStr(v: unknown, at: string): string | undefined {
+  return isAbsent(v) ? undefined : outStr(v, at);
+}
+
+/**
+ * A key parsed once from a JWK (ADR 0075 §1), for every operation that takes a `key`: pass it in
+ * place of the JWK. Make one with `Key.fromJwk` and release it with `dispose()` (or `using`) when
+ * you're done: release is the only timely wipe of its secret, since garbage collection may never
+ * run (ADR 0076 §3).
+ *
+ * - It holds its key in Rust and returns public data only (ADR 0076 §5): `JSON.stringify` gives
+ *   `{}` and `util.inspect` no member.
+ * - It is bound to what its JWK allows, and to `alg` if given at construction (ADR 0075 §3).
+ *   Verify and decrypt still need their allow-lists; a key never adds an algorithm to one
+ *   (RFC 8725 §3.1).
+ * - The members are methods (ADR 0075 §1): `alg()`, `kty()`, `crv()`, `kid()` and `isPrivate()`
+ *   return synchronously; `publicJwk()` and `thumbprint()` return Promises, as operations do.
+ * - After `dispose()` every member and every operation given the key rejects or throws a
+ *   `PolyjoseError` with code `InvalidKey`; an operation already running completes.
+ * - A key object of the other polyjose package, or of another API, is `InvalidKey`.
+ */
+export class Key {
+  /** Key objects are made by the package's `Key.fromJwk` only. */
+  private constructor(token: symbol, handle: BackendKey, access: KeyAccess) {
+    if (token !== CONSTRUCT) throw new TypeError("polyjose: make a key object with Key.fromJwk");
+    KEYS.set(this, { handle, access });
+  }
+
+  static {
+    Object.defineProperty(Key.prototype, KEY_MARK, { value: true });
+  }
+
+  /**
+   * Parses `jwk` once (RFC 7517 §4) with every check of the JWK operations, so a key they would
+   * refuse is refused here with the same code. With `alg`, the key is bound to that one
+   * algorithm, which its type must serve and its JWK `alg` (if any) must equal, or
+   * `KeyAlgorithmMismatch` (ADR 0075 §3, RFC 8725 §3.1). Call it on the `Key` your package exports.
+   */
+  static fromJwk(jwk: Jwk, alg?: string): Promise<Key> {
+    void jwk;
+    void alg;
+    return Promise.reject(new TypeError("polyjose: call Key.fromJwk on the Key exported by @polyjose/node or @polyjose/wasm"));
+  }
+
+  /** The bound algorithm (the JWK's `alg` or the one given to `fromJwk`), or `undefined` (RFC 7517 §4.4). */
+  alg(): string | undefined {
+    const { handle, access } = keyState(this);
+    return access.sync(() => optOutStr(handle.alg(), "Key.alg"));
+  }
+
+  /** The key type: `oct`, `RSA`, `EC`, `OKP` or `AKP` (RFC 7517 §4.1). */
+  kty(): string {
+    const { handle, access } = keyState(this);
+    return access.sync(() => outStr(handle.kty(), "Key.kty"));
+  }
+
+  /** The curve of an `EC` or `OKP` key (RFC 7518 §6.2.1.1, RFC 8037 §2), else `undefined`. */
+  crv(): string | undefined {
+    const { handle, access } = keyState(this);
+    return access.sync(() => optOutStr(handle.crv(), "Key.crv"));
+  }
+
+  /** The key ID (RFC 7517 §4.5), or `undefined`. */
+  kid(): string | undefined {
+    const { handle, access } = keyState(this);
+    return access.sync(() => optOutStr(handle.kid(), "Key.kid"));
+  }
+
+  /** Whether the key holds secret material: a private key, or any `oct` key (RFC 7518 §6.4). */
+  isPrivate(): boolean {
+    const { handle, access } = keyState(this);
+    return access.sync(() => {
+      const p: unknown = handle.isPrivate();
+      if (typeof p !== "boolean") throw new TypeError("polyjose: the backend returned a malformed Key.isPrivate");
+      return p;
+    });
+  }
+
+  /**
+   * The public JWK (RFC 7517 §4, RFC 7518 §6.2.2, §6.3.2, RFC 8037 §2) as an object: no private
+   * member. An `oct` key has none and rejects with `UnsupportedAlgorithm` (RFC 7518 §6.4).
+   */
+  async publicJwk(): Promise<JwkObject> {
+    const { handle, access } = keyState(this);
+    return access.run(
+      () => handle.publicJwk(),
+      (r) => outObject(r, "Key.publicJwk") as JwkObject,
+    );
+  }
+
+  /**
+   * The JWK Thumbprint (RFC 7638 §3) under `hash`, as `jwkThumbprint` computes it (absent is
+   * SHA-256, RFC 9278 §5). Never publish the thumbprint of a low-entropy `oct` key (ADR 0057 §4).
+   */
+  async thumbprint(hash?: ThumbprintHash): Promise<string> {
+    const { handle, access } = keyState(this);
+    const h = optStr(hash, "Key.thumbprint: hash");
+    return access.run(
+      () => handle.thumbprint(h),
+      (r) => outStr(r, "Key.thumbprint"),
+    );
+  }
+
+  /** Releases the key (ADR 0076 §3): idempotent; its secret is wiped once no operation holds it. */
+  dispose(): void {
+    keyState(this).handle.release();
+  }
+
+  /** `dispose()`, for `using` (ECMAScript explicit resource management). */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+}
+
+/**
+ * A JWK Set parsed once (ADR 0075 §1; RFC 7517 §5), for `jwtVerifyWithJwks` and
+ * `jwtDecryptNestedWithJwks`: pass it in place of the set. Key selection is unchanged
+ * (ADR 0029). Release it with `dispose()` (or `using`), as a {@link Key}.
+ */
+export class KeySet {
+  /** Key set objects are made by the package's `KeySet.fromJwks` only. */
+  private constructor(token: symbol, handle: BackendKeySet, access: KeyAccess) {
+    if (token !== CONSTRUCT) throw new TypeError("polyjose: make a key set object with KeySet.fromJwks");
+    KEY_SETS.set(this, { handle, access });
+  }
+
+  static {
+    Object.defineProperty(KeySet.prototype, KEY_SET_MARK, { value: true });
+  }
+
+  /**
+   * Parses `jwks` once, as `jwtVerifyWithJwks` does: members polyjose can't use are skipped
+   * (RFC 7517 §5). Call it on the `KeySet` your package exports.
+   */
+  static fromJwks(jwks: JwkSet): Promise<KeySet> {
+    void jwks;
+    return Promise.reject(new TypeError("polyjose: call KeySet.fromJwks on the KeySet exported by @polyjose/node or @polyjose/wasm"));
+  }
+
+  /** Releases the set (ADR 0076 §3): idempotent. */
+  dispose(): void {
+    const state = KEY_SETS.get(this);
+    if (state === undefined) throw new TypeError("polyjose: not a key set object (make one with KeySet.fromJwks)");
+    state.handle.release();
+  }
+
+  /** `dispose()`, for `using`. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+}
+
+/**
+ * The private constructors as this module's per-API subclasses see them (`createApi`). Only this
+ * module holds {@link CONSTRUCT}, so only it can make a key object.
+ */
+const KeyBase = Key as unknown as new (token: symbol, handle: BackendKey, access: KeyAccess) => Key;
+const KeySetBase = KeySet as unknown as new (token: symbol, handle: BackendKeySet, access: KeyAccess) => KeySet;
+
+/** `jweEncryptCompact`'s options with exactly one recipient whose `key` is a {@link Key} (ADR 0075 §2). */
+// Written with `Record` rather than an object literal so the declarations print it on one line.
+type JweEncryptToKeyOptions = Omit<JweEncryptOptions, "recipients"> & Record<"recipients", readonly [Omit<JweRecipient, "key"> & Record<"key", Key>]>;
 
 /** Every operation of ADR 0030 §4, camelCase (§2), each returning a Promise (ADR 0031 §1). */
 export interface PolyjoseApi {
@@ -217,53 +453,61 @@ export interface PolyjoseApi {
   /** Exports a JWK as DER (ADR 0018 §3). */
   jwkToDer(jwk: Jwk, format: KeyFormat): Promise<Uint8Array>;
 
-  /** Signs in the JWS Compact Serialization (RFC 7515 §5.1, §7.1). */
-  jwsSignCompact(payload: Uint8Array, key: Jwk, options: JwsSignOptions): Promise<string>;
+  /** Signs in the JWS Compact Serialization (RFC 7515 §5.1, §7.1); `key` is a JWK or a {@link Key}. */
+  jwsSignCompact(payload: Uint8Array, key: Jwk | Key, options: JwsSignOptions): Promise<string>;
   /** Signs in the flattened JWS JSON Serialization (RFC 7515 §7.2.2); returns JSON text. */
   jwsSignFlattened(payload: Uint8Array, signer: JwsSigner, detached?: boolean): Promise<string>;
   /** Signs in the general JWS JSON Serialization (RFC 7515 §7.2.1); returns JSON text. */
   jwsSignGeneral(payload: Uint8Array, signers: readonly JwsSigner[], detached?: boolean): Promise<string>;
   /** Verifies a compact JWS against an explicit allow-list (RFC 7515 §5.2, RFC 8725 §3.1). */
-  jwsVerifyCompact(token: string, key: Jwk, options: JwsVerifyOptions): Promise<JwsVerified>;
+  jwsVerifyCompact(token: string, key: Jwk | Key, options: JwsVerifyOptions): Promise<JwsVerified>;
   /** Verifies a flattened or general JWS JSON Serialization (RFC 7515 §7.2, §5.2). */
-  jwsVerifyJson(jws: JsonInput, key: Jwk, options: JwsVerifyOptions): Promise<JwsVerified>;
+  jwsVerifyJson(jws: JsonInput, key: Jwk | Key, options: JwsVerifyOptions): Promise<JwsVerified>;
 
-  /** Encrypts to one recipient in the JWE Compact Serialization (RFC 7516 §5.1, §7.1). */
-  jweEncryptCompact(plaintext: Uint8Array, options: JweEncryptOptions): Promise<string>;
+  /**
+   * Encrypts to one recipient in the JWE Compact Serialization (RFC 7516 §5.1, §7.1). The one
+   * recipient's `key` may be a {@link Key} (ADR 0075 §2); with several recipients, and in
+   * `jweEncryptJson` and `jwtEncryptNested`, keys are JWKs.
+   */
+  jweEncryptCompact(plaintext: Uint8Array, options: JweEncryptOptions | JweEncryptToKeyOptions): Promise<string>;
   /** Encrypts in a JWE JSON Serialization (RFC 7516 §7.2); returns JSON text. */
   jweEncryptJson(plaintext: Uint8Array, options: JweEncryptOptions, form: JweJsonForm): Promise<string>;
   /** Decrypts a compact JWE against explicit allow-lists (RFC 7516 §5.2, RFC 8725 §3.1). */
-  jweDecryptCompact(token: string, key: Jwk, options: JweDecryptOptions): Promise<JweDecrypted>;
+  jweDecryptCompact(token: string, key: Jwk | Key, options: JweDecryptOptions): Promise<JweDecrypted>;
   /** Decrypts a flattened or general JWE JSON Serialization (RFC 7516 §7.2, §5.2). */
-  jweDecryptJson(jwe: JsonInput, key: Jwk, options: JweDecryptOptions): Promise<JweDecrypted>;
+  jweDecryptJson(jwe: JsonInput, key: Jwk | Key, options: JweDecryptOptions): Promise<JweDecrypted>;
 
   /** Issues a signed JWT (RFC 7519 §7.1; ADR 0027 §8). */
-  jwtSign(claims: JsonInput, key: Jwk, options: JwtSignOptions): Promise<string>;
+  jwtSign(claims: JsonInput, key: Jwk | Key, options: JwtSignOptions): Promise<string>;
   /** Validates a signed JWT with one key (RFC 7519 §7.2; ADR 0027 policy and error order). */
-  jwtVerify(token: string, key: Jwk, options: JwtVerifyOptions): Promise<JwtVerified>;
-  /** Validates a signed JWT with a JWK Set (RFC 7517 §5; ADR 0029 selection). */
-  jwtVerifyWithJwks(token: string, jwks: JwkSet, options: JwtVerifyOptions): Promise<JwtVerified>;
+  jwtVerify(token: string, key: Jwk | Key, options: JwtVerifyOptions): Promise<JwtVerified>;
+  /** Validates a signed JWT with a JWK Set or a {@link KeySet} (RFC 7517 §5; ADR 0029 selection). */
+  jwtVerifyWithJwks(token: string, jwks: JwkSet | KeySet, options: JwtVerifyOptions): Promise<JwtVerified>;
   /** Encrypts a signed JWT as a nested JWT, `cty: "JWT"` (RFC 7519 §5.2, §11.2; ADR 0027 §7). */
   jwtEncryptNested(signedJwt: string, options: JweEncryptOptions): Promise<string>;
   /** Decrypts and validates a nested JWT with one verification key (RFC 7519 §7.2 step 8). */
   jwtDecryptNested(
     token: string,
-    decryptKey: Jwk,
+    decryptKey: Jwk | Key,
     decryptOptions: JweDecryptOptions,
-    key: Jwk,
+    key: Jwk | Key,
     verifyOptions: JwtVerifyOptions,
   ): Promise<JwtNestedVerified>;
   /** Decrypts and validates a nested JWT with a JWK Set for the inner signature. */
   jwtDecryptNestedWithJwks(
     token: string,
-    decryptKey: Jwk,
+    decryptKey: Jwk | Key,
     decryptOptions: JweDecryptOptions,
-    jwks: JwkSet,
+    jwks: JwkSet | KeySet,
     verifyOptions: JwtVerifyOptions,
   ): Promise<JwtNestedVerified>;
 
   /** The error class every operation rejects with for a core failure. */
   readonly PolyjoseError: typeof PolyjoseError;
+  /** The key object class of this API (ADR 0075 §1): `Key.fromJwk` makes keys its operations accept. */
+  readonly Key: typeof Key;
+  /** The key set object class of this API (ADR 0075 §1). */
+  readonly KeySet: typeof KeySet;
 }
 
 // --- records: validated, rebuilt with only known, present members -------------------------
@@ -299,7 +543,7 @@ function jwsVerifyOptions(v: unknown, at: string, copies: Uint8Array[]): Backend
 }
 
 function recipient(v: unknown, at: string, copies: Uint8Array[]): BackendJweRecipient {
-  const o = record(v, at, ["alg", "key", "header", "apu", "apv", "p2c", "p2sLen"]);
+  const o = record(v, at, RECIPIENT_MEMBERS);
   const out = bare<BackendJweRecipient>({ alg: str(o["alg"], `${at}.alg`), key: json(o["key"], `${at}.key`) });
   put(out, "header", optJson(o["header"], `${at}.header`));
   put(out, "apu", optBytes(o["apu"], `${at}.apu`, copies));
@@ -309,8 +553,36 @@ function recipient(v: unknown, at: string, copies: Uint8Array[]): BackendJweReci
   return out;
 }
 
+const RECIPIENT_MEMBERS = ["alg", "key", "header", "apu", "apv", "p2c", "p2sLen"] as const;
+const ENCRYPT_MEMBERS = ["enc", "recipients", "protectedHeader", "sharedUnprotectedHeader", "aad", "compress"] as const;
+
+/**
+ * The options of `jweEncryptCompactWithKey` (ADR 0075 §2) from `jweEncryptCompact`'s, whose one
+ * recipient `r` holds a key object: every other member, read in `encryptOptions`' order.
+ */
+function encryptWithKeyOptions(
+  o: Record<string, unknown>,
+  r: Record<string, unknown>,
+  at: string,
+  copies: Uint8Array[],
+): { alg: string; options: BackendJweEncryptWithKeyOptions } {
+  const rat = `${at}.recipients[0]`;
+  const out = bare<BackendJweEncryptWithKeyOptions>({ enc: str(o["enc"], `${at}.enc`) });
+  const alg = str(r["alg"], `${rat}.alg`);
+  put(out, "header", optJson(r["header"], `${rat}.header`));
+  put(out, "apu", optBytes(r["apu"], `${rat}.apu`, copies));
+  put(out, "apv", optBytes(r["apv"], `${rat}.apv`, copies));
+  put(out, "p2c", optU32(r["p2c"], `${rat}.p2c`));
+  put(out, "p2sLen", optU32(r["p2sLen"], `${rat}.p2sLen`));
+  put(out, "protectedHeader", optJson(o["protectedHeader"], `${at}.protectedHeader`));
+  put(out, "sharedUnprotectedHeader", optJson(o["sharedUnprotectedHeader"], `${at}.sharedUnprotectedHeader`));
+  put(out, "aad", optBytes(o["aad"], `${at}.aad`, copies));
+  put(out, "compress", optBool(o["compress"], `${at}.compress`));
+  return { alg, options: out };
+}
+
 function encryptOptions(v: unknown, at: string, copies: Uint8Array[]): BackendJweEncryptOptions {
-  const o = record(v, at, ["enc", "recipients", "protectedHeader", "sharedUnprotectedHeader", "aad", "compress"]);
+  const o = record(v, at, ENCRYPT_MEMBERS);
   const out = bare<BackendJweEncryptOptions>({
     enc: str(o["enc"], `${at}.enc`),
     recipients: list(o["recipients"], `${at}.recipients`, (r, rat) => recipient(r, rat, copies)),
@@ -587,6 +859,9 @@ function describe(e: unknown): string {
   }
 }
 
+/** A `key` or `jwks` argument: JWK text, or the handle of one of this API's key objects. */
+type KeyInput<H> = { readonly text: string; readonly handle?: undefined } | { readonly handle: H; readonly text?: undefined };
+
 /** Binds the facade to one native layer (BACKEND.md). */
 export function createApi(backend: Backend): PolyjoseApi {
   let initialised = backend.ready === undefined;
@@ -676,6 +951,109 @@ export function createApi(backend: Backend): PolyjoseApi {
   }
 
   const b = backend;
+
+  /** The key objects' view of this API (see {@link KeyAccess}). */
+  const access: KeyAccess = {
+    sync<T>(call: () => T): T {
+      try {
+        return call();
+      } catch (e) {
+        throw mapError(e, codes);
+      }
+    },
+    run: (call, output) => run(() => call, output),
+  };
+
+  /** This API's `Key`: its `fromJwk` builds through this backend (ADR 0075 §1). */
+  class BoundKey extends KeyBase {
+    static fromJwk(jwk: Jwk, alg?: string): Promise<Key> {
+      return run(
+        () => {
+          const k = json(jwk, "Key.fromJwk: jwk");
+          const a = optStr(alg, "Key.fromJwk: alg");
+          return () => b.keyFromJwk(k, a);
+        },
+        (handle) => new BoundKey(CONSTRUCT, handle as BackendKey, access),
+      );
+    }
+  }
+  /** This API's `KeySet`. */
+  class BoundKeySet extends KeySetBase {
+    static fromJwks(jwks: JwkSet): Promise<KeySet> {
+      return run(
+        () => {
+          const s = json(jwks, "KeySet.fromJwks: jwks");
+          return () => b.keySetFromJwks(s);
+        },
+        (handle) => new BoundKeySet(CONSTRUCT, handle as BackendKeySet, access),
+      );
+    }
+  }
+  // Instances print and report as `Key` and `KeySet`, the exported names.
+  Object.defineProperty(BoundKey, "name", { value: "Key" });
+  Object.defineProperty(BoundKeySet, "name", { value: "KeySet" });
+
+  /**
+   * The handle of a {@link Key} of this API at `at`, `undefined` for any other value, or the
+   * `InvalidKey` refusal of a key object of another package or API (ADR 0076 §3).
+   */
+  function keyObject(v: unknown, at: string): BackendKey | undefined {
+    const handle = keyHandleOf(v, access);
+    if (handle === FOREIGN || (handle === undefined && hasMark(v, KEY_MARK))) throw foreignKey(at);
+    return handle;
+  }
+
+  /** A `key` argument: a {@link Key} of this API, or a JWK (text or a plain object, ADR 0030 §2). */
+  function keyArg(v: unknown, at: string): KeyInput<BackendKey> {
+    const handle = keyObject(v, at);
+    return handle === undefined ? { text: json(v, at) } : { handle };
+  }
+
+  /** A `jwks` argument: a {@link KeySet} of this API, or a JWK Set. */
+  function keySetArg(v: unknown, at: string): KeyInput<BackendKeySet> {
+    const handle = keySetHandleOf(v, access);
+    if (handle === FOREIGN || (handle === undefined && hasMark(v, KEY_SET_MARK))) throw foreignKey(at);
+    return handle === undefined ? { text: json(v, at) } : { handle };
+  }
+
+  /**
+   * A nested decrypt with a key object on one side and JWK (or JWK Set) text on the other
+   * (ADR 0075 §2, ADR 0076 §3), giving the text path's result and its first error
+   * (conformance/README.md, "Step order"); the twin gets two handles.
+   *
+   * 1. Synchronously, in the operation call (`invoke` calls this at once, since a key object
+   *    exists only once the backend is ready): each key object's handle is shared, so the call
+   *    holds its own reference and a `dispose()` while it is pending does not end it.
+   * 2. In the text path's order: the decrypt key is imported if it is text; then, if the verify
+   *    side is text, the core checks the decrypt options (the JWE policy comes before the verify
+   *    key import); then the verify key or set is imported. Each import is a temporary handle,
+   *    built as `Key.fromJwk` or `KeySet.fromJwks` builds one.
+   * 3. Every share and temporary is released once the call settles.
+   */
+  async function mixedNested<V extends { share(): V; release(): void }, T>(
+    decryptKey: KeyInput<BackendKey>,
+    decrypt: BackendJweDecryptOptions,
+    verifyKey: KeyInput<V>,
+    importVerify: (text: string) => MaybePromise<V>,
+    call: (decryptHandle: BackendKey, verifyHandle: V) => MaybePromise<T>,
+  ): Promise<T> {
+    const held: { release(): void }[] = [];
+    const keep = <H extends { release(): void }>(handle: H): H => {
+      append(held, handle);
+      return handle;
+    };
+    try {
+      const d = decryptKey.text !== undefined ? { text: decryptKey.text } : { shared: keep(decryptKey.handle.share()) };
+      const v = verifyKey.text !== undefined ? { text: verifyKey.text } : { shared: keep(verifyKey.handle.share()) };
+      const dh = "shared" in d ? d.shared : keep(await b.keyFromJwk(d.text, undefined));
+      if (!("shared" in v)) await b.checkJweDecryptOptions(decrypt);
+      const vh = "shared" in v ? v.shared : keep(await importVerify(v.text));
+      return await call(dh, vh);
+    } finally {
+      for (const h of held) h.release();
+    }
+  }
+
   return {
     version: async () => outStr(await invoke(() => b.version()), "version"),
     // Own elements only (0013 F09): a hole is reported, never read through `Array.prototype`.
@@ -840,9 +1218,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         (copies) => {
           const p = bytes(payload, "jwsSignCompact: payload", copies);
-          const k = json(key, "jwsSignCompact: key");
+          const k = keyArg(key, "jwsSignCompact: key");
           const o = signOptions(options, "jwsSignCompact: options");
-          return () => b.jwsSignCompact(p, k, o);
+          return k.handle === undefined ? () => b.jwsSignCompact(p, k.text, o) : () => b.jwsSignCompactWithKey(p, k.handle, o);
         },
         (r) => outStr(r, "jwsSignCompact"),
       ),
@@ -870,9 +1248,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         (copies) => {
           const t = str(token, "jwsVerifyCompact: token");
-          const k = json(key, "jwsVerifyCompact: key");
+          const k = keyArg(key, "jwsVerifyCompact: key");
           const o = jwsVerifyOptions(options, "jwsVerifyCompact: options", copies);
-          return () => b.jwsVerifyCompact(t, k, o);
+          return k.handle === undefined ? () => b.jwsVerifyCompact(t, k.text, o) : () => b.jwsVerifyCompactWithKey(t, k.handle, o);
         },
         (r) => jwsVerified(r, "jwsVerifyCompact"),
       ),
@@ -880,9 +1258,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         (copies) => {
           const t = json(jws, "jwsVerifyJson: jws");
-          const k = json(key, "jwsVerifyJson: key");
+          const k = keyArg(key, "jwsVerifyJson: key");
           const o = jwsVerifyOptions(options, "jwsVerifyJson: options", copies);
-          return () => b.jwsVerifyJson(t, k, o);
+          return k.handle === undefined ? () => b.jwsVerifyJson(t, k.text, o) : () => b.jwsVerifyJsonWithKey(t, k.handle, o);
         },
         (r) => jwsVerified(r, "jwsVerifyJson"),
       ),
@@ -891,8 +1269,21 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         (copies) => {
           const p = bytes(plaintext, "jweEncryptCompact: plaintext", copies);
-          const o = encryptOptions(options, "jweEncryptCompact: options", copies);
-          return () => b.jweEncryptCompact(p, o);
+          const at = "jweEncryptCompact: options";
+          // Exactly one recipient whose key is a key object: the key-object twin (ADR 0075 §2).
+          // Any other shape is read as before, where a key object is not JSON (a TypeError).
+          const o = record(options, at, ENCRYPT_MEMBERS);
+          const rs = o["recipients"];
+          if (Array.isArray(rs) && rs.length === 1 && Object.hasOwn(rs, 0)) {
+            const r = record(rs[0], `${at}.recipients[0]`, RECIPIENT_MEMBERS);
+            const handle = keyObject(r["key"], `${at}.recipients[0].key`);
+            if (handle !== undefined) {
+              const keyed = encryptWithKeyOptions(o, r, at, copies);
+              return () => b.jweEncryptCompactWithKey(p, handle, keyed.alg, keyed.options);
+            }
+          }
+          const plain = encryptOptions(options, at, copies);
+          return () => b.jweEncryptCompact(p, plain);
         },
         (r) => outStr(r, "jweEncryptCompact"),
       ),
@@ -910,9 +1301,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = str(token, "jweDecryptCompact: token");
-          const k = json(key, "jweDecryptCompact: key");
+          const k = keyArg(key, "jweDecryptCompact: key");
           const o = decryptOptions(options, "jweDecryptCompact: options");
-          return () => b.jweDecryptCompact(t, k, o);
+          return k.handle === undefined ? () => b.jweDecryptCompact(t, k.text, o) : () => b.jweDecryptCompactWithKey(t, k.handle, o);
         },
         (r) => jweDecrypted(r, "jweDecryptCompact"),
       ),
@@ -920,9 +1311,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = json(jwe, "jweDecryptJson: jwe");
-          const k = json(key, "jweDecryptJson: key");
+          const k = keyArg(key, "jweDecryptJson: key");
           const o = decryptOptions(options, "jweDecryptJson: options");
-          return () => b.jweDecryptJson(t, k, o);
+          return k.handle === undefined ? () => b.jweDecryptJson(t, k.text, o) : () => b.jweDecryptJsonWithKey(t, k.handle, o);
         },
         (r) => jweDecrypted(r, "jweDecryptJson"),
       ),
@@ -931,9 +1322,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const c = json(claims, "jwtSign: claims");
-          const k = json(key, "jwtSign: key");
+          const k = keyArg(key, "jwtSign: key");
           const o = jwtSignOptions(options, "jwtSign: options");
-          return () => b.jwtSign(c, k, o);
+          return k.handle === undefined ? () => b.jwtSign(c, k.text, o) : () => b.jwtSignWithKey(c, k.handle, o);
         },
         (r) => outStr(r, "jwtSign"),
       ),
@@ -941,9 +1332,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = str(token, "jwtVerify: token");
-          const k = json(key, "jwtVerify: key");
+          const k = keyArg(key, "jwtVerify: key");
           const o = withNow(jwtVerifyOptions(options, "jwtVerify: options"));
-          return () => b.jwtVerify(t, k, o);
+          return k.handle === undefined ? () => b.jwtVerify(t, k.text, o) : () => b.jwtVerifyWithKey(t, k.handle, o);
         },
         (r) => jwtVerified(r, "jwtVerify"),
       ),
@@ -951,9 +1342,9 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = str(token, "jwtVerifyWithJwks: token");
-          const s = json(jwks, "jwtVerifyWithJwks: jwks");
+          const s = keySetArg(jwks, "jwtVerifyWithJwks: jwks");
           const o = withNow(jwtVerifyOptions(options, "jwtVerifyWithJwks: options"));
-          return () => b.jwtVerifyWithJwks(t, s, o);
+          return s.handle === undefined ? () => b.jwtVerifyWithJwks(t, s.text, o) : () => b.jwtVerifyWithKeySet(t, s.handle, o);
         },
         (r) => jwtVerified(r, "jwtVerifyWithJwks"),
       ),
@@ -970,11 +1361,20 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = str(token, "jwtDecryptNested: token");
-          const dk = json(decryptKey, "jwtDecryptNested: decryptKey");
+          const dk = keyArg(decryptKey, "jwtDecryptNested: decryptKey");
           const d = decryptOptions(decrypt, "jwtDecryptNested: decryptOptions");
-          const k = json(key, "jwtDecryptNested: key");
+          const k = keyArg(key, "jwtDecryptNested: key");
           const v = withNow(jwtVerifyOptions(verify, "jwtDecryptNested: verifyOptions"));
-          return () => b.jwtDecryptNested(t, dk, d, k, v);
+          if (dk.handle === undefined && k.handle === undefined) return () => b.jwtDecryptNested(t, dk.text, d, k.text, v);
+          if (dk.handle !== undefined && k.handle !== undefined) return () => b.jwtDecryptNestedWithKey(t, dk.handle, d, k.handle, v);
+          return () =>
+            mixedNested(
+              dk,
+              d,
+              k,
+              (text) => b.keyFromJwk(text, undefined),
+              (dh, kh) => b.jwtDecryptNestedWithKey(t, dh, d, kh, v),
+            );
         },
         (r) => jwtNestedVerified(r, "jwtDecryptNested"),
       ),
@@ -982,16 +1382,27 @@ export function createApi(backend: Backend): PolyjoseApi {
       run(
         () => {
           const t = str(token, "jwtDecryptNestedWithJwks: token");
-          const dk = json(decryptKey, "jwtDecryptNestedWithJwks: decryptKey");
+          const dk = keyArg(decryptKey, "jwtDecryptNestedWithJwks: decryptKey");
           const d = decryptOptions(decrypt, "jwtDecryptNestedWithJwks: decryptOptions");
-          const s = json(jwks, "jwtDecryptNestedWithJwks: jwks");
+          const s = keySetArg(jwks, "jwtDecryptNestedWithJwks: jwks");
           const v = withNow(jwtVerifyOptions(verify, "jwtDecryptNestedWithJwks: verifyOptions"));
-          return () => b.jwtDecryptNestedWithJwks(t, dk, d, s, v);
+          if (dk.handle === undefined && s.handle === undefined) return () => b.jwtDecryptNestedWithJwks(t, dk.text, d, s.text, v);
+          if (dk.handle !== undefined && s.handle !== undefined) return () => b.jwtDecryptNestedWithKeySet(t, dk.handle, d, s.handle, v);
+          return () =>
+            mixedNested(
+              dk,
+              d,
+              s,
+              (text) => b.keySetFromJwks(text),
+              (dh, sh) => b.jwtDecryptNestedWithKeySet(t, dh, d, sh, v),
+            );
         },
         (r) => jwtNestedVerified(r, "jwtDecryptNestedWithJwks"),
       ),
 
     PolyjoseError,
+    Key: BoundKey,
+    KeySet: BoundKeySet,
   };
 }
 

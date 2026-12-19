@@ -1,5 +1,7 @@
 //! The JWE exports (ADR 0030 §4, "JWE"): `jwe_encrypt_compact`, `jwe_encrypt_json`,
-//! `jwe_decrypt_compact` and `jwe_decrypt_json` (RFC 7516, RFC 7518 §4–§5).
+//! `jwe_decrypt_compact` and `jwe_decrypt_json` (RFC 7516, RFC 7518 §4–§5), and the key-object
+//! operations `jwe_encrypt_compact_with_key`, `jwe_decrypt_compact_with_key` and
+//! `jwe_decrypt_json_with_key` (ADR 0075 §2), which take a [`Key`] instead of JWK text.
 //!
 //! Each export is a type conversion and one call into `polyjose_surface::jwe` (ADR 0030 §1,
 //! "the adapter test"). Decryption takes the caller's `alg` and `enc` allow-lists only (RFC 8725
@@ -32,8 +34,11 @@ use polyjose_surface::records as surface;
 use zeroize::Zeroizing;
 
 use crate::PolyjoseError;
+use crate::key_object::Key;
 use crate::platform_key::{HostKey, PlatformKey};
-use crate::records::{JweDecryptOptions, JweDecrypted, JweEncryptOptions};
+use crate::records::{
+    JweDecryptOptions, JweDecrypted, JweEncryptOptions, JweEncryptWithKeyOptions,
+};
 
 /// Encrypts `plaintext` into a JWE Compact Serialization, for exactly one recipient (ADR 0030
 /// §4; RFC 7516 §5.1, §7.1). The core puts `alg`, `enc` and the key management parameters in
@@ -173,4 +178,71 @@ pub fn jwe_decrypt_json_with_platform_key(
     let key = HostKey(key);
     let options = surface::JweDecryptOptions::from(options);
     Ok(polyjose_surface::jwe::jwe_decrypt_json_with_platform_key(&jwe, &key, &options)?.into())
+}
+
+/// Encrypts `plaintext` into a JWE Compact Serialization for the one recipient `key`, with the
+/// key management algorithm `alg` (ADR 0075 §2; RFC 7516 §5.1, §7.1): [`jwe_encrypt_compact`]
+/// with one recipient whose key was parsed once by `Key.fromJwk`.
+///
+/// `options` holds the members of `JweEncryptOptions` and that recipient's `header`, `apu`,
+/// `apv`, `p2c` and `p2s_len`, with the same defaults and checks. For an RSA, EC or OKP private
+/// key the recipient uses its public part, made once when the key was built, so encryption never
+/// copies the secret (RFC 7518 §4.3, §4.6; ADR 0076 §1).
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_encrypt_compact`] otherwise,
+/// among them `KeyAlgorithmMismatch` for an `alg` the key does not serve or is not bound to
+/// (an `AKP` key serves none, RFC 9964 §3).
+#[uniffi::export]
+pub fn jwe_encrypt_compact_with_key(
+    plaintext: Vec<u8>,
+    key: Arc<Key>,
+    alg: String,
+    options: JweEncryptWithKeyOptions,
+) -> Result<String, PolyjoseError> {
+    let plaintext = Zeroizing::new(plaintext);
+    let key = key.get()?;
+    let options = surface::JweEncryptWithKeyOptions::from(options);
+    Ok(polyjose_surface::jwe::jwe_encrypt_compact_with_key(
+        &plaintext, &key, &alg, &options,
+    )?)
+}
+
+/// Decrypts the JWE Compact Serialization `token` with the reusable `key` (ADR 0075 §2;
+/// RFC 7516 §5.2, §7.1): [`jwe_decrypt_compact`] with a key parsed once by `Key.fromJwk`.
+///
+/// Both allow-lists of `options` are required, and the key adds no algorithm to them
+/// (RFC 8725 §3.1, ADR 0007, ADR 0075 §3).
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_decrypt_compact`] otherwise.
+#[uniffi::export]
+pub fn jwe_decrypt_compact_with_key(
+    token: String,
+    key: Arc<Key>,
+    options: JweDecryptOptions,
+) -> Result<JweDecrypted, PolyjoseError> {
+    let key = key.get()?;
+    let options = surface::JweDecryptOptions::from(options);
+    Ok(polyjose_surface::jwe::jwe_decrypt_compact_with_key(&token, &key, &options)?.into())
+}
+
+/// Decrypts the flattened or general JWE JSON Serialization `jwe` with the reusable `key`
+/// (ADR 0075 §2; RFC 7516 §5.2, §7.2): [`jwe_decrypt_json`] with a key parsed once by
+/// `Key.fromJwk`.
+///
+/// # Errors
+///
+/// `InvalidKey` for a released key (ADR 0076 §3); those of [`jwe_decrypt_json`] otherwise.
+#[uniffi::export]
+pub fn jwe_decrypt_json_with_key(
+    jwe: String,
+    key: Arc<Key>,
+    options: JweDecryptOptions,
+) -> Result<JweDecrypted, PolyjoseError> {
+    let key = key.get()?;
+    let options = surface::JweDecryptOptions::from(options);
+    Ok(polyjose_surface::jwe::jwe_decrypt_json_with_key(&jwe, &key, &options)?.into())
 }

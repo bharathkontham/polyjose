@@ -251,6 +251,60 @@ impl From<JweRecipient> for surface::JweRecipient {
     }
 }
 
+/// Options of `jwe_encrypt_compact_with_key` (ADR 0075 §2): those of `JweEncryptOptions` for
+/// its one recipient, whose key and `alg` are arguments of the operation, with that recipient's
+/// other members (RFC 7516 §5.1, §7; RFC 7518 §4).
+#[derive(uniffi::Record)]
+pub struct JweEncryptWithKeyOptions {
+    /// The content encryption algorithm, as registered (RFC 7516 §4.1.2, RFC 7518 §5.1).
+    pub enc: String,
+    /// The JWE Protected Header's extra members as JSON text (RFC 7516 §2).
+    #[uniffi(default = None)]
+    pub protected_header: Option<String>,
+    /// The JWE Shared Unprotected Header as JSON text (RFC 7516 §7.2.1 `unprotected`).
+    #[uniffi(default = None)]
+    pub shared_unprotected_header: Option<String>,
+    /// The JWE AAD (RFC 7516 §7.2.1 `aad`), JSON only. Secret (ADR 0030 §7).
+    #[uniffi(default = None)]
+    pub aad: Option<Vec<u8>>,
+    /// Compress with `zip: DEF` (RFC 7516 §4.1.3); `true` fails with `UnsupportedAlgorithm` in the
+    /// bindings, built without the core's `deflate` feature (ADR 0030 §4, ADR 0034 §3).
+    #[uniffi(default = false)]
+    pub compress: bool,
+    /// The JWE Per-Recipient Unprotected Header as JSON text (RFC 7516 §7.2.1 `header`).
+    #[uniffi(default = None)]
+    pub header: Option<String>,
+    /// Agreement PartyUInfo for ECDH-ES (RFC 7518 §4.6.1.2).
+    #[uniffi(default = None)]
+    pub apu: Option<Vec<u8>>,
+    /// Agreement PartyVInfo for ECDH-ES (RFC 7518 §4.6.1.3).
+    #[uniffi(default = None)]
+    pub apv: Option<Vec<u8>>,
+    /// The PBES2 iteration count (RFC 7518 §4.8.1.2). `None`: the core default (ADR 0023).
+    #[uniffi(default = None)]
+    pub p2c: Option<u32>,
+    /// The PBES2 salt input length in octets (RFC 7518 §4.8.1.1). `None`: the core default.
+    #[uniffi(default = None)]
+    pub p2s_len: Option<u32>,
+}
+
+impl From<JweEncryptWithKeyOptions> for surface::JweEncryptWithKeyOptions {
+    fn from(v: JweEncryptWithKeyOptions) -> Self {
+        Self {
+            enc: v.enc,
+            protected_header: v.protected_header,
+            shared_unprotected_header: v.shared_unprotected_header,
+            aad: v.aad.map(SecretBytes::from),
+            compress: v.compress,
+            header: v.header,
+            apu: v.apu,
+            apv: v.apv,
+            p2c: v.p2c,
+            p2s_len: v.p2s_len,
+        }
+    }
+}
+
 /// Options of `jwe_decrypt_compact`, `jwe_decrypt_json` and the nested JWT decrypt operations
 /// (RFC 7516 §5.2; ADR 0023, ADR 0050).
 #[derive(uniffi::Record)]

@@ -27,6 +27,11 @@ import java.nio.charset.CodingErrorAction
  *   isn't a `PolyjoseException` (a harness bug, an `IllegalArgumentException`) is a `fail`;
  * - a `PolyjoseException` is the library's outcome, compared by `code()`, never by class name or
  *   message (ADR 0030 §5; implementer note 8).
+ *
+ * The key mode (conformance/README.md "Key mode"; ADR 0075 §2): every vector that passed and has a
+ * key-object form runs a second time with `Key`/`KeySet` objects and the `…WithKey` operations, and
+ * its outcome must equal the text-mode one. The comparison is in [ResultsDocument.keyModeEqual] and
+ * [ResultsDocument.keyModeFailures], never in the results file, which stays the text-mode run.
  */
 object Runner {
     /** The vector feature names the binding build enables: none, the core defaults (ADR 0034 §3, ADR 0056). */
@@ -46,9 +51,10 @@ object Runner {
         check(read.isNotEmpty()) { "no vector file was read (${inputs.size} found); an empty corpus fails (ADR 0060 §3)" }
         check(inputs.map { it.path }.toSet().size == inputs.size) { "a vector path was given twice" }
         val schema = Schema(Json.parseValue(schemaJson))
+        val keyMode = KeyModeReport()
         val results = inputs.map { input ->
             when (input) {
-                is VectorBytes -> runOne(input, schema)
+                is VectorBytes -> runOne(input, schema, keyMode)
                 is VectorUnreadable -> VectorResult(input.id, null, null, Status.FAIL, null, "${input.path}: ${input.problem}")
             }
         }.sortedWith(compareBy(VectorsDigest.UNSIGNED_BYTES) { it.id.toByteArray(Charsets.UTF_8) })
@@ -59,10 +65,38 @@ object Runner {
             errorCodes = errorCodes(),
             vectorsDigest = VectorsDigest.of(read),
             results = results,
+            keyModeEqual = keyMode.equal,
+            keyModeFailures = keyMode.failures,
         )
     }
 
-    private fun runOne(file: VectorBytes, schema: Schema): VectorResult {
+    /** The key-mode comparisons of one run. */
+    private class KeyModeReport {
+        var equal = 0
+        val failures = mutableListOf<String>()
+    }
+
+    /** Runs a passing vector in key mode and records whether its outcome is [passed] (README "Key mode"). */
+    private fun keyMode(file: VectorBytes, vector: Map<String, Any?>, text: JsonText, passed: Outcome, report: KeyModeReport) {
+        val outcome = try {
+            Operations.executeKeyMode(vector, text) ?: return
+        } catch (e: HarnessError) {
+            report.failures += "${file.path}: key mode: ${e.message}"
+            return
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (e: Throwable) {
+            report.failures += "${file.path}: key mode: exception ${e.javaClass.name}: ${e.message}"
+            return
+        }
+        if (Operations.sameOutcome(outcome, passed)) {
+            report.equal++
+        } else {
+            report.failures += "${file.path}: key mode: key objects give ${Operations.render(outcome)}, JWK text gives ${Operations.render(passed)}"
+        }
+    }
+
+    private fun runOne(file: VectorBytes, schema: Schema, keyMode: KeyModeReport): VectorResult {
         var op: String? = null
         var source: String? = null
         fun fail(problem: String, actual: Actual? = null) =
@@ -97,7 +131,12 @@ object Runner {
             val outcome = Operations.execute(vector, text)
             val actual = if (outcome is Outcome.Ok) Actual(true, null) else Actual(false, (outcome as Outcome.Err).code)
             val mismatch = Operations.compare(vector["expect"] as Map<*, *>, outcome)
-            if (mismatch == null) VectorResult(file.id, source, op, Status.PASS, actual, null) else fail(mismatch, actual)
+            if (mismatch == null) {
+                keyMode(file, vector, text, outcome, keyMode)
+                VectorResult(file.id, source, op, Status.PASS, actual, null)
+            } else {
+                fail(mismatch, actual)
+            }
         } catch (e: HarnessError) {
             fail(e.message ?: "harness error")
         } catch (e: VirtualMachineError) {
@@ -154,7 +193,11 @@ class VectorResult(
     }
 }
 
-/** The ADR 0034 §2 results file, with `vectors_digest` (ADR 0060 §1). */
+/**
+ * The ADR 0034 §2 results file, with `vectors_digest` (ADR 0060 §1). [keyModeEqual] counts the
+ * passing vectors whose key mode gave the text-mode outcome, and [keyModeFailures] names the
+ * others (conformance/README.md "Key mode"); neither is written to the file.
+ */
 class ResultsDocument(
     val runner: String,
     val polyjose: String,
@@ -162,6 +205,8 @@ class ResultsDocument(
     val errorCodes: List<String>,
     val vectorsDigest: String,
     val results: List<VectorResult>,
+    val keyModeEqual: Int = 0,
+    val keyModeFailures: List<String> = emptyList(),
 ) {
     val passed: Int get() = results.count { it.status == Status.PASS }
     val skipped: Int get() = results.count { it.status == Status.SKIPPED }

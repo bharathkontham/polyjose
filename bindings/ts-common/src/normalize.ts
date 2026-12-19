@@ -203,14 +203,59 @@ function jsonText(v: unknown, ancestors: Set<object>): string | undefined {
 }
 
 /**
+ * The marks every copy of the facade puts on its key objects' prototypes (ADR 0075 §1). A copy of
+ * `@polyjose/node` and one of `@polyjose/wasm` in one program each have their own `Key` class; a
+ * key object of the other one carries the mark, so it is refused as `InvalidKey`, not as a host
+ * `TypeError` (ADR 0076 §3), and one given where no key object goes gets {@link notHere}.
+ */
+export const KEY_MARK = Symbol.for("dev.polyjose.Key");
+export const KEY_SET_MARK = Symbol.for("dev.polyjose.KeySet");
+
+/**
+ * Whether a prototype of `v` (an API's subclass, then the exported class: at most a few levels)
+ * carries `mark` as an own data member. Read with descriptors only, so no caller getter runs.
+ */
+export function hasMark(v: unknown, mark: symbol): boolean {
+  if (typeof v !== "object" || v === null) return false;
+  try {
+    let proto: unknown = Object.getPrototypeOf(v);
+    for (let depth = 0; depth < 4 && typeof proto === "object" && proto !== null; depth++) {
+      const d = Object.getOwnPropertyDescriptor(proto, mark);
+      if (d !== undefined) return "value" in d && d.value === true;
+      proto = Object.getPrototypeOf(proto);
+    }
+    return false;
+  } catch {
+    return false; // a Proxy whose trap throws is no key object
+  }
+}
+
+/**
+ * The arguments that take a key object (ADR 0075 §2), for the `TypeError` of one given anywhere
+ * else: every other JWK or JWK Set argument (multi-signer JWS, JSON and multi-recipient JWE
+ * encryption, nested encryption, the JWK utilities) takes JWK text only.
+ */
+const KEY_OBJECT_ARGUMENTS =
+  "a Key goes in the key of jwsSignCompact, jwsVerifyCompact, jwsVerifyJson, jweDecryptCompact, jweDecryptJson, jwtSign and jwtVerify, " +
+  "the decryptKey and key of jwtDecryptNested, the decryptKey of jwtDecryptNestedWithJwks, and the key of the only recipient of jweEncryptCompact; " +
+  "a KeySet goes in the jwks of jwtVerifyWithJwks and jwtDecryptNestedWithJwks";
+
+/** The `TypeError` of a key object at `at`, an argument that takes JWK text only, or `undefined`. */
+function notHere(v: unknown, at: string): TypeError | undefined {
+  const kind = hasMark(v, KEY_MARK) ? "Key" : hasMark(v, KEY_SET_MARK) ? "KeySet" : undefined;
+  return kind === undefined ? undefined : new TypeError(`polyjose: ${at} does not take a ${kind} (JWK text or a plain object only): ${KEY_OBJECT_ARGUMENTS}`);
+}
+
+/**
  * JSON text (ADR 0030 §2): a string is passed through unchanged (so member order and number
  * spelling reach the core's strict parser as written); a plain object is serialised by
  * {@link jsonText}, the `JSON.stringify` text of its own plain data, with no `toJSON` consulted
- * and nothing read through a prototype (0013 F09).
+ * and nothing read through a prototype (0013 F09). A key object here is a `TypeError` that names
+ * the arguments taking one.
  */
 export function json(v: unknown, at: string): string {
   if (typeof v === "string") return v;
-  if (!isPlainObject(v)) throw fail(at, "JSON text or a plain object");
+  if (!isPlainObject(v)) throw notHere(v, at) ?? fail(at, "JSON text or a plain object");
   try {
     return jsonText(v, new Set()) ?? "{}";
   } catch {

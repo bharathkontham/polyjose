@@ -23,6 +23,11 @@ import Polyjose
 ///   `jwt.issue` claims keep their member order (ADR 0027 §1; implementer note 4);
 /// - the clock is the vector's `now`, always (ADR 0028 §4): the runner never reads `Date()`;
 /// - a boolean policy member set to `false` keeps the default (implementer note 6).
+///
+/// Key mode (conformance/README.md "Key mode"; ADR 0075 §2): each vector that passed, and whose
+/// operation has a key-object form, runs a second time with `Key.fromJwk` / `KeySet.fromJwks` and
+/// the `…WithKey` / `…WithKeySet` operations, and its outcome must equal the JWK-text one. The
+/// comparison is ``Result/keyMode``; the results document is the text-mode run only.
 struct ConformanceRunner {
     /// One ADR 0034 §2 result. `reason` is the skip reason, or a failure message.
     struct Result: Sendable {
@@ -35,6 +40,9 @@ struct ConformanceRunner {
         let actualError: String?
         let hasActual: Bool
         let reason: String?
+        /// The key-mode comparison of a passing vector with a key-object form; nil otherwise.
+        /// Never written to the results document.
+        var keyMode: KeyMode? = nil
 
         /// The results entry (conformance/schema/results.schema.json `result`).
         var json: JSONValue {
@@ -51,6 +59,18 @@ struct ConformanceRunner {
             Result(id: id, op: op, status: .fail, actualError: nil, hasActual: false, reason: reason)
         }
     }
+
+    /// The key-mode comparison of one vector (conformance/README.md "Key mode").
+    enum KeyMode: Sendable, Equatable {
+        /// The key-object outcome equals the JWK-text one.
+        case equal
+        /// They differ, or the key-mode run failed: both outcomes, or the failure.
+        case differs(String)
+    }
+
+    /// How the runner passes keys: JWK text to the JWK operations, or key objects to the
+    /// `…WithKey` / `…WithKeySet` operations (conformance/README.md "Key mode").
+    enum Mode: Sendable { case text, key }
 
     /// The vector feature names this build enables. The binding configuration for 0.1.0 is the
     /// core's default features: no `fixed-rng` (ADR 0005), no `deflate` (ADR 0030 §4, ADR 0034 §3).
@@ -101,11 +121,15 @@ struct ConformanceRunner {
                     id: file.id, op: op, status: .skipped, actualError: nil, hasActual: false,
                     reason: "feature:\(skip.joined(separator: ","))")
             }
-            let outcome = try execute(vector, text)
+            guard let outcome = try execute(vector, text, .text) else {
+                throw HarnessError("operation `\(vector.operation)` has no JWK-text form")
+            }
             if let mismatch = compare(vector.expect, outcome) { return fail(mismatch, outcome) }
             let error: String?
             if case .failure(let code) = outcome { error = code } else { error = nil }
-            return Result(id: file.id, op: op, status: .pass, actualError: error, hasActual: true, reason: nil)
+            var result = Result(id: file.id, op: op, status: .pass, actualError: error, hasActual: true, reason: nil)
+            result.keyMode = keyMode(vector, text, passed: outcome)
+            return result
         } catch let e as HarnessError {
             return fail(e.message)
         } catch {
@@ -160,6 +184,37 @@ private final class Outputs {
 private enum Outcome {
     case success(Outputs)
     case failure(String)
+
+    /// For messages: `ok <outputs>` or `error <code>`.
+    var rendered: String {
+        switch self {
+        case .success(let out): return "ok \(JSONValue.object(out.members))"
+        case .failure(let code): return "error \(code)"
+        }
+    }
+
+    /// The same outputs as JSON values, or the same error code.
+    static func same(_ a: Outcome, _ b: Outcome) -> Bool {
+        switch (a, b) {
+        case (.success(let x), .success(let y)): return JSONValue.equal(.object(x.members), .object(y.members))
+        case (.failure(let x), .failure(let y)): return x == y
+        default: return false
+        }
+    }
+}
+
+/// Whether a vector has a key-object form (conformance/README.md "Key mode"; ADR 0075 §2): every
+/// `jwk.thumbprint`, `jws.verify`, `jwe.decrypt` and JWT vector, a compact `jws.sign`, and a
+/// compact `jwe.encrypt` for one recipient. Multi-signer JWS and JSON or multi-recipient JWE keep
+/// JWK text; the other operations take no key.
+private func hasKeyForm(_ vector: Vector) -> Bool {
+    let compact = vector.input["serialization"]?.stringValue == "compact"
+    switch vector.operation {
+    case "jwk.thumbprint", "jws.verify", "jwe.decrypt", "jwt.validate", "jwt.issue": return true
+    case "jws.sign": return compact
+    case "jwe.encrypt": return compact && vector.input["recipients"]?.arrayValue?.count == 1
+    default: return false
+    }
 }
 
 /// The rules tying members together that the schema can't state, as the Rust runner's
@@ -335,22 +390,49 @@ private let unboundMembers: [String: [String]] = [
 /// (ADR 0034 §6).
 private let useWithPayload = Data("polyjose".utf8)
 
+/// A key object from the vector's JWK text, built where the text-mode call would parse it, with
+/// no `alg` (the vectors bind keys by their JWK `alg`): a refusal is the outcome.
+private func key(_ jwk: String) throws -> Key {
+    try lib { try Key.fromJwk(jwk: jwk) }
+}
+
+/// A key set object from the vector's JWK Set text: a refusal is the outcome.
+private func keySet(_ jwks: String) throws -> KeySet {
+    try lib { try KeySet.fromJwks(jwks: jwks) }
+}
+
 extension ConformanceRunner {
-    /// Runs the vector's operation; a library refusal is the outcome.
-    fileprivate func execute(_ vector: Vector, _ text: JSONText) throws -> Outcome {
+    /// Runs the vector's operation in `mode`; a library refusal is the outcome. Nil in key mode
+    /// when the vector has no key-object form.
+    fileprivate func execute(_ vector: Vector, _ text: JSONText, _ mode: Mode) throws -> Outcome? {
+        if mode == .key, !hasKeyForm(vector) { return nil }
         let out = Outputs()
         do {
-            try dispatch(vector, text, out)
+            try dispatch(vector, text, out, mode)
         } catch let e as LibraryError {
             return .failure(e.code)
         }
         return .success(out)
     }
 
+    /// The key mode of a vector that passed with `passed` (conformance/README.md "Key mode"): nil
+    /// without a key-object form, else whether the key-object outcome is the same.
+    fileprivate func keyMode(_ vector: Vector, _ text: JSONText, passed: Outcome) -> KeyMode? {
+        do {
+            guard let outcome = try execute(vector, text, .key) else { return nil }
+            return Outcome.same(outcome, passed)
+                ? .equal : .differs("key objects give \(outcome.rendered), JWK text gives \(passed.rendered)")
+        } catch let e as HarnessError {
+            return .differs("key mode: \(e.message)")
+        } catch {
+            return .differs("key mode: exception in the runner or the binding: \(String(reflecting: error))")
+        }
+    }
+
     /// One handler per schema operation, each mirroring the Rust runner's function of the same
     /// name (`run_jws_sign`, `run_jwe_decrypt`, ...) and the JS runner's handler. The Swift call it
     /// maps to (ADR 0030 §4) is named in each comment.
-    private func dispatch(_ vector: Vector, _ text: JSONText, _ out: Outputs) throws {
+    private func dispatch(_ vector: Vector, _ text: JSONText, _ out: Outputs, _ mode: Mode) throws {
         let input = vector.input
         let expect = vector.expect
         switch vector.operation {
@@ -364,10 +446,14 @@ extension ConformanceRunner {
             out["bytes_hex"] = .string(hexEncode(try lib { try base64urlDecode(text: b64u) }))
         case "jwk.thumbprint":
             // jwkThumbprint + jwkThumbprintUri (RFC 7638 §3, RFC 9278 §3). The hash is passed as
-            // given and an absent one as nil, the core default (ADR 0054 §9).
+            // given and an absent one as nil, the core default (ADR 0054 §9). Key mode: the key
+            // object's thumbprint(hash); a key object has no URI member, so the URI stays text.
             let hash = try input["hash"].map { try str($0, "hash") }
             let jwk = try at(text, ["input", "jwk"])
-            out["thumbprint"] = .string(try lib { try jwkThumbprint(jwk: jwk, hash: hash) })
+            out["thumbprint"] = .string(
+                mode == .key
+                    ? try lib { try key(jwk).thumbprint(hash: hash) }
+                    : try lib { try jwkThumbprint(jwk: jwk, hash: hash) })
             out["thumbprint_uri"] = .string(try lib { try jwkThumbprintUri(jwk: jwk, hash: hash) })
         case "jwks.select":
             // jwksSelect(jwks, JwkSelector { kid, alg, keyUse }) (RFC 7517 §5; ADR 0054 §1-§4, §9):
@@ -381,10 +467,11 @@ extension ConformanceRunner {
             let selected = try lib { try jwksSelect(jwks: jwks, selector: selector) }
             out["jwk"] = try parseOutput(selected, "the selected JWK")
         case "jws.sign":
-            try jwsSign(input, expect, text, out)
+            try jwsSign(input, expect, text, out, mode)
         case "jws.verify":
             // jwsVerifyCompact (string) / jwsVerifyJson (object, as its text); RFC 7515 §5.2.
-            let key = try at(text, ["input", "key"])
+            // Key mode: jwsVerifyCompactWithKey / jwsVerifyJsonWithKey.
+            let jwk = try at(text, ["input", "key"])
             let options = JwsVerifyOptions(
                 allowedAlgs: try strs(input["allowed_algs"], "allowed_algs"),
                 detachedPayload: try input["detached_payload_b64u"].map { try decode($0, "detached_payload_b64u") },
@@ -392,10 +479,16 @@ extension ConformanceRunner {
                 maxSignatures: try count(input["max_signatures"], "max_signatures"))
             let verified: JwsVerified
             if let token = input["jws"]?.stringValue {
-                verified = try lib { try jwsVerifyCompact(token: token, key: key, options: options) }
+                verified =
+                    mode == .key
+                    ? try lib { try jwsVerifyCompactWithKey(token: token, key: try key(jwk), options: options) }
+                    : try lib { try jwsVerifyCompact(token: token, key: jwk, options: options) }
             } else {
                 let jws = try at(text, ["input", "jws"])
-                verified = try lib { try jwsVerifyJson(jws: jws, key: key, options: options) }
+                verified =
+                    mode == .key
+                    ? try lib { try jwsVerifyJsonWithKey(jws: jws, key: try key(jwk), options: options) }
+                    : try lib { try jwsVerifyJson(jws: jws, key: jwk, options: options) }
             }
             out["payload_b64u"] = .string(base64urlEncode(data: verified.payload))
             out["alg"] = .string(verified.alg)
@@ -444,30 +537,37 @@ extension ConformanceRunner {
             out["shape"] = try generatedShape(jwk, unboundMembers)
             try echoUseWith(jwk, expect, out)
         case "jwe.encrypt":
-            try jweEncrypt(input, expect, text, out)
+            try jweEncrypt(input, expect, text, out, mode)
         case "jwe.decrypt":
             // jweDecryptCompact (string) / jweDecryptJson (object, as its text); RFC 7516 §5.2.
-            let key = try at(text, ["input", "key"])
+            // Key mode: jweDecryptCompactWithKey / jweDecryptJsonWithKey.
+            let jwk = try at(text, ["input", "key"])
             let options = try jweDecryptOptions(input)
             let decrypted: JweDecrypted
             if let token = input["jwe"]?.stringValue {
-                decrypted = try lib { try jweDecryptCompact(token: token, key: key, options: options) }
+                decrypted =
+                    mode == .key
+                    ? try lib { try jweDecryptCompactWithKey(token: token, key: try key(jwk), options: options) }
+                    : try lib { try jweDecryptCompact(token: token, key: jwk, options: options) }
             } else {
                 let jwe = try at(text, ["input", "jwe"])
-                decrypted = try lib { try jweDecryptJson(jwe: jwe, key: key, options: options) }
+                decrypted =
+                    mode == .key
+                    ? try lib { try jweDecryptJsonWithKey(jwe: jwe, key: try key(jwk), options: options) }
+                    : try lib { try jweDecryptJson(jwe: jwe, key: jwk, options: options) }
             }
             out["plaintext_b64u"] = .string(base64urlEncode(data: decrypted.plaintext))
             out["recipient"] = .number(Double(decrypted.recipientIndex))
         case "jwt.validate":
             // jwtVerify / jwtVerifyWithJwks, or jwtDecryptNested(WithJwks) with `decrypt` (RFC 7519 §7.2).
             let token = try str(input["token"], "token")
-            let verified = try jwtValidate(input, ["input"], token, text)
+            let verified = try jwtValidate(input, ["input"], token, text, mode)
             out["claims"] = try parseOutput(verified.claims, "the validated claims")
             out["alg"] = .string(verified.alg)
             // ADR 0029 §4: present exactly when a key set verified; 0 is an index (note 2).
             if let index = verified.keyIndex { out["key_index"] = .number(Double(index)) }
         case "jwt.issue":
-            try jwtIssue(input, expect, text, out)
+            try jwtIssue(input, expect, text, out, mode)
         case "util.decode_protected_header":
             // decodeProtectedHeaderUnverified(token) (ADR 0069 §1; RFC 7515 §7.1, RFC 7516 §7.1):
             // `header` = the returned JSON text, parsed.
@@ -491,8 +591,9 @@ extension ConformanceRunner {
         }
     }
 
-    /// jws.sign → jwsSignCompact / jwsSignFlattened / jwsSignGeneral (RFC 7515 §5.1, §7).
-    private func jwsSign(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs) throws {
+    /// jws.sign → jwsSignCompact / jwsSignFlattened / jwsSignGeneral (RFC 7515 §5.1, §7). Key mode
+    /// (compact only): jwsSignCompactWithKey, and the round trip with jwsVerifyCompactWithKey.
+    private func jwsSign(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs, _ mode: Mode) throws {
         let serialization = try str(input["serialization"], "serialization")
         let payload = try decode(input["payload_b64u"], "payload_b64u")
         let detached = isTrue(input["detached"])
@@ -509,7 +610,10 @@ extension ConformanceRunner {
         switch serialization {
         case "compact":
             let options = JwsSignOptions(protectedB64u: first.protectedB64u, detached: detached)
-            signed = try lib { try jwsSignCompact(payload: payload, key: first.key, options: options) }
+            signed =
+                mode == .key
+                ? try lib { try jwsSignCompactWithKey(payload: payload, key: try key(first.key), options: options) }
+                : try lib { try jwsSignCompact(payload: payload, key: first.key, options: options) }
         case "flattened":
             signed = try lib { try jwsSignFlattened(payload: payload, signer: first, detached: detached) }
         default:
@@ -530,20 +634,24 @@ extension ConformanceRunner {
         guard shapeOK else {
             throw HarnessError("round trip: the output is not a \(serialization) JWS with \(signers.count) signature(s)")
         }
-        let key = try at(text, ["expect", "verify_with", "key"])
+        let jwk = try at(text, ["expect", "verify_with", "key"])
         let options = JwsVerifyOptions(
             allowedAlgs: try strs(verifyWith["allowed_algs"], "allowed_algs"), detachedPayload: detached ? payload : nil)
         let verified = try check("round trip: the signed JWS does not verify with verify_with") {
-            serialization == "compact"
-                ? try jwsVerifyCompact(token: signed, key: key, options: options)
-                : try jwsVerifyJson(jws: signed, key: key, options: options)
+            if mode == .key { return try jwsVerifyCompactWithKey(token: signed, key: try Key.fromJwk(jwk: jwk), options: options) }
+            return serialization == "compact"
+                ? try jwsVerifyCompact(token: signed, key: jwk, options: options)
+                : try jwsVerifyJson(jws: signed, key: jwk, options: options)
         }
         guard verified.payload == payload else { throw HarnessError("round trip: the verified payload is not the signed one") }
         out["verify_with"] = verifyWith
     }
 
-    /// jwe.encrypt → jweEncryptCompact / jweEncryptJson(form) (RFC 7516 §5.1, §7).
-    private func jweEncrypt(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs) throws {
+    /// jwe.encrypt → jweEncryptCompact / jweEncryptJson(form) (RFC 7516 §5.1, §7). Key mode
+    /// (compact, one recipient): jweEncryptCompactWithKey with the recipient's key object and `alg`,
+    /// every other member of the options and of the recipient in a `JweEncryptWithKeyOptions`, and
+    /// the round trip with jweDecryptCompactWithKey.
+    private func jweEncrypt(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs, _ mode: Mode) throws {
         if input.has("rng_b64u") || input.has("protected_b64u") {
             throw HarnessError("a reproducible encryption (rng_b64u, protected_b64u) is not in the binding API (ADR 0005)")
         }
@@ -568,10 +676,25 @@ extension ConformanceRunner {
             sharedUnprotectedHeader: text.text(["input", "unprotected"]),
             aad: try input["aad_b64u"].map { try decode($0, "aad_b64u") },
             compress: isTrue(input["compress"]))
-        let encrypted = try lib {
-            serialization == "compact"
-                ? try jweEncryptCompact(plaintext: plaintext, options: options)
-                : try jweEncryptJson(plaintext: plaintext, options: options, form: serialization)
+        let encrypted: String
+        if mode == .key {
+            guard recipients.count == 1, let recipient = recipients.first else {
+                throw HarnessError("the key mode encrypts to exactly one recipient")
+            }
+            let withKey = JweEncryptWithKeyOptions(
+                enc: options.enc, protectedHeader: options.protectedHeader,
+                sharedUnprotectedHeader: options.sharedUnprotectedHeader, aad: options.aad, compress: options.compress,
+                header: recipient.header, apu: recipient.apu, apv: recipient.apv, p2c: recipient.p2c, p2sLen: recipient.p2sLen)
+            let recipientKey = try key(recipient.key)
+            encrypted = try lib {
+                try jweEncryptCompactWithKey(plaintext: plaintext, key: recipientKey, alg: recipient.alg, options: withKey)
+            }
+        } else {
+            encrypted = try lib {
+                serialization == "compact"
+                    ? try jweEncryptCompact(plaintext: plaintext, options: options)
+                    : try jweEncryptJson(plaintext: plaintext, options: options, form: serialization)
+            }
         }
         let jwe: JSONValue =
             serialization == "compact" ? .string(encrypted) : try parseOutput(encrypted, "the encrypted JSON JWE")
@@ -589,14 +712,15 @@ extension ConformanceRunner {
         guard shapeOK else {
             throw HarnessError("round trip: the output is not a \(serialization) JWE with \(recipients.count) recipient(s)")
         }
-        let key = try at(text, ["expect", "decrypt_with", "key"])
+        let jwk = try at(text, ["expect", "decrypt_with", "key"])
         let policy = JweDecryptOptions(
             allowedAlgs: try strs(decryptWith["allowed_algs"], "allowed_algs"),
             allowedEnc: try strs(decryptWith["allowed_enc"], "allowed_enc"))
         let decrypted = try check("round trip: the encrypted JWE does not decrypt with decrypt_with") {
-            serialization == "compact"
-                ? try jweDecryptCompact(token: encrypted, key: key, options: policy)
-                : try jweDecryptJson(jwe: encrypted, key: key, options: policy)
+            if mode == .key { return try jweDecryptCompactWithKey(token: encrypted, key: try Key.fromJwk(jwk: jwk), options: policy) }
+            return serialization == "compact"
+                ? try jweDecryptCompact(token: encrypted, key: jwk, options: policy)
+                : try jweDecryptJson(jwe: encrypted, key: jwk, options: policy)
         }
         guard decrypted.plaintext == plaintext else {
             throw HarnessError("round trip: the decrypted plaintext is not the encrypted one")
@@ -606,9 +730,10 @@ extension ConformanceRunner {
 
     /// jwt.issue → jwtSign, then jwtEncryptNested with `encrypt` (RFC 7519 §7.1; ADR 0027 §7-§8).
     /// Exactly the calls of the README "Binding runners" table, in order, and none of the
-    /// runner's own (no jwkParse pre-check).
-    private func jwtIssue(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs) throws {
-        let key = try at(text, ["input", "key"])
+    /// runner's own (no jwkParse pre-check). Key mode: jwtSignWithKey, and the `validate` round
+    /// trip with key objects; the nested encryption keeps JWK text (ADR 0075 §2).
+    private func jwtIssue(_ input: JSONValue, _ expect: JSONValue, _ text: JSONText, _ out: Outputs, _ mode: Mode) throws {
+        let jwk = try at(text, ["input", "key"])
         let claims = try at(text, ["input", "claims"])
         let encrypt = input["encrypt"].flatMap { $0.isObject ? $0 : nil }
         let encryptKey = try encrypt.map { _ in try at(text, ["input", "encrypt", "key"]) }
@@ -621,7 +746,10 @@ extension ConformanceRunner {
             if case .null = value { omitTyp = true } else { typ = try str(value, "typ") }
         }
         let options = JwtSignOptions(alg: alg, typ: typ, omitTyp: omitTyp)
-        var token = try lib { try jwtSign(claims: claims, key: key, options: options) }
+        var token =
+            mode == .key
+            ? try lib { try jwtSignWithKey(claims: claims, key: try key(jwk), options: options) }
+            : try lib { try jwtSign(claims: claims, key: jwk, options: options) }
         var parts = 3
         if let encrypt, let encryptKey {
             let signed = token
@@ -638,7 +766,7 @@ extension ConformanceRunner {
             // Round trip (Rust `check_jwt_issue_round_trip`): validates, with the issued alg and claims.
             let verified: JwtVerified
             do {
-                verified = try jwtValidate(validate, ["input", "validate"], token, text)
+                verified = try jwtValidate(validate, ["input", "validate"], token, text, mode)
             } catch let e as LibraryError {
                 throw HarnessError("round trip: the issued token does not validate with `validate` (\(e.code))")
             }
@@ -799,12 +927,39 @@ extension ConformanceRunner {
 
     /// Validates `token` with a `jwt.validate` input or a `jwt.issue` `validate` object at `base`
     /// (Rust `jwt_validation` + `jwt_verify`): the four calls are chosen by `decrypt` and by `key`
-    /// vs `jwks` (ADR 0030 §4). A nested JWT's result is its inner JWT.
-    private func jwtValidate(_ object: JSONValue, _ base: [PathStep], _ token: String, _ text: JSONText) throws -> JwtVerified {
+    /// vs `jwks` (ADR 0030 §4). A nested JWT's result is its inner JWT. Key mode: the four
+    /// `…WithKey` / `…WithKeySet` forms, the decrypt key built first, then the verify key or set.
+    private func jwtValidate(
+        _ object: JSONValue, _ base: [PathStep], _ token: String, _ text: JSONText, _ mode: Mode
+    ) throws -> JwtVerified {
         let options = try jwtVerifyOptions(object)
         let decrypt = object["decrypt"].flatMap { $0.isObject ? $0 : nil }
         let jwks = text.text(base + ["jwks"])
         let keys = try jwks ?? at(text, base + ["key"])
+        if mode == .key {
+            if let decrypt {
+                let decryptKey = try key(try at(text, base + ["decrypt", "key"]))
+                let decryptOptions = try jweDecryptOptions(decrypt)
+                if jwks == nil {
+                    let verifyKey = try key(keys)
+                    return try lib {
+                        try jwtDecryptNestedWithKey(
+                            token: token, decryptKey: decryptKey, decryptOptions: decryptOptions, key: verifyKey, options: options)
+                    }.inner
+                }
+                let set = try keySet(keys)
+                return try lib {
+                    try jwtDecryptNestedWithKeySet(
+                        token: token, decryptKey: decryptKey, decryptOptions: decryptOptions, keySet: set, options: options)
+                }.inner
+            }
+            if jwks == nil {
+                let verifyKey = try key(keys)
+                return try lib { try jwtVerifyWithKey(token: token, key: verifyKey, options: options) }
+            }
+            let set = try keySet(keys)
+            return try lib { try jwtVerifyWithKeySet(token: token, keySet: set, options: options) }
+        }
         if let decrypt {
             let decryptKey = try at(text, base + ["decrypt", "key"])
             let decryptOptions = try jweDecryptOptions(decrypt)

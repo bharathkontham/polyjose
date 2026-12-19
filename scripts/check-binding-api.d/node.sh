@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2154 # sourced by scripts/check-binding-api.sh, which reads MODE_KINDS
-# and sets repo, mode_scratch and mode_inventory
+# and sets repo, mode_scratch and mode_inventory, and defines inventory_for
 # Mode "node" of scripts/check-binding-api.sh: the @polyjose/node package, bindings/node (feature
 # 0007 T03; ADR 0030 §2, §4, §8; ADR 0031 §2; ADR 0047). It reads the declarations the package
 # build generates (bindings/node/scripts/build.sh; all git-ignored), as text:
@@ -11,11 +11,16 @@
 #      as in the js mode, mode_expect reads the inventory's `= false` fields as optional;
 #   2. the package's public index.d.ts (tsc output of src/index.ts): the names it exports (the
 #      `export declare const` list, `export declare function`, `export { ... } from`) must be the
-#      inventory's operations that exist in node (none marked `only` other modes) plus the host
-#      idiom of NODE_INDEX_IDIOM, and it must re-export the facade's records
+#      names of the facade it re-exports, the inventory's operations and objects that exist in
+#      mode js (an adapter export marked for node but not js, such as keyFromJwk, is not
+#      re-exported, ADR 0075 §2), plus the host idiom of NODE_INDEX_IDIOM (a type alias such as
+#      `export type Key = KeyObject;` adds no value name), and it must re-export
+#      the facade's records
 #      (`export type * from "./facade/api.js"`; their names are the js mode's,
 #      checked on the same bindings/ts-common sources). A difference is reported as an `error` line that
-#      names index.d.ts;
+#      names index.d.ts. binding.d.ts's classes (`export declare class`, the adapter's handles for
+#      the facade's key objects) are not public API and are not reported; that the package does not
+#      export them is this index check;
 #   3. the error codes, in order: the ERROR_CODES tuple of facade/error-codes.d.ts, the copy of the
 #      facade the package ships and index.d.ts re-exports (ADR 0030 §5).
 # The mode builds nothing (napi build is a full cargo release build). Without node, without the
@@ -95,6 +100,10 @@ inblock {
   inblock = 1
   next
 }
+# An adapter class (see the header): skipped to its closing brace.
+inclass && /^}/ { inclass = 0; next }
+inclass { next }
+/^export declare class [A-Za-z_$][A-Za-z0-9_$]* \{[ \t]*$/ { inclass = 1; next }
 /^export/ { print "error " at() ": unsupported export form: " $0 }
 END { if (!ops) print "error binding.d.ts: no export declare function (has the napi-rs layout changed?)" }
 AWK
@@ -137,6 +146,8 @@ function names(s,    i, c, prev, depth, name, expect, quote) {
   next
 }
 /^export type \* from "\.\/facade\/api\.js";[ \t]*$/ { reexport = 1; next }
+# A type alias (`export type Key = KeyObject;`, the key object classes' type names) adds no value.
+/^export type [A-Za-z_$][A-Za-z0-9_$]* = [^;]*;[ \t]*$/ { next }
 /^export \{[^}]*\} from "[^"]*";[ \t]*$/ {
   s = $0; sub(/^export \{/, "", s); sub(/\}.*/, "", s)
   n = split(s, part, ",")
@@ -156,7 +167,7 @@ AWK
   sed -n 's/^value //p' "$mode_scratch/index" | sort >"$mode_scratch/index.values"
   sort "$mode_scratch/index.values" | uniq -d | sed 's/^/error index.d.ts: exports twice: /' >>"$out"
   {
-    sed -n 's/^op //p' "$mode_inventory"
+    inventory_for js | sed -n -e 's/^op //p' -e 's/^object //p'
     printf '%s\n' "$NODE_INDEX_IDIOM" | tr ' ' '\n'
   } | sort -u >"$mode_scratch/index.expected"
   sort -u "$mode_scratch/index.values" >"$mode_scratch/index.values.u"

@@ -100,6 +100,31 @@ final class MlDsaTests: XCTestCase {
         XCTAssertNil(outcome.failure)
     }
 
+    /// Key objects (ADR 0075, ADR 0078 §6, ADR 0081 §6) on a 512 KiB `Thread`: `Key.fromJwk` of the
+    /// RFC 9964 Appendix A.1 ML-DSA-87 private JWK, a compact JWS and a JWT signed with it
+    /// (RFC 7515 §7.1, RFC 7519 §7.1), each verified twice with one public key object (the second
+    /// verify reuses that object's key), then `close()`. A crash here is a blocking finding.
+    func testMlDsa87KeyObjectOnA512KiBThread() throws {
+        let vectors = try XCTUnwrap(Bundle.module.url(forResource: "vectors", withExtension: nil))
+        let vector = try JSONValue.parse(try Data(contentsOf: vectors.appendingPathComponent("jwk-thumbprint/rfc9964-a1-ml-dsa-87.json")))
+        let jwk = try XCTUnwrap(vector["input"]?["jwk"]).description
+        let outcome = ThreadOutcome()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            outcome.stack = pthread_get_stacksize_np(pthread_self())
+            do { try mlDsa87KeyObjectSignAndVerify(jwk) } catch { outcome.failure = "\(error)" }
+            done.signal()
+        }
+        thread.stackSize = mlDsaSmallStack
+        thread.name = "mldsa-key-object"
+        thread.start()
+        done.wait()
+        print("polyjose ML-DSA-87 key object on a \(mlDsaSmallStack / 1024) KiB thread: Thread stack \(outcome.stack) bytes")
+        XCTAssertGreaterThan(outcome.stack, 0)
+        XCTAssertLessThanOrEqual(outcome.stack, mlDsaSmallStack + mlDsaStackSlack, "the thread did not get the small stack")
+        XCTAssertNil(outcome.failure)
+    }
+
     /// The same inside a Swift `Task`, on the cooperative pool's threads.
     func testMlDsa87InASwiftTask() async throws {
         let stack = try await Task.detached { () throws -> Int in
@@ -167,6 +192,37 @@ private func mlDsaSignAndVerify(_ alg: String) throws -> String {
         throw Mismatch(description: "\(alg): the generated key imports as a different key")
     }
     return key
+}
+
+/// The key-object steps of ``MlDsaTests/testMlDsa87KeyObjectOnA512KiBThread()``: import, sign
+/// a compact JWS and a JWT, verify each twice with one public key object, verify after close is
+/// `InvalidKey`. A free function, so a `Thread` block can call it.
+private func mlDsa87KeyObjectSignAndVerify(_ jwk: String) throws {
+    struct Mismatch: Error, CustomStringConvertible { let description: String }
+    let alg = "ML-DSA-87"
+    let key = try Key.fromJwk(jwk: jwk)
+    let publicKey = try Key.fromJwk(jwk: try key.publicJwk())
+    let token = try jwsSignCompactWithKey(
+        payload: mlDsaPayload, key: key, options: JwsSignOptions(protectedHeader: #"{"alg":"\#(alg)"}"#))
+    let jwt = try jwtSignWithKey(claims: mlDsaClaims, key: key, options: JwtSignOptions(alg: alg))
+    for round in 1...2 {
+        let verified = try jwsVerifyCompactWithKey(token: token, key: publicKey, options: JwsVerifyOptions(allowedAlgs: [alg]))
+        guard verified.alg == alg, verified.payload == mlDsaPayload else {
+            throw Mismatch(description: "verify \(round): \(verified.alg) with another payload")
+        }
+        let claims = try jwtVerifyWithKey(token: jwt, key: publicKey, options: JwtVerifyOptions(allowedAlgs: [alg], now: mlDsaNow))
+        guard try JSONValue.parse(claims.claims)["sub"]?.stringValue == "mldsa" else {
+            throw Mismatch(description: "JWT verify \(round): other claims")
+        }
+    }
+    key.close()
+    publicKey.close()
+    do {
+        _ = try jwsVerifyCompactWithKey(token: token, key: publicKey, options: JwsVerifyOptions(allowedAlgs: [alg]))
+        throw Mismatch(description: "a closed key verified")
+    } catch let error as PolyjoseError {
+        guard error.code() == "InvalidKey" else { throw Mismatch(description: "after close: \(error.code())") }
+    }
 }
 
 private func jsonVerify(_ token: String, _ key: String, _ alg: String) throws -> JwsVerified {

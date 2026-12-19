@@ -14,6 +14,7 @@
 use polyjose::Error;
 use polyjose::json::{self, Object};
 use polyjose::jwa::SigningAlg;
+use polyjose::jwe::DecryptPolicy;
 use polyjose::jwk::{Jwk, JwkSet};
 use polyjose::jwt::{
     self, Claims, Clock, FixedClock, IssueOptions, Keys, Policy, VerifiedJwt, VerifiedNestedJwt,
@@ -21,6 +22,7 @@ use polyjose::jwt::{
 
 use crate::error::SurfaceResult;
 use crate::jwe::{decrypt_policy, encryptor};
+use crate::key_object::{Key, KeySet};
 use crate::platform_key::{CoreKey, PlatformKey};
 use crate::records::{
     JweDecryptOptions, JweEncryptOptions, JwtNestedVerified, JwtSignOptions, JwtVerified,
@@ -47,9 +49,34 @@ use crate::records::{
 /// `header` that is not a JSON object is `InvalidJson`.
 pub fn jwt_sign(claims: &str, key: &str, options: &JwtSignOptions) -> SurfaceResult<String> {
     let key = Jwk::from_json(key.as_bytes())?;
+    Ok(sign(claims, &key, options)?)
+}
+
+/// Signs the JWT Claims Set `claims` (JSON text) with the reusable `key` into a compact JWS
+/// (ADR 0075 §2; RFC 7519 §7.1): [`jwt_sign`] with the key parsed once by
+/// [`key_from_jwk`](crate::key_object::key_from_jwk).
+///
+/// The same steps after the key import, the same `options` and the same header (the key's `kid`
+/// included, ADR 0027 §8). A key bound to one `alg` (ADR 0075 §3) refuses any other with
+/// `KeyAlgorithmMismatch`.
+///
+/// # Errors
+///
+/// Those of [`jwt_sign`] after the key import, in the same order.
+pub fn jwt_sign_with_key(
+    claims: &str,
+    key: &Key,
+    options: &JwtSignOptions,
+) -> SurfaceResult<String> {
+    Ok(sign(claims, key.jwk(), options)?)
+}
+
+/// The steps of [`jwt_sign`] after the key import: the claims, the issue options, then the
+/// core's [`jwt::sign`]. Both key paths run exactly this.
+fn sign(claims: &str, key: &Jwk, options: &JwtSignOptions) -> polyjose::Result<String> {
     let claims = Claims::from_json(claims.as_bytes())?;
     let issue = issue_options(options)?;
-    Ok(jwt::sign(&claims, &issue, &key)?)
+    jwt::sign(&claims, &issue, key)
 }
 
 /// Signs the JWT Claims Set `claims` (JSON text) with the platform-held `key` into a compact JWS
@@ -95,10 +122,26 @@ pub fn jwt_verify(
     options: &JwtVerifyOptions,
 ) -> SurfaceResult<JwtVerified> {
     let key = Jwk::from_json(key.as_bytes())?;
-    let v = with_policy(options, |policy| {
-        jwt::verify(token, Keys::One(&key), policy)
-    })?;
-    Ok(verified(v)?)
+    Ok(verify(token, Keys::One(&key), options)?)
+}
+
+/// Verifies and validates the signed JWT `token` with the reusable `key` (ADR 0075 §2;
+/// RFC 7519 §7.2, RFC 8725 §3): [`jwt_verify`] with the key parsed once.
+///
+/// `options.allowed_algs` is required and alone decides which algorithms are accepted, exactly as
+/// on the JWK-text path: the key adds none, and `none` is never accepted (RFC 8725 §3.1,
+/// ADR 0007, ADR 0075 §3). A key bound to one `alg` refuses a JWT of another with
+/// `KeyAlgorithmMismatch`. [`JwtVerified::key_index`] is `None` (ADR 0029 §4).
+///
+/// # Errors
+///
+/// Those of [`jwt_verify`] after the key import, in the same order.
+pub fn jwt_verify_with_key(
+    token: &str,
+    key: &Key,
+    options: &JwtVerifyOptions,
+) -> SurfaceResult<JwtVerified> {
+    Ok(verify(token, Keys::One(key.jwk()), options)?)
 }
 
 /// Verifies and validates the signed JWT `token` against the JWK Set `jwks` (ADR 0030 §4;
@@ -120,10 +163,38 @@ pub fn jwt_verify_with_jwks(
     options: &JwtVerifyOptions,
 ) -> SurfaceResult<JwtVerified> {
     let set = JwkSet::from_json(jwks.as_bytes())?;
-    let v = with_policy(options, |policy| {
-        jwt::verify(token, Keys::Set(&set), policy)
-    })?;
-    Ok(verified(v)?)
+    Ok(verify(token, Keys::Set(&set), options)?)
+}
+
+/// Verifies and validates the signed JWT `token` against the reusable `key_set` (ADR 0075 §2;
+/// RFC 7519 §7.2, RFC 7517 §5): [`jwt_verify_with_jwks`] with the set parsed once by
+/// [`key_set_from_jwks`](crate::key_object::key_set_from_jwks).
+///
+/// The candidate selection is the core's, unchanged (ADR 0029, ADR 0054), and the allow-list
+/// rules of [`jwt_verify_with_key`] apply. [`JwtVerified::key_index`] is the verifying member's
+/// position in the set (ADR 0029 §4).
+///
+/// # Errors
+///
+/// Those of [`jwt_verify_with_jwks`] after the set import, in the same order.
+pub fn jwt_verify_with_key_set(
+    token: &str,
+    key_set: &KeySet,
+    options: &JwtVerifyOptions,
+) -> SurfaceResult<JwtVerified> {
+    Ok(verify(token, Keys::Set(key_set.set()), options)?)
+}
+
+/// The steps of the four verify operations after the key import: the policy, then the core's
+/// [`jwt::verify`] (ADR 0027 §9). Every key path runs exactly this.
+fn verify(
+    token: &str,
+    keys: Keys<'_>,
+    options: &JwtVerifyOptions,
+) -> polyjose::Result<JwtVerified> {
+    verified(with_policy(options, |policy| {
+        jwt::verify(token, keys, policy)
+    })?)
 }
 
 /// Encrypts the signed JWT `signed_jwt` into a compact JWE for exactly one recipient, with
@@ -176,16 +247,13 @@ pub fn jwt_decrypt_nested(
     let decrypt_key = Jwk::from_json(decrypt_key.as_bytes())?;
     let decrypt_policy = decrypt_policy(decrypt_options)?;
     let key = Jwk::from_json(key.as_bytes())?;
-    let v = with_policy(options, |policy| {
-        jwt::decrypt_nested(
-            token,
-            &decrypt_key,
-            &decrypt_policy,
-            Keys::One(&key),
-            policy,
-        )
-    })?;
-    Ok(nested_verified(v)?)
+    Ok(decrypt_nested(
+        token,
+        &decrypt_key,
+        &decrypt_policy,
+        Keys::One(&key),
+        options,
+    )?)
 }
 
 /// Decrypts the nested JWT `token` with `decrypt_key`, then verifies and validates the inner
@@ -206,16 +274,82 @@ pub fn jwt_decrypt_nested_with_jwks(
     let decrypt_key = Jwk::from_json(decrypt_key.as_bytes())?;
     let decrypt_policy = decrypt_policy(decrypt_options)?;
     let set = JwkSet::from_json(jwks.as_bytes())?;
+    Ok(decrypt_nested(
+        token,
+        &decrypt_key,
+        &decrypt_policy,
+        Keys::Set(&set),
+        options,
+    )?)
+}
+
+/// Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+/// the inner JWT with the reusable `key` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8; RFC 8725
+/// §3.3): [`jwt_decrypt_nested`] with both keys parsed once.
+///
+/// The same steps after the key imports: the JWE policy from `decrypt_options`, the JWT policy
+/// from `options`, then the core's [`jwt::decrypt_nested`]. Both allow-lists are required, and
+/// each key is bound as on the JWK-text path (RFC 8725 §3.1, ADR 0075 §3).
+///
+/// # Errors
+///
+/// Those of [`jwt_decrypt_nested`] after the key imports, in the same order.
+pub fn jwt_decrypt_nested_with_key(
+    token: &str,
+    decrypt_key: &Key,
+    decrypt_options: &JweDecryptOptions,
+    key: &Key,
+    options: &JwtVerifyOptions,
+) -> SurfaceResult<JwtNestedVerified> {
+    let decrypt_policy = decrypt_policy(decrypt_options)?;
+    Ok(decrypt_nested(
+        token,
+        decrypt_key.jwk(),
+        &decrypt_policy,
+        Keys::One(key.jwk()),
+        options,
+    )?)
+}
+
+/// Decrypts the nested JWT `token` with the reusable `decrypt_key`, then verifies and validates
+/// the inner JWT against the reusable `key_set` (ADR 0075 §2; RFC 7519 §5.2, §7.2 step 8;
+/// ADR 0029): [`jwt_decrypt_nested_with_jwks`] with the key and the set parsed once.
+///
+/// As [`jwt_decrypt_nested_with_key`], with the core's selection in the set (ADR 0029, ADR 0054).
+///
+/// # Errors
+///
+/// Those of [`jwt_decrypt_nested_with_jwks`] after the imports, in the same order.
+pub fn jwt_decrypt_nested_with_key_set(
+    token: &str,
+    decrypt_key: &Key,
+    decrypt_options: &JweDecryptOptions,
+    key_set: &KeySet,
+    options: &JwtVerifyOptions,
+) -> SurfaceResult<JwtNestedVerified> {
+    let decrypt_policy = decrypt_policy(decrypt_options)?;
+    Ok(decrypt_nested(
+        token,
+        decrypt_key.jwk(),
+        &decrypt_policy,
+        Keys::Set(key_set.set()),
+        options,
+    )?)
+}
+
+/// The steps of the nested decrypts after the keys and the JWE policy: the JWT policy, then the
+/// core's [`jwt::decrypt_nested`]. Every key path runs exactly this.
+fn decrypt_nested(
+    token: &str,
+    decrypt_key: &Jwk,
+    decrypt_policy: &DecryptPolicy,
+    keys: Keys<'_>,
+    options: &JwtVerifyOptions,
+) -> polyjose::Result<JwtNestedVerified> {
     let v = with_policy(options, |policy| {
-        jwt::decrypt_nested(
-            token,
-            &decrypt_key,
-            &decrypt_policy,
-            Keys::Set(&set),
-            policy,
-        )
+        jwt::decrypt_nested(token, decrypt_key, decrypt_policy, keys, policy)
     })?;
-    Ok(nested_verified(v)?)
+    nested_verified(v)
 }
 
 /// Decrypts the nested JWT `token` with the platform-held `decrypt_key`, then verifies and

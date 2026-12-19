@@ -1,13 +1,47 @@
 # UniFFI generator settings for polyjose-ffi, read by uniffi-bindgen 0.32 from the crate root
 # through `cargo metadata` (no --config flag; ADR 0032 §2). Key names confirmed in
-# uniffi_bindgen 0.32.2 (bindings/kotlin/gen_kotlin/mod.rs, bindings/swift/gen_swift/mod.rs).
+# uniffi_bindgen 0.32.2 (bindings/kotlin/gen_kotlin/mod.rs, bindings/swift/gen_swift/mod.rs; the
+# rename tables in interface/rename.rs, keyed by the Rust names).
 
 # Kotlin: the generated sources live in package dev.polyjose (ADR 0033; groupId dev.polyjose).
 [bindings.kotlin]
 package_name = "dev.polyjose"
+
+# Kotlin only (ADR 0080 §2, §3): the generated key objects and the operations that take them get
+# internal-use names. The public `Key`, `KeySet` and the eleven `…WithKey`/`…WithKeySet`
+# functions are hand-written in bindings/kotlin/shared/kotlin/dev/polyjose/KeyObjects.kt: their
+# `close()` calls the Rust `release()`, never the generated `close()`, and each function keeps
+# the key reachable through the call. One public function per name, so no overloads.
+# The handles are built by their primary constructors (`KeyHandle(jwk, alg)`), the Rust `new`:
+# UniFFI 0.32.2 gives an alternate constructor of a renamed object the object's Rust name as its
+# return type, which does not compile, so Kotlin leaves out `from_jwk`/`from_jwks` and Swift
+# leaves out `new` (ADR 0075 §1 names Swift's `Key.fromJwk` and `KeySet.fromJwks`).
+exclude = ["Key.from_jwk", "KeySet.from_jwks"]
+
+[bindings.kotlin.rename]
+Key = "KeyHandle"
+KeySet = "KeySetHandle"
+jws_sign_compact_with_key = "jws_sign_compact_with_key_handle"
+jws_verify_compact_with_key = "jws_verify_compact_with_key_handle"
+jws_verify_json_with_key = "jws_verify_json_with_key_handle"
+jwe_encrypt_compact_with_key = "jwe_encrypt_compact_with_key_handle"
+jwe_decrypt_compact_with_key = "jwe_decrypt_compact_with_key_handle"
+jwe_decrypt_json_with_key = "jwe_decrypt_json_with_key_handle"
+jwt_sign_with_key = "jwt_sign_with_key_handle"
+jwt_verify_with_key = "jwt_verify_with_key_handle"
+jwt_verify_with_key_set = "jwt_verify_with_key_set_handle"
+jwt_decrypt_nested_with_key = "jwt_decrypt_nested_with_key_handle"
+jwt_decrypt_nested_with_key_set = "jwt_decrypt_nested_with_key_set_handle"
 
 # Swift: the Swift module is Polyjose (the SwiftPM target and product, ADR 0032 §4); the C module
 # of the XCFramework's header and modulemap is PolyjoseFFI (ADR 0032 §2).
 [bindings.swift]
 module_name = "Polyjose"
 ffi_module_name = "PolyjoseFFI"
+exclude = ["Key.new", "KeySet.new"]
+
+# Swift (ADR 0076 §3, ADR 0080 §4): the key objects' Rust `release()` is `close()`, the name
+# Kotlin has, so both platforms release a key the same way; `deinit` frees as for every object.
+[bindings.swift.rename]
+"Key.release" = "close"
+"KeySet.release" = "close"

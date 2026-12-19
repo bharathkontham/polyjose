@@ -29,6 +29,7 @@ class RedactionTest {
             "JweDecrypted.plaintext" to (JweDecrypted(plaintext = MARKED_BYTES, header = "{}", recipientIndex = 0u) to MARKED_BYTES.size),
             "JweDecrypted.aad" to (JweDecrypted(plaintext = byteArrayOf(), header = "{}", aad = MARKED_BYTES, recipientIndex = 0u) to MARKED_BYTES.size),
             "JweEncryptOptions.aad" to (JweEncryptOptions(enc = "A256GCM", recipients = emptyList(), aad = MARKED_BYTES) to MARKED_BYTES.size),
+            "JweEncryptWithKeyOptions.aad" to (JweEncryptWithKeyOptions(enc = "A256GCM", aad = MARKED_BYTES) to MARKED_BYTES.size),
             "JwsVerifyOptions.detachedPayload" to (JwsVerifyOptions(allowedAlgs = listOf("HS256"), detachedPayload = MARKED_BYTES) to MARKED_BYTES.size),
         )
         assertEquals(ADR_0065_FIELDS, cases.keys, "the fields this test covers are not ADR 0065's list")
@@ -67,6 +68,10 @@ class RedactionTest {
         assertEquals(
             "JweDecrypted(plaintext=<redacted, 0 bytes>, header={\"enc\":\"A256GCM\"}, protectedHeader=p, sharedUnprotectedHeader=null, recipientHeader=r, aad=null, recipientIndex=1)",
             JweDecrypted(plaintext = byteArrayOf(), header = """{"enc":"A256GCM"}""", protectedHeader = "p", recipientHeader = "r", recipientIndex = 1u).toString(),
+        )
+        assertEquals(
+            "JweEncryptWithKeyOptions(enc=A256GCM, protectedHeader=null, sharedUnprotectedHeader={\"x\":1}, aad=<redacted, 3 bytes>, compress=false, header={\"kid\":\"r\"}, apu=[1, 2], apv=null, p2c=1000, p2sLen=null)",
+            JweEncryptWithKeyOptions(enc = "A256GCM", sharedUnprotectedHeader = """{"x":1}""", aad = byteArrayOf(7, 8, 9), header = """{"kid":"r"}""", apu = byteArrayOf(1, 2), p2c = 1000u).toString(),
         )
         assertEquals(
             "JwsVerifyOptions(allowedAlgs=[HS256, ES256], detachedPayload=null, maxInputLen=4096, maxSignatures=null)",
@@ -142,7 +147,7 @@ class RedactionTest {
         /** ADR 0065 decision 1, with ADR 0030 §7's other record fields (there are none; F05 log). */
         val ADR_0065_FIELDS = setOf(
             "JwsSigner.key", "JweRecipient.key", "JwsVerified.payload", "JwsUnverified.payload", "JweDecrypted.plaintext",
-            "JweDecrypted.aad", "JweEncryptOptions.aad", "JwsVerifyOptions.detachedPayload",
+            "JweDecrypted.aad", "JweEncryptOptions.aad", "JweEncryptWithKeyOptions.aad", "JwsVerifyOptions.detachedPayload",
         )
     }
 }

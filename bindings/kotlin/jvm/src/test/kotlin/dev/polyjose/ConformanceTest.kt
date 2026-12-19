@@ -52,6 +52,12 @@ class ConformanceTest {
             "${failures.size} vector(s) failed on the JVM:\n" + failures.joinToString("\n") { "  FAIL ${it.id}: ${it.reason}" }
         }
         assertFalse(document.vectorsDigest == VectorsDigest.EMPTY, "the digest of no input (ADR 0060 §3)")
+        // conformance/README.md "Key mode" (ADR 0075 §2): key objects give the JWK-text outcome.
+        assertTrue(document.keyModeFailures.isEmpty()) {
+            "key mode: ${document.keyModeFailures.size} vector(s) differ from JWK text:\n  " + document.keyModeFailures.joinToString("\n  ")
+        }
+        assertTrue(document.keyModeEqual > 0, "key mode: no vector has a key-object form")
+        println("conformance (jvm): key mode: ${document.keyModeEqual} vectors, all equal")
     }
 
     /**
