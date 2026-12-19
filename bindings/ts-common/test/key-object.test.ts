@@ -410,3 +410,76 @@ test("an object made from Key.prototype without a key is InvalidKey; another cla
   await assert.rejects(api.jwtSign("{}", new (class Other {})() as never, { alg: "HS256" }), TypeError);
   assert.equal(fake.calls.length, 0);
 });
+
+test("a mixed nested call releases every share and temporary on each failure path (ADR 0076 §3)", async () => {
+  const keys: FakeKeyHandle[] = [];
+  const sets: FakeKeySetHandle[] = [];
+  let failBackend = false;
+  const { api } = setup({
+    keyFromJwk: ((jwk: string) => {
+      if (jwk.includes("bogus")) throw Object.assign(new Error("invalid key: bogus"), { code: "InvalidKey" });
+      const h = new FakeKeyHandle({ kty: "oct", isPrivate: true, publicJwk: "{}" });
+      keys.push(h);
+      return h;
+    }) as Handler,
+    keySetFromJwks: ((jwks: string) => {
+      if (jwks.includes("bogus")) throw Object.assign(new Error("invalid key: bogus"), { code: "InvalidKey" });
+      const h = new FakeKeySetHandle();
+      sets.push(h);
+      return h;
+    }) as Handler,
+    jwtDecryptNestedWithKey: (() => {
+      if (failBackend) throw Object.assign(new Error("bad"), { code: "InvalidSignature" });
+      return NESTED;
+    }) as Handler,
+    jwtDecryptNestedWithKeySet: (() => {
+      if (failBackend) throw Object.assign(new Error("bad"), { code: "InvalidSignature" });
+      return NESTED;
+    }) as Handler,
+  });
+  const empty = { allowedAlgs: [] as string[], allowedEnc: ["A128GCM"] };
+  const allShares = (): (FakeKeyHandle | FakeKeySetHandle)[] => [...keys.flatMap((k) => k.shares), ...sets.flatMap((s) => s.shares)];
+  const everythingReleased = (name: string): void => {
+    for (const h of [...allShares(), ...keys.slice(2), ...sets.slice(1)]) assert.equal(h.released, 1, `${name}: released exactly once`);
+    // The caller's own key objects were never released by the call.
+    assert.equal(keys[0]?.released, 0, `${name}: caller key kept`);
+  };
+  const key = await api.Key.fromJwk(JWK);
+  const other = await api.Key.fromJwk(PUBLIC);
+  const set = await api.KeySet.fromJwks(JWKS);
+  const reset = (): void => {
+    for (const h of [...keys, ...sets]) h.shares.length = 0;
+  };
+  // Empty decrypt allow-list beside a verify JWK: the share of the decrypt key is released.
+  await rejectsWith(api.jwtDecryptNested("t", key, empty, PUBLIC, JWT_VERIFY), "AlgorithmNotAllowed");
+  everythingReleased("empty allow-list, decrypt key object");
+  assert.equal(keys[0]?.shares.length, 1);
+  reset();
+  // The verify JWK does not import: the decrypt key's share is released.
+  await rejectsWith(api.jwtDecryptNested("t", key, DECRYPT, '{"kty":"bogus"}', JWT_VERIFY), "InvalidKey");
+  assert.equal(keys[0]?.shares[0]?.released, 1, "decrypt share released when the verify import throws");
+  reset();
+  // The decrypt JWK does not import: the verify key object's share is released.
+  await rejectsWith(api.jwtDecryptNested("t", '{"kty":"bogus"}', DECRYPT, other, JWT_VERIFY), "InvalidKey");
+  assert.equal(keys[1]?.shares[0]?.released, 1, "verify share released when the decrypt import throws");
+  reset();
+  // The set shape: bogus JWKS text beside a decrypt key object.
+  await rejectsWith(api.jwtDecryptNestedWithJwks("t", key, DECRYPT, '{"keys":"bogus"}', JWT_VERIFY), "InvalidKey");
+  assert.equal(keys[0]?.shares[0]?.released, 1, "decrypt share released when the set import throws");
+  reset();
+  // The backend call fails: every share and temporary is released.
+  failBackend = true;
+  const before = keys.length;
+  await rejectsWith(api.jwtDecryptNested("t", key, DECRYPT, PUBLIC, JWT_VERIFY), "InvalidSignature");
+  await rejectsWith(api.jwtDecryptNestedWithJwks("t", JWK, DECRYPT, set, JWT_VERIFY), "InvalidSignature");
+  for (const h of [...keys.slice(before), ...sets.slice(1)]) assert.equal(h.released, 1, "temporary released after a backend failure");
+  assert.equal(keys[0]?.shares[0]?.released, 1);
+  assert.equal(sets[0]?.shares[0]?.released, 1);
+  // A key set released before the call, beside a decrypt JWK: refused at the share, no temporary built.
+  failBackend = false;
+  const made = keys.length;
+  const gone = await api.KeySet.fromJwks(JWKS);
+  gone.dispose();
+  await rejectsWith(api.jwtDecryptNestedWithJwks("t", JWK, DECRYPT, gone, JWT_VERIFY), "InvalidKey");
+  assert.equal(keys.length, made, "a released set is refused before the decrypt JWK is imported");
+});

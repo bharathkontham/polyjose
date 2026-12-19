@@ -176,3 +176,40 @@ test("a key object bound to an alg signs and verifies under that alg only, and t
   const forged = `${await base64urlEncode(bytes('{"alg":"none"}'))}.${await base64urlEncode(bytes("x"))}.`;
   assert.equal(await codeOf(jwsVerifyCompact(forged, family, { allowedAlgs: ["HS256", "none"] })), "AlgorithmNotAllowed");
 });
+
+test("a dispose() of both key objects while a nested call is pending does not end it (ADR 0076 §3)", async () => {
+  const { token, sigPublic, encKey } = await nested();
+  const want = await jwtDecryptNested(token, encKey, decrypt, sigPublic, verify);
+  const wantSet = await jwtDecryptNestedWithJwks(token, encKey, decrypt, { keys: [sigPublic] }, verify);
+  const dk = await Key.fromJwk(encKey);
+  const vk = await Key.fromJwk(sigPublic);
+  const set = await KeySet.fromJwks({ keys: [sigPublic] });
+  const a = jwtDecryptNested(token, dk, decrypt, vk, verify);
+  const b = jwtDecryptNestedWithJwks(token, dk, decrypt, set, verify);
+  dk.dispose();
+  vk.dispose();
+  set.dispose();
+  assert.deepEqual(await a, want);
+  assert.deepEqual(await b, wantSet);
+});
+
+test("a key object cannot be forged, subclassed or constructed by a caller", async () => {
+  const jwk = await jwkGenerateOct(32);
+  using real = await Key.fromJwk(jwk);
+  const Ctor = Key as unknown as new (...args: unknown[]) => Key;
+  for (const args of [[], [Symbol("polyjose key object"), {}, {}], [Symbol.for("polyjose key object"), {}, {}]]) {
+    assert.throws(() => new Ctor(...args), TypeError);
+  }
+  const Sub = class extends Ctor {};
+  assert.throws(() => new Sub(), TypeError);
+  const RealCtor = real.constructor as unknown as new (...args: unknown[]) => Key;
+  assert.throws(() => new RealCtor(Symbol("x"), {}, {}), TypeError);
+  const KSCtor = KeySet as unknown as new (...args: unknown[]) => KeySet;
+  assert.throws(() => new KSCtor(), TypeError);
+  // An instance made without a constructor is no key.
+  const forged = Object.create(Object.getPrototypeOf(real) as object) as Key;
+  assert.equal(await codeOf(jwsSignCompact(PAYLOAD, forged, { protectedHeader: { alg: "HS256" } })), "InvalidKey");
+  // A Key given where only JWK text goes is a TypeError that names where key objects go.
+  await assert.rejects(jwtEncryptNested("a.b.c", { enc: "A128GCM", recipients: [{ alg: "dir", key: real as never }] }), TypeError);
+  await assert.rejects(jwkToPublic(real as never), /does not take a Key/);
+});
