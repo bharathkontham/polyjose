@@ -324,7 +324,8 @@ date. The modules depend on these tasks; nothing generated is committed.
   key mode (each passing vector again with `Key` objects, compared in the runner), the ML-DSA
   checks and `KeyObjectChecks` (ADR 0080 §5: use after `close()` of every function and member,
   double close, close during 8 concurrent threads, 10,000 unclosed and temporary keys collected
-  and freed by the cleaner, AKP keys, secrets). The emulator runs them in `MlDsaInstrumentedTest`
+  and freed by the cleaner (the freed bytes are measured on macOS, glibc Linux and the emulator,
+  not on the Windows JVM host, which checks the collection only), AKP keys, secrets). The emulator runs them in `MlDsaInstrumentedTest`
   and `KeyObjectInstrumentedTest`, and `:sample-minified` repeats the key-object round trip, use
   after close and the temporary-key case in the R8-minified build.
 
